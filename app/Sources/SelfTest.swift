@@ -42,16 +42,73 @@ enum SelfTest {
 
     // MARK: - Scenarios
 
-    /// `session` (piece 2c): the bridge chain works — libtorrent's version is
-    /// reachable through Swift -> Obj-C++ -> libtorrent and equals the pinned
-    /// four-component string 2.1.3.0.
+    /// `session` (piece 2c, extended by 2d): the bridge chain works end to
+    /// end — libtorrent's version is reachable through Swift -> Obj-C++ ->
+    /// libtorrent and equals the pinned four-component string 2.1.3.0; the
+    /// engine reports honest capabilities (exactly {dht, peerEncryptionMSEPE},
+    /// and explicitly NOT httpsTrackers on the built-in-crypto build); and the
+    /// engine lifecycle (start with a temp save path, then stop) runs cleanly
+    /// through the real LTSession bridge.
     private static func sessionScenario(_ scenario: String) -> Bool {
-        // SmokeBridge.libtorrentVersion is nullability-annotated (piece 2c), so
-        // this imports into Swift as String, not String?.
-        let version = SmokeBridge.libtorrentVersion()
-        let expected = "2.1.3.0"
-        report(scenario, "version", passed: version == expected, detail: version)
-        return version == expected
+        let expectedVersion = "2.1.3.0"
+
+        // Engine statics: version + capabilities (stateless bridge facts).
+        let engine = LibTorrentEngine()
+
+        let version = engine.engineInfo.versionString
+        let versionOK = version == expectedVersion
+        report(scenario, "version", passed: versionOK, detail: version)
+
+        let caps = engine.capabilities
+        // Exactly {dht, peerEncryptionMSEPE} — equality implies
+        // httpsTrackers is absent (built-in crypto path, decisions.md).
+        let expectedCaps: EngineCapabilities = [.dht, .peerEncryptionMSEPE]
+        let capsOK = caps == expectedCaps
+        report(scenario, "capabilities", passed: capsOK, detail: capabilityDetail(caps))
+
+        // Lifecycle: start with a temp save path, then stop. The engine API is
+        // async but scenarios are sync closures that terminate the process, so
+        // bridge via a semaphore: the Task runs on the cooperative pool, not
+        // the blocked main thread, so this cannot deadlock.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-session-\(UUID().uuidString)", isDirectory: true)
+        let lifecycleOK = SyncFlag()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            defer { semaphore.signal() }
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
+                try await engine.start(settings: settings)
+                await engine.stop()
+                lifecycleOK.value = true
+            } catch {
+                report(scenario, "lifecycle", passed: false, detail: "error: \(error)")
+            }
+        }
+        semaphore.wait()
+        if lifecycleOK.value {
+            report(scenario, "lifecycle", passed: true,
+                   detail: "start+stop ok (savePath: \(tempDir.path))")
+        }
+
+        return versionOK && capsOK && lifecycleOK.value
+    }
+
+    /// Reference-type flag: lets the scenario's Task closure record its outcome
+    /// without capturing a mutable local (which strict concurrency forbids).
+    /// Written on the cooperative-pool thread, read on the main thread after
+    /// the semaphore's happens-before edge.
+    private final class SyncFlag: @unchecked Sendable {
+        var value = false
+    }
+
+    /// Human-readable rendering of capability flags for PASS-line details —
+    /// the asserted values, not just "ok" (step 2 pass/fail discipline).
+    private static func capabilityDetail(_ caps: EngineCapabilities) -> String {
+        "dht=\(caps.contains(.dht)) "
+            + "peerEncryptionMSEPE=\(caps.contains(.peerEncryptionMSEPE)) "
+            + "httpsTrackers=\(caps.contains(.httpsTrackers))"
     }
 
     // MARK: - Reporting

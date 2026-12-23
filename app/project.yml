@@ -49,6 +49,53 @@ targets:
           - $(SRCROOT)/../build/libtorrent
         OTHER_LDFLAGS:
           - -ltorrent-rasterbar
+          # libtorrent's CMakeLists.txt (APPLE branch, "for ip_notifier and the
+          # system trust settings") links these frameworks PRIVATE. PRIVATE link
+          # deps of a static archive do NOT propagate to consumers, and the app
+          # links the raw libtorrent-rasterbar.a, so it must re-specify them.
+          # Verified: without SystemConfiguration the link fails on
+          # _SCDynamicStore* referenced from ip_notifier.cpp.o.
+          - -framework CoreFoundation
+          - -framework SystemConfiguration
+          - -framework Security
+        # libtorrent 2.x requires C++17 (vendor/libtorrent/CMakeLists.txt:
+        # target_compile_features(torrent-rasterbar PUBLIC cxx_std_17)).
+        # XcodeGen's generated default is gnu++14, and AppleClang's own default
+        # is C++14 too — either way the app TUs fail on std::variant/optional
+        # and inline variables in libtorrent's headers. gnu++17 matches the
+        # library build (CMake gnu extensions are ON by default).
+        CLANG_CXX_LANGUAGE_STANDARD: gnu++17
+        # Mirror the library build's defines that shape how app TUs see the
+        # shared headers (ODR consistency with the prebuilt archive):
+        #  - TORRENT_USE_RTC=0: mirrors the library's webtorrent-OFF marker
+        #    (CMakeLists.txt:777 DISABLED TORRENT_USE_RTC=0). config.hpp:553
+        #    otherwise defaults TORRENT_USE_RTC to 1 for any TU whose build
+        #    system didn't pass it, and config.hpp:705-706 then #error's
+        #    because TORRENT_USE_SSL is 0 (built-in crypto is intended here —
+        #    -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON in build-engine.sh).
+        #  - BOOST_ASIO_NO_DEPRECATED and BOOST_SYSTEM_USE_UTF8 are CMake
+        #    PUBLIC consumer definitions (CMakeLists.txt:577-581), i.e. the
+        #    library compiled its public headers with them; consumers must too.
+        # Deliberately NOT defined (library-PRIVATE or config-only — do not
+        # "fix" this list without checking these reasons):
+        #  - TORRENT_USE_ASSERTS: Debug-config-only define (CMake
+        #    $<$<CONFIG:Debug>:...>); the linked archive is Release.
+        #  - TORRENT_BUILDING_LIBRARY: library-private (dllexport/dllimport
+        #    shaping); a consumer TU must NOT define it.
+        #  - BOOST_EXCEPTION_DISABLE: library-private.
+        #  - BOOST_ASIO_HAS_STD_CHRONO: library-private, but asio
+        #    auto-detects it identically in every TU (boost/asio/detail/
+        #    config.hpp:146 "Always enabled" block), so both sides agree
+        #    without anyone passing it.
+        # TORRENT_ABI_VERSION needs no entry: app TUs default to 2 via
+        # libtorrent/aux_/export.hpp:29-33 ("must match the default in the
+        # Jamfile and CMakeLists.txt"), which is the library build's
+        # -DTORRENT_ABI_VERSION=2.
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - $(inherited)
+          - TORRENT_USE_RTC=0
+          - BOOST_ASIO_NO_DEPRECATED
+          - BOOST_SYSTEM_USE_UTF8
 
 # Explicit shared scheme so the build is reproducible from the command line
 # (`xcodebuild -scheme LittleTorrent`). XcodeGen writes schemes into the
