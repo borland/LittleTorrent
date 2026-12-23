@@ -1,0 +1,54 @@
+# XcodeGen spec for the macOS SwiftUI app target.
+#
+# Generate with scripts/generate-app-project.sh (or directly):
+#   xcodegen generate --spec app/project.yml --project app
+#
+# Spec-relative path resolution: xcodegen resolves source paths against the
+# *project root*, not against this spec file. generate-app-project.sh passes
+# --project-root <repo root>, so paths below are written relative to the repo
+# root (hence `app/Sources`, not `Sources`).
+#
+# The generated project lands in app/LittleTorrent.xcodeproj, which is listed
+# in the repo's committed .gitignore — it is a build artifact, not a source
+# file. Edit this spec, never the .xcodeproj.
+
+name: LittleTorrent
+
+options:
+  bundleIdPrefix: com.littorrent
+  # Deployment target is intentionally NOT set here.
+  # CMAKE_OSX_DEPLOYMENT_TARGET in build/libtorrent/CMakeCache.txt is present
+  # but empty (`CMAKE_OSX_DEPLOYMENT_TARGET:STRING=`), so there is no pinned
+  # value to mirror, and none was invented. The target therefore takes the
+  # host/SDK default. Piece 1i verifies the linker accepts whatever this
+  # resolves to; if a pinned deployment target is decided later, set it here as
+  # `deploymentTarget: { macOS: "<version>" }` and keep libtorrent's CMake
+  # cache in agreement.
+
+targets:
+  LittleTorrent:
+    type: application
+    platform: macOS
+    sources:
+      - path: app/Sources
+    settings:
+      base:
+        PRODUCT_NAME: LittleTorrent
+        PRODUCT_BUNDLE_IDENTIFIER: com.littorrent.LittleTorrent
+        # Ad-hoc signing: no developer certificate required to build locally.
+        CODE_SIGN_IDENTITY: "-"
+        # Synthesize Info.plist from build settings so no extra Info.plist
+        # file has to be tracked alongside this spec.
+        GENERATE_INFOPLIST_FILE: "YES"
+
+# Explicit shared scheme so the build is reproducible from the command line
+# (`xcodebuild -scheme LittleTorrent`). XcodeGen writes schemes into the
+# project's xcshareddata/xcschemes/ directory — the committed/shared location —
+# and never into xcuserdata/, which is user-specific and gitignored.
+schemes:
+  LittleTorrent:
+    build:
+      targets:
+        LittleTorrent: all
+    run:
+      config: Debug
