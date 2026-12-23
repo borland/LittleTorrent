@@ -4,7 +4,7 @@ Decomposition of `plan.md`'s next steps into small, sequentially executable piec
 
 Status: **STEP 1 COMPLETE** (2026-12-24) — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e ✅, 1f ✅, 1h ✅, 1i ✅, 1j ✅, 1k ✅; **1g skipped (not needed — libtorrent compiled with zero patches)**. The scaffolding builds and verifies end to end from a clean tree in ~42 s.
 
-**STEP 2 DECOMPOSED 2026-12-24** — 11 pieces, **2a–2k**. Progress: **2a ✅** (the only DECISION — **Q1(a) single app target + directory discipline, Q2(b) `TorrentEngine` + `Torrent` role split, Q3(b) serial queue + async/await**), **2b ✅** (pure-Swift protocol + value types), **2c ✅** (selftest harness + nullability fix), **2d ✅** (bridge: session lifecycle + capabilities — required an orchestrator build-settings decision, see `decisions.md`), **2e ✅** (add/remove torrents + lookup; new `addremove` selftest). **Next up: 2f** (alerts + status snapshots + event loop — the only oversized piece at 30m, with a pre-authorised 2f-1/2f-2 split), then the critical path 2g/2h/2i → 2j → 2k. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 3–7: awaiting decomposition (requirements recorded 2026-12-24; see the pointer table below).
+**STEP 2 DECOMPOSED 2026-12-24** — 11 pieces, **2a–2k**. Progress: **2a ✅** (the only DECISION — **Q1(a) single app target + directory discipline, Q2(b) `TorrentEngine` + `Torrent` role split, Q3(b) serial queue + async/await**), **2b ✅** (pure-Swift protocol + value types), **2c ✅** (selftest harness + nullability fix), **2d ✅** (bridge: session lifecycle + capabilities — required an orchestrator build-settings decision, see `decisions.md`), **2e ✅** (add/remove torrents + lookup; new `addremove` selftest), **2f ✅** (alerts + status snapshots + event loop — **completed in one session, no 2f-1/2f-2 split needed**; new `status` and `alerts` selftests, with non-vacuity proven by mutation testing). **Next up: 2g** (file priorities/selection + piece status), then the critical path 2h/2i → 2j → 2k. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 3–7: awaiting decomposition (requirements recorded 2026-12-24; see the pointer table below).
 
 ## Execution protocol (for the loop)
 
@@ -23,12 +23,12 @@ Status: **STEP 1 COMPLETE** (2026-12-24) — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e 
 
 **Since 2026-12-24 each step lives in its own file.** This document is the index — title, status, and the global execution protocol; the piece bodies, Done criteria, and execution notes for each step live in that step's `breakdown-N.md`, moved verbatim from the original single-file breakdown.
 
-> **⚠️ For any reader or executor working on step 2:** the step-2 piece specs — including `### 2e` and the "Executed 2026-12-24 — notes for later pieces" blocks under 2b/2c/2d — now live in **`breakdown-2.md`**. They are no longer in this file.
+> **⚠️ For any reader or executor working on step 2:** the step-2 piece specs — including `### 2f` and the "Executed 2026-12-24 — notes for later pieces" blocks under 2b–2f — now live in **`breakdown-2.md`**. They are no longer in this file.
 
 | Step | Title | File | Status |
 |---|---|---|---|
 | 1 | Scaffolding | `breakdown-1.md` | ✅ Complete 2026-12-24 (1a–1k; 1g skipped) |
-| 2 | TorrentEngine protocol layer + libtorrent engine | `breakdown-2.md` | In progress — 2a–2e ✅; next 2f; 2g–2k ⬜ |
+| 2 | TorrentEngine protocol layer + libtorrent engine | `breakdown-2.md` | In progress — 2a–2f ✅; next 2g; 2h–2k ⬜ |
 | 3 | Basic UI *(first half of old step 3)* | `breakdown-3.md` | Requirements recorded 2026-12-24 — awaiting decomposition |
 | 4 | AppleScript support *(new)* | `breakdown-4.md` | Requirements recorded 2026-12-24 — awaiting decomposition |
 | 5 | Advanced UI *(second half of old step 3)* | `breakdown-5.md` | Requirements recorded 2026-12-24 — awaiting decomposition |
