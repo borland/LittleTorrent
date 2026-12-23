@@ -125,13 +125,41 @@ Retire the smoke shim and stand up the real bridge core.
 - **Lessons recorded in `decisions.md`:** `-fsyntax-only` passed a file that failed to **link** (a missing `@implementation` — Obj-C class realization is link-time), so **link, don't just parse**; and **do not delegate verification greps to `qwen4-low`**, whose shell `grep` silently returns no-matches.
 - Environment note: `/usr/bin/cat` does not exist on this machine (`cat` is at `/bin/cat`); `/usr/bin/grep` is fine.
 
-### 2e · Add/remove torrents (magnet + file) · EXEC · Deps: 2d · Est(goal): 25m · ⬜
+### 2e · Add/remove torrents (magnet + file) · EXEC · Deps: 2d · Est(goal): 25m · ✅ 2026-12-24
 - Bridge: `-addMagnet:(NSString *)uri savePath:(NSString *)path resumeData:(nullable NSData *)blob` and `-addTorrentFile:(NSData *)torrentData savePath:(NSString *)path resumeData:(nullable NSData *)blob`, each returning the info-hash as a lowercase-hex `NSString *` (from `add_torrent_params` → `torrent_handle::info_hash()`); `-removeTorrent:(NSString *)infoHash deleteFiles:(BOOL)`; `-torrentCount` and `-hasTorrent:` (test seams). Map the 2b add options (save path, paused, upload/download limits if the protocol carries them at add time, resume blob).
 - Engine: implement add/remove per 2b; the returned `Torrent` handle object is keyed by `TorrentID`.
 - Fixture: copy `vendor/libtorrent/test/mutable_test_torrents/test1.torrent` to `test/fixtures/test1.torrent` (committed; it is libtorrent's own test fixture — verified to exist during decomposition). Do not hand-craft bencode.
 - Selftest scenario `addremove`: (1) add the alpine magnet from `plan.md` step 5 (`magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso`) — adding requires **no** network; assert the returned id equals `f6a86eee64d65f3f970f22f64e584dfbf3a76d84` (case-insensitive), `hasTorrent` true, count 1; remove it, count 0. (2) add `test/fixtures/test1.torrent` from `Data`, assert a torrent exists with a non-empty name; remove. (3) stop. Do **not** assert anything about peers or download progress (real-torrent caveat, `decisions.md`).
 
 **Done:** `xcodebuild … build` prints `** BUILD SUCCEEDED **`; `./scripts/run-selftest.sh addremove` exits 0 with output containing `SELFTEST[addremove]: PASS magnet-add`, `SELFTEST[addremove]: PASS file-add`, and `SELFTEST[addremove]: PASS remove`; `test/fixtures/test1.torrent` exists and is committed-tracked; `grep -rn 'libtorrent' app/Sources --include='*.swift' -i` prints nothing relevant to *types* — precise check: `grep -rn '#include\|@import' app/Sources --include='*.swift'` prints nothing (Swift never sees C++ headers) — non-vacuity: `grep -rn 'LTSession' app/Sources --include='*.swift'` prints matches (Swift does see the annotated Obj-C layer).
+
+**Executed 2026-12-24 — notes for later pieces:**
+- **Implemented:** engine `addTorrent`, `addMagnet`, `removeTorrent`, `torrents()`, `torrent(id:)`, plus a new per-torrent handle `app/Sources/EngineLibtorrent/LibTorrentTorrent.swift` exposing `id` + `status()`. `Engine/` surface **byte-identical to HEAD** (`git diff --stat` empty).
+- **New selftest scenario `addremove`** — `./scripts/run-selftest.sh addremove`, exit 0:
+  ```
+  SELFTEST[addremove]: PASS magnet-add id=f6a86eee64d65f3f970f22f64e584dfbf3a76d84 expected=… visible=true count=1
+  SELFTEST[addremove]: PASS file-add id=d43e185e297421ea3f253ae04300e373aef9404e name=test1 visible=true count=1
+  SELFTEST[addremove]: PASS remove magnet-remove count=0 file-remove count=0
+  ```
+  The magnet id matches the **alpine info-hash** exactly. `session` still passes (regression). Unknown scenario still exits 1.
+- **Genuinely network-independent:** the fixture `test/fixtures/test1.torrent` (366 bytes, copied from `vendor/libtorrent/test/mutable_test_torrents/`, shasum `b6b02498468e6d76dcea56d9be8b805386a94066`) has **no `announce` key** — verified by inspecting its bencode. The alpine magnet is used for add/remove smoke only, as permitted. `scripts/run-selftest.sh` now exports `LT_FIXTURE_DIR="$ROOT/test/fixtures"`; the fixture is deliberately **not** in the app bundle. Missing `LT_FIXTURE_DIR` fails loudly.
+- **⚠️ Bridge add signatures were extended beyond the spec's literal shape.** The spec wrote `-addMagnet:savePath:resumeData:`, but its own mapping directive said to carry paused/limits and `TorrentAddOptions` does carry them. Both add methods are now `…savePath:paused:downloadLimit:uploadLimit:resumeData:`; the engine passes `-1` for nil limits (`add_torrent_params`' unlimited sentinel). **This was a judgment call, reported rather than hidden** — later pieces should assume the wider signature.
+- **⚠️ `status()` was pulled forward from 2f**, because asserting a torrent's *name* requires the frozen `Torrent.status()` surface. **2f can build on it rather than redo it.** The bridge returns raw `LTStatus` facts with no interpretation in Obj-C++; Swift maps them. Mapping decisions recorded in code:
+  - `progress` = `total_wanted_done / total_wanted` — **NOT** `torrent_status::progress`, which is "progress of the current task" and also moves during checking. Using it would have produced a silently-wrong number.
+  - `queued` = `paused && autoManaged` — libtorrent 2.x has **no queued `state_t`**; `torrent.cpp current_stats_state()` counts paused+auto-managed as queued.
+  - `state_t::finished` → `.seeding` (no finished case in `TorrentState`).
+  - `availability` = `0.0` (no field at ABI 2; the protocol allows "0.0 when unknown").
+- **ABI-2 facts learned from real compiler errors — do not rediscover these:**
+  - **`torrent_handle::name()` does not exist at ABI 2** (deprecated in 1.0). The name comes from `torrent_status::name`, populated by `query_name` and included in `status_flags_t::all()`.
+  - **`strong_typedef`'s conversion operator is `explicit` at ABI 2** (`units.hpp`), so `queue_position` needs `static_cast<NSInteger>(static_cast<int>(…))`.
+  - **libtorrent 2.x has no `torrent_count()`** — zero matches in public headers. The bridge seam uses `get_torrents().size()`.
+  - `paused` / `auto_managed` are **not** `torrent_status` fields at ABI 2 (ABI-1 only there) — they come from `torrent_handle::flags()`.
+  - `remove_torrent_impl` erases from the torrent list **synchronously**, so post-remove count assertions are deterministic.
+  - **Swift's Obj-C importer renames** `-statusForTorrent:` to `status(forTorrent:)` — call sites must use the Swift name.
+- **Test seams, not protocol:** `hasTorrent` / `torrentCount` exist on the bridge but are **not** in the frozen protocol, and `SelfTest` may not touch the bridge (2a-Q1(a)). The scenario therefore asserts protocol-level equivalents (`torrent(id:) != nil`, `torrents().count == 1`). `torrentCount` is currently unused by the engine — **2j's reload check will want it**.
+- **Resume-data semantics for 2j:** `addTorrentFile` with a blob always uses the `.torrent` data as the metadata source and layers resume fields underneath (libtorrent's documented `read_resume_data` pattern). `addMagnet` with a blob treats the blob as the identity/progress source and does **not** parse the magnet string. `savePath` always overrides resume-carried paths.
+- **Stubs remaining, and who owns them:** engine `setGlobalDownloadLimit`/`setGlobalUploadLimit`/`globalDownloadLimit`/`globalUploadLimit` (**2i**), `saveSessionState` (**2j**); `setEventHandler` is still store-only by design (**2f**). On `LibTorrentTorrent`: `files`/`filePriorities`/`setFileSelection`/`pieceStatus` (**2g**), `peers`/`trackers` (**2h**), per-torrent limits + `pause`/`resume`/`moveQueuePosition`/`setQueuePosition`/`setAutoManage` (**2i**), `saveResumeData` (**2j**). All throw `notImplemented(member:)` naming their piece.
+- **Minor follow-up:** `app/Sources/SelfTest.swift:17` has a comment saying "see step 2 executor risks in **breakdown.md**" — stale after the split, should read `breakdown-2.md`. It still resolves via the index. Fix it in the next code-touching piece.
 
 ### 2f · Alerts + status snapshots + event loop · EXEC · Deps: 2e · Est(goal): 30m · ⬜
 The largest piece — the plumbing everything else reports through.
