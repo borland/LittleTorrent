@@ -2,6 +2,7 @@
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
+#include <libtorrent/alert_types.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
@@ -68,6 +69,35 @@ bool parseInfoHash(NSString* hex, lt::sha1_hash& out)
     return true;
 }
 
+// Copies a torrent_handle's v1 info-hash out as the lowercase-hex string the
+// engine layer uses for TorrentID (same encoding as -addWithParams: above).
+//
+// Returns the EMPTY string for an invalid handle. libtorrent warns that a
+// torrent_alert's ``handle`` member "may be invalid" by the time the client
+// receives it (alert_types.hpp @ f842b09), so an alert can legitimately carry
+// no id; the engine layer treats an empty id as "no torrent to attribute this
+// to" rather than guessing.
+NSString* hexInfoHash(lt::torrent_handle const& h)
+{
+    if (!h.is_valid()) {
+        return @"";
+    }
+    lt::sha1_hash ih = h.info_hash();
+    std::string hex = lt::aux::to_hex(lt::span<char const>(ih.data(),
+                                                           static_cast<std::ptrdiff_t>(ih.size())));
+    return [NSString stringWithUTF8String:hex.c_str()];
+}
+
+// error_code -> NSString, or the empty string when no error is set.
+NSString* errorMessage(lt::error_code const& ec)
+{
+    if (!ec) {
+        return @"";
+    }
+    std::string message = ec.message();
+    return [NSString stringWithUTF8String:message.c_str()];
+}
+
 }  // namespace
 
 // Internal readwrite view so +[LTSession capabilities] can populate the
@@ -103,6 +133,33 @@ bool parseInfoHash(NSString* hex, lt::sha1_hash& out)
 @implementation LTStatus
 @end
 
+// Internal readwrite view so -popAlerts can populate the readonly public
+// properties (same pattern as LTCapabilities / LTStatus above).
+@interface LTAlert ()
+@property (nonatomic, readwrite) LTAlertKind kind;
+@property (nonatomic, readwrite, copy) NSString *torrentID;
+@property (nonatomic, readwrite, copy) NSString *message;
+@property (nonatomic, readwrite) NSInteger stateRaw;
+@end
+
+@implementation LTAlert
+@end
+
+// Builds an LTAlert with its fields defaulted, so each branch of
+// -alertFromLibTorrentAlert: only has to fill in what its alert type actually
+// carries. Declared AFTER the LTAlert () extension above: the public header's
+// properties are readonly, so the readwrite view must be visible here or the
+// assignments fail to compile.
+static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
+{
+    LTAlert* out = [[LTAlert alloc] init];
+    out.kind = kind;
+    out.torrentID = torrentID;
+    out.message = @"";
+    out.stateRaw = -1;
+    return out;
+}
+
 // Private helpers with C++ types — declared here (in the .mm) so the public
 // header stays pure Obj-C.
 @interface LTSession ()
@@ -111,6 +168,9 @@ bool parseInfoHash(NSString* hex, lt::sha1_hash& out)
                              paused:(BOOL)paused
                     downloadLimit:(NSInteger)downloadLimit
                       uploadLimit:(NSInteger)uploadLimit;
+// Maps one drained libtorrent alert onto an LTAlert, or nil when the alert
+// type is outside the piece-2b event set (see -popAlerts).
+- (nullable LTAlert *)alertFromLibTorrentAlert:(lt::alert *)alert;
 @end
 
 @implementation LTSession
@@ -418,6 +478,97 @@ bool parseInfoHash(NSString* hex, lt::sha1_hash& out)
     s.autoManaged = (h.flags() & lt::torrent_flags::auto_managed) ? YES : NO;
     s.hasMetadata = st.has_metadata;
     return s;
+}
+
+// MARK: Alerts (piece 2f)
+
+- (NSArray<LTAlert *> *)popAlerts
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: popAlerts called without a running session\n");
+        return @[];
+    }
+    // session_handle::pop_alerts(std::vector<alert*>*) @ f842b09. The session
+    // keeps owning the alert objects and they stay valid only until the NEXT
+    // pop_alerts call ("The session still owns these alerts ... You may not
+    // delete the alert objects"), so every fact is copied out into an LTAlert
+    // inside this call and nothing is freed here. Retaining a libtorrent alert
+    // past this point would be a use-after-free.
+    std::vector<lt::alert*> alerts;
+    _session->pop_alerts(&alerts);
+    NSMutableArray<LTAlert*>* drained = [NSMutableArray arrayWithCapacity:alerts.size()];
+    for (lt::alert* alert : alerts) {
+        if (LTAlert* mapped = [self alertFromLibTorrentAlert:alert]) {
+            [drained addObject:mapped];
+        }
+    }
+    return drained;
+}
+
+// lt::alert_cast<T>() performs the exact-type test (a->type() == T::alert_type)
+// and the static_cast for us (alert.hpp @ f842b09), so no dynamic_cast and no
+// guessing at type identities. Alert types outside the piece-2b event set fall
+// through to nil and -popAlerts drops them, which piece 2f's spec allows.
+- (LTAlert *)alertFromLibTorrentAlert:(lt::alert *)alert
+{
+    if (lt::add_torrent_alert* a = lt::alert_cast<lt::add_torrent_alert>(alert)) {
+        LTAlert* out = makeAlert(LTAlertKindAddTorrent, hexInfoHash(a->handle));
+        // "This alert is always posted when a torrent was attempted to be added
+        // and contains the return status of the add operation" (alert_types.hpp
+        // @ f842b09). A non-empty error therefore means the add FAILED, and the
+        // engine layer must not report that as EngineEvent.torrentAdded.
+        out.message = errorMessage(a->error);
+        return out;
+    }
+    if (lt::metadata_received_alert* a = lt::alert_cast<lt::metadata_received_alert>(alert)) {
+        return makeAlert(LTAlertKindMetadataReceived, hexInfoHash(a->handle));
+    }
+    if (lt::torrent_checked_alert* a = lt::alert_cast<lt::torrent_checked_alert>(alert)) {
+        return makeAlert(LTAlertKindTorrentChecked, hexInfoHash(a->handle));
+    }
+    if (lt::state_changed_alert* a = lt::alert_cast<lt::state_changed_alert>(alert)) {
+        LTAlert* out = makeAlert(LTAlertKindStateChanged, hexInfoHash(a->handle));
+        // torrent_status::state_t — the same numeric set LTStatus.stateRaw
+        // exposes; the engine layer owns the mapping onto TorrentState.
+        out.stateRaw = static_cast<NSInteger>(a->state);
+        return out;
+    }
+    if (lt::torrent_finished_alert* a = lt::alert_cast<lt::torrent_finished_alert>(alert)) {
+        return makeAlert(LTAlertKindTorrentFinished, hexInfoHash(a->handle));
+    }
+    if (lt::torrent_paused_alert* a = lt::alert_cast<lt::torrent_paused_alert>(alert)) {
+        return makeAlert(LTAlertKindTorrentPaused, hexInfoHash(a->handle));
+    }
+    if (lt::torrent_resumed_alert* a = lt::alert_cast<lt::torrent_resumed_alert>(alert)) {
+        // Carries no resulting state — the engine layer deliberately emits no
+        // event for it rather than guessing one (see LibTorrentEngine.mapAlert).
+        return makeAlert(LTAlertKindTorrentResumed, hexInfoHash(a->handle));
+    }
+    if (lt::save_resume_data_alert* a = lt::alert_cast<lt::save_resume_data_alert>(alert)) {
+        return makeAlert(LTAlertKindSaveResumeData, hexInfoHash(a->handle));
+    }
+    if (lt::save_resume_data_failed_alert* a =
+            lt::alert_cast<lt::save_resume_data_failed_alert>(alert)) {
+        LTAlert* out = makeAlert(LTAlertKindSaveResumeDataFailed, hexInfoHash(a->handle));
+        out.message = errorMessage(a->error);
+        return out;
+    }
+    if (lt::log_alert* a = lt::alert_cast<lt::log_alert>(alert)) {
+        LTAlert* out = makeAlert(LTAlertKindLog, @"");
+        // log_alert::log_message() -> char const* (the ABI-1 msg() is gone).
+        out.message = [NSString stringWithUTF8String:a->log_message()];
+        return out;
+    }
+    if (lt::session_error_alert* a = lt::alert_cast<lt::session_error_alert>(alert)) {
+        LTAlert* out = makeAlert(LTAlertKindSessionError, @"");
+        // The diagnostic string is private to the alert; message() is its
+        // documented accessor and carries more than `error` alone.
+        std::string message = a->message();
+        out.message = [NSString stringWithUTF8String:message.c_str()];
+        return out;
+    }
+    // Outside the piece-2b event set — dropped by -popAlerts.
+    return nil;
 }
 
 @end

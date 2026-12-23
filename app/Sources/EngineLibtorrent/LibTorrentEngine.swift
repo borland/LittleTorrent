@@ -9,16 +9,18 @@ import Foundation
 // The engine conforms to the frozen 2b `TorrentEngine` protocol. Piece 2d
 // implements lifecycle (start/stop), engine info, and capabilities by wrapping
 // `LTSession`; piece 2e implements add/remove and the torrent-access lookups
-// (handle objects live in LibTorrentTorrent.swift). Members owned by later
-// pieces (2f–2j) are honest stubs — they throw or return empty — until those
-// pieces land. The protocol surface itself is never changed from here
-// (frozen at 2b's commit).
+// (handle objects live in LibTorrentTorrent.swift); piece 2f implements the
+// alert loop that turns bridge alerts into `EngineEvent` deliveries. Members
+// owned by later pieces (2g–2j) are honest stubs — they throw or return empty —
+// until those pieces land. The protocol surface itself is never changed from
+// here (frozen at 2b's commit).
 //
 // Decision 2a-Q3(b): ONE serial DispatchQueue owns all libtorrent/bridge
-// session access; the public API is `async`; events will be delivered to
-// `@MainActor` handler closures once the alert loop lands (2f). The protocol's
-// synchronous properties (engineInfo, capabilities) resolve stateless bridge
-// facts once at init — they touch no session state, so they need no queue.
+// session access; the public API is `async`; events are delivered to
+// `@MainActor` handler closures by the ~100 ms alert-popping loop below. The
+// protocol's synchronous properties (engineInfo, capabilities) resolve
+// stateless bridge facts once at init — they touch no session state, so they
+// need no queue.
 
 // MARK: - Errors
 
@@ -60,6 +62,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     private var eventHandler: EngineEventHandler?
     // TorrentID -> handle object, queue-confined like everything above.
     private var torrents: [TorrentID: LibTorrentTorrent] = [:]
+    // The ~100 ms alert-popping timer (decision 2a-Q3(b)). Armed in start(),
+    // cancelled in stop(); queue-confined like everything above.
+    private var alertTimer: DispatchSourceTimer?
 
     // Immutable, stateless bridge facts resolved once at init.
     private let engineInfoValue: EngineInfo
@@ -112,6 +117,8 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 // (session-state persistence). Piece 2d maps only savePath and
                 // DHT — the full surface LTSession's init accepts.
                 self.settings = settings
+                // Piece 2f: the alert loop starts with the session.
+                self.armAlertTimer()
                 continuation.resume()
             }
         }
@@ -120,6 +127,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     func stop() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
+                // Cancel the alert loop BEFORE tearing the session down, so no
+                // pop can race the teardown.
+                self.stopAlertTimer()
                 // Synchronous teardown inside the bridge (~lt::session blocks
                 // until its internal threads finish).
                 self.session?.stop()
@@ -140,9 +150,11 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     func setEventHandler(_ handler: EngineEventHandler?) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
-                // Stored now; delivery through the ~100 ms alert-popping loop
-                // on @MainActor lands with piece 2f (decision 2a-Q3(b), and
-                // the plain-closures choice recorded in EngineEvent.swift).
+                // Piece 2f lands the delivery side: the ~100 ms alert-popping
+                // loop on this queue maps bridge alerts onto EngineEvent values
+                // and hops them to @MainActor (decision 2a-Q3(b), and the
+                // plain-closures choice recorded in EngineEvent.swift). Storing
+                // the handler is all registration has to do.
                 self.eventHandler = handler
                 continuation.resume()
             }
@@ -248,6 +260,130 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 continuation.resume(returning: self.torrents[id])
             }
         }
+    }
+
+    // MARK: - Alerts + event loop (piece 2f)
+
+    /// Arms the ~100 ms alert-popping timer on the engine's serial queue.
+    ///
+    /// Decision 2a-Q3(b): one serial queue owns all libtorrent/bridge access
+    /// and an internal timer pops alerts — the canonical libtorrent polling
+    /// pattern. Must be called on `queue`.
+    private func armAlertTimer() {
+        stopAlertTimer()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler { [weak self] in
+            // Fires on `queue`, so the single-queue rule holds.
+            self?.drainAlerts()
+        }
+        timer.resume()
+        alertTimer = timer
+    }
+
+    /// Cancels the alert timer. Must be called on `queue`.
+    private func stopAlertTimer() {
+        alertTimer?.cancel()
+        alertTimer = nil
+    }
+
+    /// Pops the session's pending alerts and delivers the mapped events.
+    ///
+    /// Runs on the engine's serial queue. Alerts are popped whether or not a
+    /// handler is registered: libtorrent's alert queue is bounded and drops
+    /// alerts when it overflows, so draining unconditionally keeps it bounded.
+    /// With no handler registered the mapped events are simply discarded.
+    private func drainAlerts() {
+        guard let session = session else { return }
+        // The bridge copies every fact out of each libtorrent alert *within*
+        // the pop — the session owns those objects and they stay valid only
+        // until the next pop — so the LTAlerts below outlive the call safely.
+        let alerts = session.popAlerts()
+        guard !alerts.isEmpty else { return }
+        var events: [EngineEvent] = []
+        events.reserveCapacity(alerts.count)
+        for alert in alerts {
+            if let event = Self.mapAlert(alert) {
+                events.append(event)
+            }
+        }
+        guard !events.isEmpty, let handler = eventHandler else { return }
+        // Decision 2a-Q3(b) + EngineEvent.swift: delivery is a plain
+        // @MainActor handler closure, NOT an AsyncStream. One Task per pop
+        // keeps the events of a single pop in order.
+        Task { @MainActor in
+            for event in events {
+                handler(event)
+            }
+        }
+    }
+
+    /// Maps a raw bridge alert onto the frozen 2b event set, or nil when the
+    /// alert carries no event.
+    ///
+    /// All interpretation lives here (Swift); the Obj-C++ bridge only reports
+    /// which libtorrent alert it was and copies out the raw facts
+    /// (thin-and-mechanical rule).
+    private static func mapAlert(_ alert: LTAlert) -> EngineEvent? {
+        switch alert.kind {
+        case .addTorrent:
+            // add_torrent_alert is posted for EVERY add attempt, successful or
+            // not; a non-empty message is libtorrent's add error, and a failed
+            // add must not be reported as EngineEvent.torrentAdded.
+            guard alert.message.isEmpty,
+                  let torrentID = Self.alertTorrentID(alert) else { return nil }
+            return .torrentAdded(id: torrentID)
+        case .metadataReceived:
+            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
+            return .metadataReceived(id: torrentID)
+        case .torrentChecked:
+            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
+            return .hashChecked(id: torrentID)
+        case .stateChanged:
+            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
+            // Same state_t numeric set the status snapshot maps.
+            return .stateChanged(id: torrentID,
+                                 state: LibTorrentTorrent.mapStateRaw(alert.stateRaw))
+        case .torrentFinished:
+            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
+            return .torrentFinished(id: torrentID)
+        case .torrentPaused:
+            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
+            // Unambiguous: the torrent is paused.
+            return .stateChanged(id: torrentID, state: .paused)
+        case .torrentResumed:
+            // Deliberately NO event. torrent_resumed_alert carries no resulting
+            // state, and inventing one would be a guess; real transitions
+            // arrive via state_changed_alert, and state/progress is polled
+            // through Torrent.status() anyway (progress is never evented).
+            return nil
+        case .saveResumeData:
+            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
+            return .resumeDataSaved(id: torrentID)
+        case .saveResumeDataFailed:
+            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
+            return .resumeDataFailed(id: torrentID, message: alert.message)
+        case .log:
+            return .sessionLog(message: alert.message)
+        case .sessionError:
+            return .sessionLog(message: alert.message)
+        default:
+            // LTAlertKind is an NS_ENUM imported from Obj-C, so Swift treats it
+            // as possibly carrying unknown values — exhaustive-without-default
+            // is a warning here and an error in the Swift 6 language mode.
+            // Dropping an unrecognised kind is the honest behaviour: the bridge
+            // only ever emits the cases above.
+            return nil
+        }
+    }
+
+    /// The torrent an alert is attributable to, or nil when it carries no id.
+    ///
+    /// Log/session-error alerts are session-level, and libtorrent warns that a
+    /// torrent alert's handle "may be invalid" by the time it is received —
+    /// dropping such an alert beats attributing it to a guessed torrent.
+    private static func alertTorrentID(_ alert: LTAlert) -> TorrentID? {
+        alert.torrentID.isEmpty ? nil : alert.torrentID
     }
 
     // MARK: - Members owned by later pieces (honest stubs until 2f–2j land)

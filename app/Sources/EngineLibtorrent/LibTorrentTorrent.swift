@@ -81,19 +81,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         if raw.paused {
             state = raw.autoManaged ? .queued : .paused
         } else {
-            switch raw.stateRaw {
-            case 1: state = .checking            // checking_files
-            case 2: state = .fetchingMetadata    // downloading_metadata
-            case 3: state = .downloading         // downloading
-            case 4: state = .seeding             // finished (see above)
-            case 5: state = .seeding             // seeding
-            case 7: state = .checkingResumeData  // checking_resume_data
-            default:
-                // The ABI-2 state_t set is exactly {1,2,3,4,5,7}; anything
-                // else is a libtorrent version drift — report the conservative
-                // non-active state rather than guessing.
-                state = .checking
-            }
+            state = Self.mapStateRaw(raw.stateRaw)
         }
 
         let remaining = raw.wantedSize - raw.wantedDone
@@ -123,6 +111,34 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
             autoManaged: raw.autoManaged,
             hasMetadata: raw.hasMetadata
         )
+    }
+
+    /// Maps a libtorrent `torrent_status::state_t` numeric value onto the
+    /// frozen `TorrentState`.
+    ///
+    /// Shared by the status snapshot above (piece 2e) and the alert loop's
+    /// `state_changed_alert` mapping (piece 2f) so the two can never disagree.
+    ///
+    /// Mapping notes (verified against the vendored headers @ f842b09):
+    /// - `state_t::finished` (4 — all wanted pieces present, some files
+    ///   filtered) maps to `.seeding`; `TorrentState` has no finished case.
+    /// - libtorrent 2.x has **no** queued `state_t`. "Queued" is represented as
+    ///   paused + auto-managed, which `mapStatus` derives from the handle flags
+    ///   rather than from `state_t` (see torrent.cpp current_stats_state()).
+    static func mapStateRaw(_ raw: NSInteger) -> TorrentState {
+        switch raw {
+        case 1: return .checking            // checking_files
+        case 2: return .fetchingMetadata    // downloading_metadata
+        case 3: return .downloading         // downloading
+        case 4: return .seeding             // finished (see above)
+        case 5: return .seeding             // seeding
+        case 7: return .checkingResumeData  // checking_resume_data
+        default:
+            // The ABI-2 state_t set is exactly {1,2,3,4,5,7}; anything else is
+            // a libtorrent version drift — report the conservative non-active
+            // state rather than guessing.
+            return .checking
+        }
     }
 
     // MARK: - Members owned by later pieces (honest stubs until 2g–2j land)

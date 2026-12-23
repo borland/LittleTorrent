@@ -77,6 +77,64 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// Which libtorrent alert an LTAlert was built from (piece 2f).
+///
+/// One case per member of the piece-2b event set that an alert can carry,
+/// plus the two pause/resume alerts and the session-level diagnostics. The
+/// bridge never decides what an alert *means* — it reports which alert it was
+/// and copies out the raw facts; the Swift engine layer owns the mapping onto
+/// EngineEvent (thin-and-mechanical rule).
+typedef NS_ENUM(NSInteger, LTAlertKind) {
+    /// add_torrent_alert — posted always on an add attempt; `message` carries
+    /// libtorrent's add error when the add failed (empty on success).
+    LTAlertKindAddTorrent = 0,
+    /// metadata_received_alert — metadata arrived for a metadata-less add.
+    LTAlertKindMetadataReceived,
+    /// torrent_checked_alert — hash checking completed.
+    LTAlertKindTorrentChecked,
+    /// state_changed_alert — `stateRaw` carries the new torrent_status::state_t.
+    LTAlertKindStateChanged,
+    /// torrent_finished_alert — all wanted data present, torrent seeding.
+    LTAlertKindTorrentFinished,
+    /// torrent_paused_alert — a pause request took effect.
+    LTAlertKindTorrentPaused,
+    /// torrent_resumed_alert — a resume request took effect. Carries no
+    /// resulting state (see LTSession.mm).
+    LTAlertKindTorrentResumed,
+    /// save_resume_data_alert — resume data was generated.
+    LTAlertKindSaveResumeData,
+    /// save_resume_data_failed_alert — `message` carries the failure reason.
+    LTAlertKindSaveResumeDataFailed,
+    /// log_alert — `message` carries the log line.
+    LTAlertKindLog,
+    /// session_error_alert — `message` carries the diagnostic.
+    LTAlertKindSessionError,
+};
+
+/// One drained libtorrent alert, reduced to raw facts (piece 2f).
+///
+/// Deliberately raw, like LTStatus: a kind identifier plus the payload fields
+/// the piece-2b event set needs. No libtorrent enums, no interpretation, no
+/// policy — the Swift engine layer maps these onto EngineEvent.
+@interface LTAlert : NSObject
+
+/// Which libtorrent alert this was built from.
+@property (nonatomic, readonly) LTAlertKind kind;
+/// The torrent's info-hash as a lowercase-hex string, or the empty string for
+/// alerts that are not torrent-specific (log, session error) or whose handle
+/// was already invalid. libtorrent warns that a torrent alert's handle "may be
+/// invalid" by the time it is received, so an empty id is possible.
+@property (nonatomic, readonly, copy) NSString *torrentID;
+/// Human-readable payload: libtorrent's add error (-addTorrent), the failure
+/// reason (-SaveResumeDataFailed), the log line (-Log) or the diagnostic
+/// (-SessionError). Empty when the kind carries no message.
+@property (nonatomic, readonly, copy) NSString *message;
+/// torrent_status::state_t numeric value for -StateChanged; -1 for every other
+/// kind. The engine maps it (the same mapping LTStatus.stateRaw uses).
+@property (nonatomic, readonly) NSInteger stateRaw;
+
+@end
+
 /// One libtorrent session. Maps ~1:1 onto lt::session:
 ///   -initWithSavePath:dhtEnabled:  stores the session properties
 ///   -start                         creates the lt::session
@@ -85,6 +143,7 @@ NS_ASSUME_NONNULL_BEGIN
 ///   -removeTorrent                 remove a torrent (optionally its files)
 ///   -torrentCount / -hasTorrent    test seams
 ///   -statusForTorrent              raw status facts (LTStatus)
+///   -popAlerts                     drain pending alerts (LTAlert)
 ///
 /// Callers must serialize -start/-stop with each other and with any other
 /// per-session bridge calls; the Swift engine layer owns that serialization
@@ -186,6 +245,21 @@ NS_ASSUME_NONNULL_BEGIN
 /// Raw status facts for a torrent (see LTStatus), or nil if the session is
 /// not running or no torrent with that info-hash exists.
 - (nullable LTStatus *)statusForTorrent:(NSString *)infoHash;
+
+// MARK: Alerts (piece 2f)
+
+/// Drains the session's pending libtorrent alerts into LTAlert objects.
+///
+/// Returns an empty array when the session is not running. Alert types outside
+/// the piece-2b event set are skipped rather than reported (piece 2f's spec
+/// allows unhandled alerts to be dropped); the alert mask configured at -start
+/// already restricts which categories are ever posted.
+///
+/// Ownership: libtorrent's session keeps owning the alert objects and they stay
+/// valid only until the NEXT -popAlerts call (session_handle.hpp @ f842b09),
+/// so every fact is copied out into an LTAlert here and nothing is deleted.
+/// Callers must not retain the underlying libtorrent alerts.
+- (NSArray<LTAlert *> *)popAlerts;
 
 @end
 
