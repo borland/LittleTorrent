@@ -16,19 +16,17 @@ name: LittleTorrent
 
 options:
   bundleIdPrefix: com.littorrent
-  # Deployment target is intentionally NOT set here.
-  # CMAKE_OSX_DEPLOYMENT_TARGET in build/libtorrent/CMakeCache.txt is present
-  # but empty (`CMAKE_OSX_DEPLOYMENT_TARGET:STRING=`), so there is no pinned
-  # value to mirror, and none was invented. The target therefore takes the
-  # host/SDK default. Piece 1i verifies the linker accepts whatever this
-  # resolves to; if a pinned deployment target is decided later, set it here as
-  # `deploymentTarget: { macOS: "<version>" }` and keep libtorrent's CMake
-  # cache in agreement.
 
 targets:
   LittleTorrent:
     type: application
     platform: macOS
+    # Minimum OS, pinned by user decision ("target macOS 27 or above").
+    # This MUST match -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh;
+    # a mismatch makes the linker warn that libtorrent's objects were built for
+    # a newer macOS version than the app is linking as.
+    deploymentTarget:
+      macOS: "27.0"
     sources:
       - path: app/Sources
     settings:

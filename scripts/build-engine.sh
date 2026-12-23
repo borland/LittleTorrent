@@ -35,12 +35,20 @@ echo "Configuring libtorrent with $CM ..." >&2
 # onto its built-in crypto path (CommonCrypto on Apple platforms) and stops
 # CMake from finding a Homebrew OpenSSL, which would make the build depend on
 # something outside the repo. Do not remove it.
+# -DCMAKE_OSX_DEPLOYMENT_TARGET is a user decision ("target macOS 27 or above"),
+# and it MUST stay in agreement with `deploymentTarget` in app/project.yml.
+# Leaving it empty makes CMake tag these objects with the host SDK version
+# (27.3) while the app target links as an older version, which the linker
+# reports as:
+#   ld: warning: object file (...libtorrent-rasterbar.a[...]) was built for
+#   newer 'macOS' version (27.3) than being linked (27.2)
 env -u BOOST_ROOT "$CM" \
   -S "$ROOT/vendor/libtorrent" \
   -B "$ROOT/build/libtorrent" \
   -G "Unix Makefiles" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
   -DBUILD_SHARED_LIBS=OFF \
   -Dencryption=ON \
   -Ddht=ON \
