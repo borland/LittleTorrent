@@ -40,6 +40,17 @@ targets:
         # Synthesize Info.plist from build settings so no extra Info.plist
         # file has to be tracked alongside this spec.
         GENERATE_INFOPLIST_FILE: "YES"
+        # Expose the ObjC bridge to Swift, and wire the statically built
+        # libtorrent into the app target. Paths are relative to app/
+        # ($(SRCROOT) for this target).
+        SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/Sources/Bridge/Bridging-Header.h"
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../vendor/libtorrent/include
+          - $(SRCROOT)/../vendor/boost
+        LIBRARY_SEARCH_PATHS:
+          - $(SRCROOT)/../build/libtorrent
+        OTHER_LDFLAGS:
+          - -ltorrent-rasterbar
 
 # Explicit shared scheme so the build is reproducible from the command line
 # (`xcodebuild -scheme LittleTorrent`). XcodeGen writes schemes into the
