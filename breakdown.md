@@ -4,7 +4,7 @@ Decomposition of `plan.md`'s next steps into small, sequentially executable piec
 
 Status: **STEP 1 COMPLETE** (2026-12-24) — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e ✅, 1f ✅, 1h ✅, 1i ✅, 1j ✅, 1k ✅; **1g skipped (not needed — libtorrent compiled with zero patches)**. The scaffolding builds and verifies end to end from a clean tree in ~42 s.
 
-**STEP 2 DECOMPOSED 2026-12-24** — 11 pieces, **2a–2k**. 2a (the only DECISION) is ✅ resolved: **Q1(a) single app target + directory discipline, Q2(b) `TorrentEngine` + `Torrent` role split, Q3(b) serial queue + async/await**. **Next up: 2b** (pure-Swift protocol + value types), then 2c, then the critical path 2d → 2e → 2f → 2g/2h/2i → 2j → 2k. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
+**STEP 2 DECOMPOSED 2026-12-24** — 11 pieces, **2a–2k**. Progress: **2a ✅** (the only DECISION — **Q1(a) single app target + directory discipline, Q2(b) `TorrentEngine` + `Torrent` role split, Q3(b) serial queue + async/await**), **2b ✅** (pure-Swift protocol + value types). **Next up: 2c** (selftest harness + nullability fix), then the critical path 2d → 2e → 2f → 2g/2h/2i → 2j → 2k. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
 
 ## Execution protocol (for the loop)
 
@@ -220,7 +220,7 @@ Capability modelling is **not** a question — `decisions.md` already decides it
 
 **Done:** `decisions.md` contains a new dated entry answering Q1/Q2/Q3 (orchestrator records it); the answers are echoed in this file under each question. No code changes.
 
-### 2b · TorrentEngine protocol + value types (pure Swift) · EXEC · Deps: 2a · Est(goal): 25m · ⬜
+### 2b · TorrentEngine protocol + value types (pure Swift) · EXEC · Deps: 2a · Est(goal): 25m · ✅ 2026-12-24
 Write the protocol surface and its value types in the location chosen by 2a-Q1. Pure Swift only: **no** bridge/Obj-C imports, **no** libtorrent names or concepts (`torrent_handle`, `session_params`, `alert_mask`, …), Foundation limited to portable types (`Data`, `URL`, `Date`). This is the stable boundary — name things in UI terms, not libtorrent terms.
 
 Required surface (per `plan.md` item 2; exact spellings are the executor's, following 2a-Q2):
@@ -231,6 +231,17 @@ Required surface (per `plan.md` item 2; exact spellings are the executor's, foll
 Deliverable includes a compilation-proof: the file(s) build as part of the app target. Do **not** build a mock engine here (step 3 may want one; not this step's scope).
 
 **Done:** `scripts/generate-app-project.sh` (if `project.yml` changed) then `xcodebuild -project app/LittleTorrent.xcodeproj -scheme LittleTorrent -destination 'platform=macOS,arch=arm64' -derivedDataPath build/DerivedData build` prints `** BUILD SUCCEEDED **`. Boundary audit, non-vacuous both ways: (1) `grep -rn 'LTSession\|LTAlert\|#include\|@import' <engine-core-dir>` prints nothing, and (2) the same grep pattern run over `app/Sources/Bridge/` prints matches (proving the pattern works); (3) `grep -rni 'torrent_handle\|session_params\|settings_pack\|alert_mask\|openssl\|commoncrypto' <engine-core-dir>` prints nothing, with positive control `grep -rni 'capabilit' <engine-core-dir>` non-empty. Feature coverage, each non-empty (case-insensitive) in `<engine-core-dir>`: `capabilit`, `magnet`, `priorit`, `piece`, `peer`, `tracker`, `limit`, `queue`, `resume`, `status`, `pause`, `finish`. (`<engine-core-dir>` = the 2a-Q1(a) `app/Sources/Engine/`, or the corresponding package target dir under (b)/(c).)
+
+**Executed 2026-12-24 — notes for later pieces:**
+- Five new pure-Swift files in `app/Sources/Engine/`: `EngineProtocols.swift`, `EngineSession.swift`, `TorrentStatus.swift`, `TorrentContent.swift`, `EngineEvent.swift`. `** BUILD SUCCEEDED **`, exit 0, **zero Swift warnings** from those files. All five produced `.o` intermediates.
+- **Boundary audits pass, and each negative grep has a working positive control** — this is the enforcement mechanism for decision 2a-Q1(a), so it matters that they are not vacuous: `LTSession|LTAlert|#include|@import` over `Engine/` → nothing, while the same pattern over `Bridge/` → `SmokeBridge.mm:3:#include <libtorrent/version.hpp>`. Likewise `torrent_handle|session_params|settings_pack|alert_mask|openssl|commoncrypto` over `Engine/` → nothing, with `capabilit` → 9 matches. Feature coverage non-empty for all twelve required terms.
+- **Event delivery = plain `@MainActor` handler closures, NOT `AsyncStream`** — the choice 2a-Q3 left to the executor. Recorded in the `EngineEvent.swift` header comment citing 2a-Q3, so later pieces must not vary it. `typealias EngineEventHandler = @MainActor (EngineEvent) -> Void`, registered via `TorrentEngine.setEventHandler(_:)`. **Progress is polled via status, not evented.**
+- **The protocol surface is now frozen.** The executor added four things beyond 2b's enumerated list — `TorrentStatus.hasMetadata`, `TorrentFile.progress`, `SessionSettings.maxActiveDownloads/Seeds/Torrents`, and per-torrent limit *getters* — because 2g/2i/2j each need them and the surface freezes at this commit. **Later pieces must not change the `Engine/` surface without an orchestrator-approved boundary change**; if one genuinely needs a new member, report it rather than editing the protocol.
+- **Discovery worth keeping:** `Foundation` was reaching the Swift files *transitively through the bridging header* (`SmokeBridge.h` → `#import <Foundation/Foundation.h>`), which compiles but is fragile — **2d changes that header**. The executor added explicit `import Foundation` to the three files using `Data`/`URL`. Only `Data` and `URL` are used (portable types, per spec).
+- **Swift 6 strict concurrency is clean by design:** `TorrentEngine` and `Torrent` are `Sendable`; value types are `Sendable, Hashable`; the handler is `@MainActor`-isolated. `TorrentID` is a lowercase-hex info-hash string typealias; lookup is `torrents() async -> [TorrentID: any Torrent]` and `torrent(id:) async -> (any Torrent)?`.
+- **Gotcha for verifying wiring:** xcodegen writes **group-relative** paths into `project.pbxproj`, so `grep 'Sources/Engine'` in the pbxproj returns 0 even though the files *are* wired in. Verify via `grep -n 'Engine' project.pbxproj` or the `.o` intermediates instead.
+- `app/project.yml` needed **no** sources change — `sources: - path: app/Sources` already covers `Engine/` recursively. Regeneration was run anyway and is idempotent.
+- The `?? "<nil>"` workaround from step 1 was **not** replicated (2c removes the existing instance).
 
 ### 2c · Selftest harness + nullability fix · EXEC · Deps: 2a · Est(goal): 20m · ⬜
 Establish the verification vehicle every later piece extends, and pay down the nullability debt now.
