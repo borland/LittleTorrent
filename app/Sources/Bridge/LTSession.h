@@ -77,6 +77,53 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// Raw facts for one file within a torrent (piece 2g).
+///
+/// Deliberately raw, like LTStatus: the bridge copies out the file's index, its
+/// path inside the torrent, its size, and how many bytes of it are present. The
+/// 0.0...1.0 fraction the engine protocol asks for is computed on the Swift
+/// side, never here (thin-and-mechanical rule).
+@interface LTFile : NSObject
+
+/// File index within the torrent (0-based, stable for the torrent's lifetime).
+@property (nonatomic, readonly) NSInteger index;
+/// The file's path *inside the torrent* — path components joined with '/' —
+/// NOT an on-disk path. Taken from libtorrent's `file_storage::layout()`, which
+/// returns the ORIGINAL paths as the .torrent file declares them rather than
+/// libtorrent's de-duplicated or corrected ones.
+///
+/// Note the version-dependent shape, which is libtorrent's and is reported
+/// verbatim rather than normalised: a **v2** torrent's file tree is rooted at
+/// the torrent's own name (torrent_info.cpp passes the torrent name as
+/// extract_files2's root_dir), so its paths carry the torrent-name prefix —
+/// "someTorrent/a" — whereas a v1 torrent's paths do not ("foo/bar.txt"). Both
+/// are the torrent-relative path libtorrent itself uses on disk.
+@property (nonatomic, readonly, copy) NSString *name;
+/// File size in bytes.
+@property (nonatomic, readonly) long long size;
+/// Number of bytes of this file known to be present locally, 0 ... size.
+@property (nonatomic, readonly) long long downloaded;
+
+@end
+
+/// Raw piece-level facts for a torrent (piece 2g).
+///
+/// One object rather than three separate queries: piece count, piece length and
+/// the presence bitmap are all read from the same torrent_info/handle snapshot,
+/// so they cannot disagree with each other.
+@interface LTPieceInfo : NSObject
+
+/// Total number of pieces.
+@property (nonatomic, readonly) NSInteger pieceCount;
+/// Size of each piece in bytes (the last piece may be smaller).
+@property (nonatomic, readonly) NSInteger pieceLength;
+/// Per-piece presence, **one byte per piece** indexed by piece index: 0 =
+/// absent, 1 = fully present locally (downloaded and hash-checked). Length
+/// equals pieceCount, so an empty torrent yields an empty (zero-length) blob.
+@property (nonatomic, readonly, copy) NSData *presenceBits;
+
+@end
+
 /// Which libtorrent alert an LTAlert was built from (piece 2f).
 ///
 /// One case per member of the piece-2b event set that an alert can carry,
@@ -143,6 +190,10 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 ///   -removeTorrent                 remove a torrent (optionally its files)
 ///   -torrentCount / -hasTorrent    test seams
 ///   -statusForTorrent              raw status facts (LTStatus)
+///   -filesForTorrent               raw file list (LTFile)
+///   -filePrioritiesForTorrent      raw download priorities
+///   -setFilePrioritiesForTorrent   set every file's priority
+///   -pieceInfoForTorrent           raw piece facts (LTPieceInfo)
 ///   -popAlerts                     drain pending alerts (LTAlert)
 ///
 /// Callers must serialize -start/-stop with each other and with any other
@@ -245,6 +296,56 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// Raw status facts for a torrent (see LTStatus), or nil if the session is
 /// not running or no torrent with that info-hash exists.
 - (nullable LTStatus *)statusForTorrent:(NSString *)infoHash;
+
+// MARK: Files, priorities & pieces (piece 2g)
+
+/// Raw facts for every file in a torrent (see LTFile), ordered by file index.
+///
+/// Returns nil if the session is not running, the info-hash is unknown, or the
+/// torrent has no metadata yet. An EMPTY array is different from nil: it means
+/// the torrent answered and genuinely has no files. Callers must not read an
+/// empty result as "query failed".
+- (nullable NSArray<LTFile *> *)filesForTorrent:(NSString *)infoHash;
+
+/// Raw download priority of every file, indexed by file index (parallel to
+/// -filesForTorrent:). One NSNumber per file carrying the RAW priority value —
+/// libtorrent's scale is 8-bit, not boolean (download_priority.hpp @ f842b09:
+/// dont_download = 0, low_priority = 1, default_priority = 4, top_priority =
+/// 7). The bridge does NOT interpret these: mapping them onto the protocol's
+/// two-case FilePriority is the Swift engine layer's job.
+///
+/// Returns nil if the session is not running, the info-hash is unknown, or the
+/// torrent has no metadata. Note that pad files always report 0.
+- (nullable NSArray<NSNumber *> *)filePrioritiesForTorrent:(NSString *)infoHash;
+
+/// Sets the download priority of every file at once, via
+/// torrent_handle::prioritize_files(). `priorities` must carry exactly one entry
+/// per file (see -filePrioritiesForTorrent: for the raw encoding); libtorrent
+/// clamps values above its top priority and forces pad files to 0 itself.
+///
+/// Returns NO if the session is not running, the info-hash is unknown, the
+/// torrent has no metadata, an entry is out of the 0...255 range, or the array
+/// length does not match the torrent's file count.
+///
+/// TIMING — callers MUST poll: torrent_handle::prioritize_files() is an
+/// *asynchronous* call, and the torrent only records the new priorities when the
+/// underlying disk job completes (torrent_handle.hpp @ f842b09 documents this
+/// and points at file_prio_alert as the synchronisation point). Reading the
+/// priorities back immediately may still return the previous values. The frozen
+/// engine surface exposes no file-priority alert to wait on, so a bounded poll
+/// is the only correct way to observe the write.
+///
+/// The selector is written `-setFilePriorities:forTorrent:` rather than
+/// `-setFilePrioritiesForTorrent:priorities:` because Swift's Obj-C importer
+/// renames the latter into a shape that is not guessable from the selector;
+/// with the value parameter first the Swift name is unambiguously
+/// `setFilePriorities(_:forTorrent:)`.
+- (BOOL)setFilePriorities:(NSArray<NSNumber *> *)priorities
+               forTorrent:(NSString *)infoHash;
+
+/// Piece count, piece length and per-piece presence for a torrent (see
+/// LTPieceInfo), or nil under the same conditions as -filesForTorrent:.
+- (nullable LTPieceInfo *)pieceInfoForTorrent:(NSString *)infoHash;
 
 // MARK: Alerts (piece 2f)
 

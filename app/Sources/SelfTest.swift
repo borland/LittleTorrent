@@ -41,6 +41,7 @@ enum SelfTest {
         "addremove": addremoveScenario,
         "status": statusScenario,
         "alerts": alertsScenario,
+        "files": filesScenario,
     ]
 
     // MARK: - Scenarios
@@ -430,6 +431,237 @@ enum SelfTest {
             report(scenario, "execution", passed: false,
                    detail: "scenario did not finish within 15s")
         }
+        return outcome.value
+    }
+
+    /// `files` (piece 2g): the file list, the priority round-trip and the
+    /// piece-status snapshot report real facts about a genuinely MULTI-FILE
+    /// torrent.
+    ///
+    /// Fixture: `test/fixtures/multifile.torrent` — libtorrent's own
+    /// `test/test_torrents/v2_identical_files.torrent`, copied unmodified. It was
+    /// verified multi-file BEFORE any assertion was built on it: its info dict
+    /// carries `files` as a LIST of 3 entries (`a`, `b`, `c`, 65536 bytes each,
+    /// 196608 total), 12 pieces of 16384 bytes, and no `announce` / `url-list`
+    /// key at all — so nothing here can touch the network (decisions.md
+    /// real-torrent caveat). Its validity is not this scenario's assumption
+    /// either: libtorrent's own `test/test_torrent_info.cpp` loads the same file.
+    ///
+    /// Three checks:
+    ///  1. `file-count` — the exact file count, every file's index, name and
+    ///     size, and every file's progress being 0.0 (nothing is on disk).
+    ///  2. `priorities-roundtrip` — deselect one file, read the priorities back,
+    ///     re-select it and read them back again.
+    ///  3. `piece-status` — the exact piece count and piece length, a bitmap as
+    ///     long as the piece count, and every piece absent.
+    ///
+    /// NON-VACUITY, by construction:
+    ///  - Every asserted value is the fixture's real content (decoded from its
+    ///    bencode), not "count >= 2" on an unverified fixture.
+    ///  - The round-trip reads the BASELINE before writing anything, so the
+    ///    "don't download" subset is provably different from the default; it then
+    ///    requires the files it NEVER wrote to still read back as they did, so a
+    ///    write that clobbered the whole torrent fails too. libtorrent's priority
+    ///    write is asynchronous, so both reads are bounded polls: a write that
+    ///    never lands fails instead of passing.
+    ///  - `piecesPresent == 0` against an exact pieceCount fails for any
+    ///    implementation that reported every piece present or an empty bitmap.
+    ///
+    /// DELIBERATE omission: this does NOT assert that deselecting a file shrinks
+    /// `TorrentStatus.wantedSize`. libtorrent's `total_wanted` is
+    /// `min(size_on_disk, calc_bytes(files, picker.want()))` and falls back to
+    /// the FULL size when the torrent has no piece picker yet
+    /// (torrent.cpp:4693 `if (!has_picker()) return;`), which a freshly added,
+    /// not-yet-started torrent may not have — asserting it would encode a timing
+    /// guess rather than a fact, the same trap 2f's `isActive` assertion hit.
+    /// The value is printed in the details as evidence, not asserted.
+    ///
+    /// Threading: no @MainActor delivery is asserted here, so this scenario uses
+    /// the same DispatchSemaphore bridge as session/addremove/status.
+    private static func filesScenario(_ scenario: String) -> Bool {
+        // The fixture's real contents — decoded from its bencode, not assumed.
+        //
+        // The expected file paths carry the torrent-name prefix ("identical/a",
+        // not "a"): this is a v2 torrent, and libtorrent roots a v2 file tree at
+        // the torrent's own name — torrent_info.cpp:1258-1264 passes `name` as
+        // extract_files2's root_dir, so every v2 path gains the prefix, while a
+        // v1 torrent's paths do not. The bridge reports libtorrent's file list
+        // verbatim (file_storage::file_path, the torrent-relative path) rather
+        // than stripping a prefix it would have to guess at.
+        let expectedName = "identical"
+        let expectedFileNames = ["identical/a", "identical/b", "identical/c"]
+        let expectedFileSize: Int64 = 65_536
+        let expectedPieceCount = 12
+        let expectedPieceLength = 16_384
+        // The file deselected for the round-trip, and the index it sits at.
+        let deselectedIndex = 1
+
+        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
+            report(scenario, "fixture-dir", passed: false,
+                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
+            return false
+        }
+        let fixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("multifile.torrent")
+
+        let engine = LibTorrentEngine()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-files-\(UUID().uuidString)", isDirectory: true)
+
+        let outcome = SyncFlag()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            defer { semaphore.signal() }
+            var ok = true
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
+                try await engine.start(settings: settings)
+                let torrentData = try Data(contentsOf: fixtureURL)
+                let id = try await engine.addTorrent(
+                    data: torrentData, options: TorrentAddOptions(savePath: tempDir))
+                guard let torrent = await engine.torrent(id: id) else {
+                    report(scenario, "execution", passed: false, detail: "torrent not visible")
+                    ok = false
+                    await engine.stop()
+                    outcome.value = ok
+                    return
+                }
+
+                // ---- (1) file-count ------------------------------------------------
+                // Bounded poll: the file list needs metadata. The add carries the
+                // .torrent, so it is available immediately, but polling costs
+                // nothing and cannot mask a slow add.
+                var files: [TorrentFile] = []
+                var waited = 0.0
+                while waited < 4 {
+                    if let listed = try? await torrent.files(), !listed.isEmpty {
+                        files = listed
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited += 0.1
+                }
+
+                let before = try await torrent.status()
+                let countOK = files.count == expectedFileNames.count
+                let nameOK = before.name == expectedName
+                let indicesOK = files.map(\.index) == Array(0..<files.count)
+                let namesOK = files.map(\.name) == expectedFileNames
+                let sizesOK = files.allSatisfy { $0.size == expectedFileSize }
+                // Nothing is on disk in a fresh temp save path, so every file's
+                // progress must be exactly 0.0. This also proves the size path is
+                // live: mapFile falls back to 1.0 only for a zero-byte file.
+                let progressOK = files.allSatisfy { $0.progress == 0.0 }
+                let fileOK = countOK && nameOK && indicesOK && namesOK && sizesOK && progressOK
+                // Built OUTSIDE the interpolation below: Swift's string
+                // interpolation parser cannot nest one interpolation inside
+                // another (the inner `)` closes the outer `\(`).
+                let fileDescriptions = files
+                    .map { "\($0.index):\($0.name):\($0.size)B:\($0.progress)" }
+                    .joined(separator: " ")
+                report(scenario, "file-count", passed: fileOK,
+                       detail: "id=\(id) name=\(before.name) expected=\(expectedName) "
+                             + "count=\(files.count) expected=\(expectedFileNames.count) "
+                             + "files=[\(fileDescriptions)] "
+                             + "total=\(before.totalSize) wanted=\(before.wantedSize) "
+                             + "waitedS=\(String(format: "%.1f", waited))")
+                ok = ok && fileOK
+
+                // ---- (2) priorities-roundtrip --------------------------------------
+                // Read the BASELINE before writing: libtorrent reports its
+                // default_priority for every file of a torrent with no explicit
+                // priorities, so nothing may be .notDownloaded yet. Without this
+                // read the round-trip could not tell "wrote dont_download" from
+                // "read back a value that was already there".
+                let baseline = try await torrent.filePriorities()
+                guard baseline.count == files.count else {
+                    report(scenario, "priorities-roundtrip", passed: false,
+                           detail: "baseline unavailable: \(baseline.count) priorities for "
+                                 + "\(files.count) files: \(baseline)")
+                    ok = false
+                    await engine.stop()
+                    outcome.value = ok
+                    return
+                }
+                let baselineOK = baseline.allSatisfy { $0 == .normal }
+
+                // Deselect one file.
+                try await torrent.setFileSelection(indices: [deselectedIndex], enabled: false)
+
+                // torrent_handle::prioritize_files() is an ASYNCHRONOUS call — the
+                // torrent records the new priorities when the underlying disk job
+                // completes (documented in LTSession.h; the frozen engine surface
+                // exposes no file-priority alert to wait on). Poll for the write
+                // instead of assuming it landed, so a write that never takes
+                // effect fails here rather than passing vacuously.
+                var expectedAfterDeselect = baseline
+                expectedAfterDeselect[deselectedIndex] = .notDownloaded
+                var afterDeselect = baseline
+                var waited2 = 0.0
+                while waited2 < 4 {
+                    if let now = try? await torrent.filePriorities(),
+                       now == expectedAfterDeselect {
+                        afterDeselect = now
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited2 += 0.1
+                }
+                let deselectOK = afterDeselect == expectedAfterDeselect
+
+                // Restore, and require the priorities to come back to the baseline
+                // — this is what fails an implementation that clobbered files it
+                // was never asked about.
+                try await torrent.setFileSelection(indices: [deselectedIndex], enabled: true)
+                var afterRestore = afterDeselect
+                var waited3 = 0.0
+                while waited3 < 4 {
+                    if let now = try? await torrent.filePriorities(), now == baseline {
+                        afterRestore = now
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited3 += 0.1
+                }
+                let restoreOK = afterRestore == baseline
+
+                let prioritiesOK = baselineOK && deselectOK && restoreOK
+                let wantedAfter = (try? await torrent.status())?.wantedSize ?? -1
+                report(scenario, "priorities-roundtrip", passed: prioritiesOK,
+                       detail: "baseline=\(baseline) "
+                             + "afterDeselect[\(deselectedIndex)]=\(afterDeselect) "
+                             + "expected=\(expectedAfterDeselect) "
+                             + "afterRestore=\(afterRestore) "
+                             + "wantedNow=\(wantedAfter) "
+                             + "waitedS=\(String(format: "%.1f", waited2))"
+                             + "+\(String(format: "%.1f", waited3))")
+                ok = ok && prioritiesOK
+
+                // ---- (3) piece-status ---------------------------------------------
+                let pieces = try await torrent.pieceStatus()
+                let countPiecesOK = pieces.pieceCount == expectedPieceCount
+                let lengthOK = pieces.pieceLength == expectedPieceLength
+                let bitmapOK = pieces.havePieces.count == pieces.pieceCount
+                // Nothing has been downloaded, so no piece can be present.
+                let absentOK = pieces.piecesPresent == 0
+                let pieceOK = countPiecesOK && lengthOK && bitmapOK && absentOK
+                report(scenario, "piece-status", passed: pieceOK,
+                       detail: "pieceCount=\(pieces.pieceCount) expected=\(expectedPieceCount) "
+                             + "pieceLength=\(pieces.pieceLength) "
+                             + "expected=\(expectedPieceLength) "
+                             + "bitmap=\(pieces.havePieces.count) "
+                             + "present=\(pieces.piecesPresent)")
+                ok = ok && pieceOK
+
+                await engine.stop()
+            } catch {
+                report(scenario, "execution", passed: false, detail: "error: \(error)")
+                ok = false
+            }
+            outcome.value = ok
+        }
+        semaphore.wait()
         return outcome.value
     }
 

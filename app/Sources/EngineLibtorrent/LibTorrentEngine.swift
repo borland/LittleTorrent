@@ -44,6 +44,19 @@ enum LibTorrentEngineError: Error {
     /// A per-torrent status query failed (torrent removed, or the bridge
     /// refused the query).
     case statusFailed(id: TorrentID)
+    /// A per-torrent file-list query failed (torrent removed, no metadata yet,
+    /// or the bridge refused the query) — piece 2g.
+    case fileQueryFailed(id: TorrentID)
+    /// A per-torrent file-priority query failed — piece 2g.
+    case prioritiesQueryFailed(id: TorrentID)
+    /// `setFileSelection(indices:enabled:)` was given an index outside
+    /// `[0, fileCount)` — the protocol's "throws if an index is out of range".
+    case invalidFileIndex(id: TorrentID, index: Int)
+    /// The bridge refused a file-priority write — piece 2g.
+    case fileSelectionFailed(id: TorrentID)
+    /// A per-torrent piece-status query failed (torrent removed, no metadata
+    /// yet, or the bridge refused the query) — piece 2g.
+    case pieceQueryFailed(id: TorrentID)
 }
 
 // MARK: - Engine

@@ -3,6 +3,8 @@
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/download_priority.hpp>
+#include <libtorrent/file_storage.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
@@ -13,6 +15,7 @@
 #include <libtorrent/sha1_hash.hpp>
 #include <libtorrent/torrent_flags.hpp>
 #include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/version.hpp>
 
@@ -98,6 +101,22 @@ NSString* errorMessage(lt::error_code const& ec)
     return [NSString stringWithUTF8String:message.c_str()];
 }
 
+// std::string -> nonnull NSString, degrading invalid UTF-8 to the empty string.
+//
+// stringWithUTF8String: returns nil for bytes that are not valid UTF-8, which
+// would violate this header's nonnull contract. Torrent-derived strings (a
+// .torrent file's paths, libtorrent's own error text) are the only place that
+// can happen here; every existing call site in this file shares the same latent
+// issue (recorded as a 2f follow-up), so the piece-2g queries use the SAME
+// policy rather than inventing a second one. A lossy conversion would be
+// strictly better and belongs in a project-wide follow-up, not smuggled in here
+// behind one new set of call sites.
+NSString* makeString(std::string const& value)
+{
+    NSString* out = [NSString stringWithUTF8String:value.c_str()];
+    return out ?: @"";
+}
+
 }  // namespace
 
 // Internal readwrite view so +[LTSession capabilities] can populate the
@@ -131,6 +150,27 @@ NSString* errorMessage(lt::error_code const& ec)
 @end
 
 @implementation LTStatus
+@end
+
+// Internal readwrite views so the piece-2g queries can populate the readonly
+// public properties (same pattern as LTCapabilities / LTStatus above).
+@interface LTFile ()
+@property (nonatomic, readwrite) NSInteger index;
+@property (nonatomic, readwrite, copy) NSString *name;
+@property (nonatomic, readwrite) long long size;
+@property (nonatomic, readwrite) long long downloaded;
+@end
+
+@implementation LTFile
+@end
+
+@interface LTPieceInfo ()
+@property (nonatomic, readwrite) NSInteger pieceCount;
+@property (nonatomic, readwrite) NSInteger pieceLength;
+@property (nonatomic, readwrite, copy) NSData *presenceBits;
+@end
+
+@implementation LTPieceInfo
 @end
 
 // Internal readwrite view so -popAlerts can populate the readonly public
@@ -171,6 +211,12 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
 // Maps one drained libtorrent alert onto an LTAlert, or nil when the alert
 // type is outside the piece-2b event set (see -popAlerts).
 - (nullable LTAlert *)alertFromLibTorrentAlert:(lt::alert *)alert;
+// Resolves a lowercase-hex info-hash to a torrent_handle. Returns a DEFAULT
+// (invalid) handle when the session is not running, the hash is not valid hex,
+// or no torrent has that info-hash — so every caller must check is_valid()
+// before using it. Declared here (with the C++ type) so the public header stays
+// pure Obj-C.
+- (lt::torrent_handle)handleForInfoHash:(NSString *)infoHash;
 @end
 
 @implementation LTSession
@@ -478,6 +524,163 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     s.autoManaged = (h.flags() & lt::torrent_flags::auto_managed) ? YES : NO;
     s.hasMetadata = st.has_metadata;
     return s;
+}
+
+// MARK: Files, priorities & pieces (piece 2g)
+
+- (lt::torrent_handle)handleForInfoHash:(NSString *)infoHash
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: torrent query called without a running session\n");
+        return lt::torrent_handle();
+    }
+    lt::sha1_hash ih;
+    if (!parseInfoHash(infoHash, ih)) {
+        fprintf(stderr, "LTSession: torrent query: invalid info-hash '%s'\n",
+                infoHash.UTF8String);
+        return lt::torrent_handle();
+    }
+    // find_torrent returns an invalid handle when unknown; is_valid() never
+    // throws (session_handle.hpp @ f842b09).
+    return _session->find_torrent(ih);
+}
+
+// Every piece-2g query below shares this shape: resolve the handle, then
+// require metadata. torrent_handle::torrent_file() returns
+// std::shared_ptr<const torrent_info> and is null until metadata exists, so a
+// metadata-less torrent (a magnet still fetching) is answered with nil rather
+// than a misleading empty list. Callers that need to tell the two apart use
+// -statusForTorrent:'s hasMetadata, which is what the engine's status()
+// already surfaces.
+//
+// Non-deprecated accessors only: torrent_info::files() is TORRENT_DEPRECATED at
+// ABI < 4 and this build does not define TORRENT_NO_DEPRECATE, so it would emit
+// a diagnostic; layout() is the supported route to the same file_storage and
+// additionally returns the ORIGINAL names as found in the .torrent file rather
+// than libtorrent's de-duplicated/corrected ones.
+- (nullable NSArray<LTFile *> *)filesForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    std::shared_ptr<const lt::torrent_info> ti = h.torrent_file();
+    if (!ti) {
+        return nil;
+    }
+    lt::file_storage const& fs = ti->layout();
+    int const numFiles = fs.num_files();
+    // torrent_handle::file_progress() fills one entry per file with the number
+    // of bytes of that file present (torrent.cpp: zeroes when no piece is
+    // present yet, full sizes when the torrent is a seed). It is a synchronous
+    // call onto the torrent's thread, so it is safe from the engine's serial
+    // queue.
+    std::vector<std::int64_t> downloaded = h.file_progress();
+    NSMutableArray<LTFile*>* out = [NSMutableArray arrayWithCapacity:(NSUInteger)numFiles];
+    for (int i = 0; i < numFiles; ++i) {
+        lt::file_index_t const index(i);
+        LTFile* file = [[LTFile alloc] init];
+        file.index = i;
+        // file_path() with no save_path is the path inside the torrent.
+        file.name = makeString(fs.file_path(index));
+        file.size = static_cast<long long>(fs.file_size(index));
+        // The vector is documented as one-per-file; the bounds check keeps a
+        // libtorrent version drift from reading past the end.
+        file.downloaded = (static_cast<size_t>(i) < downloaded.size())
+            ? static_cast<long long>(downloaded[static_cast<size_t>(i)])
+            : 0;
+        [out addObject:file];
+    }
+    return out;
+}
+
+- (nullable NSArray<NSNumber *> *)filePrioritiesForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    std::shared_ptr<const lt::torrent_info> ti = h.torrent_file();
+    if (!ti) {
+        return nil;
+    }
+    // get_file_priorities() is a synchronous call; torrent::file_priorities()
+    // resizes the result to the torrent's file count, filling unallocated slots
+    // with default_priority, so a freshly added torrent reports one entry per
+    // file rather than an empty vector.
+    std::vector<lt::download_priority_t> priorities = h.get_file_priorities();
+    NSMutableArray<NSNumber*>* out =
+        [NSMutableArray arrayWithCapacity:priorities.size()];
+    for (lt::download_priority_t priority : priorities) {
+        // download_priority_t is a strong_typedef<uint8_t> whose conversion
+        // operator is explicit at ABI 2 (units.hpp), so the int step is required.
+        [out addObject:@(static_cast<NSInteger>(static_cast<std::uint8_t>(priority)))];
+    }
+    return out;
+}
+
+- (BOOL)setFilePriorities:(NSArray<NSNumber *> *)priorities
+               forTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    std::shared_ptr<const lt::torrent_info> ti = h.torrent_file();
+    if (!ti) {
+        fprintf(stderr, "LTSession: setFilePriorities: torrent has no metadata\n");
+        return NO;
+    }
+    int const numFiles = ti->layout().num_files();
+    if (priorities.count != static_cast<NSUInteger>(numFiles)) {
+        fprintf(stderr, "LTSession: setFilePriorities: %lu priorities for %d files\n",
+                (unsigned long)priorities.count, numFiles);
+        return NO;
+    }
+    std::vector<lt::download_priority_t> values;
+    values.reserve(priorities.count);
+    for (NSNumber* number in priorities) {
+        NSInteger const value = number.integerValue;
+        if (value < 0 || value > 255) {
+            fprintf(stderr, "LTSession: setFilePriorities: priority %ld out of range\n",
+                    (long)value);
+            return NO;
+        }
+        values.push_back(lt::download_priority_t(static_cast<std::uint8_t>(value)));
+    }
+    // ASYNCHRONOUS: the torrent records the new priorities only when the disk
+    // job completes (see the header's TIMING note). libtorrent's own
+    // fix_priorities() clamps out-of-range values and forces pad files to 0.
+    h.prioritize_files(values);
+    return YES;
+}
+
+- (nullable LTPieceInfo *)pieceInfoForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    std::shared_ptr<const lt::torrent_info> ti = h.torrent_file();
+    if (!ti) {
+        return nil;
+    }
+    int const numPieces = ti->num_pieces();
+    LTPieceInfo* out = [[LTPieceInfo alloc] init];
+    out.pieceCount = numPieces;
+    out.pieceLength = static_cast<NSInteger>(ti->piece_length());
+    // One byte per piece. have_piece() is a synchronous query onto the
+    // torrent's thread (torrent_handle.hpp @ f842b09), so the whole bitmap is
+    // read from one place rather than assembled from several sources.
+    NSMutableData* bits = [NSMutableData dataWithLength:(NSUInteger)numPieces];
+    if (numPieces > 0) {
+        UInt8* const bytes = static_cast<UInt8*>(bits.mutableBytes);
+        for (int i = 0; i < numPieces; ++i) {
+            bytes[i] = h.have_piece(lt::piece_index_t(i)) ? 1 : 0;
+        }
+    }
+    out.presenceBits = [bits copy];
+    return out;
 }
 
 // MARK: Alerts (piece 2f)

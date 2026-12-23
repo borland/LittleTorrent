@@ -12,12 +12,14 @@ import Foundation
 // `@unchecked Sendable` on that basis: id is immutable and all mutable
 // access goes through the queue.
 //
-// Piece 2e implements `id` and `status()` — the status snapshot path was
+// Piece 2e implemented `id` and `status()` — the status snapshot path was
 // pulled forward from piece 2f because 2e's file-add selftest must assert
 // the torrent's name, and the frozen protocol only exposes name through
-// `Torrent.status()`. Every other member remains an honest stub that throws
-// `LibTorrentEngineError.notImplemented(member:)` until its piece lands
-// (2g files/pieces, 2h peers/trackers, 2i limits/queueing, 2j resume).
+// `Torrent.status()`. Piece 2g implements `files()`, `filePriorities()`,
+// `setFileSelection(indices:enabled:)` and `pieceStatus()`. The remaining
+// members are honest stubs that throw
+// `LibTorrentEngineError.notImplemented(member:)` until their piece lands
+// (2h peers/trackers, 2i limits/queueing, 2j resume).
 
 final class LibTorrentTorrent: Torrent, @unchecked Sendable {
 
@@ -141,23 +143,150 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: - Members owned by later pieces (honest stubs until 2g–2j land)
+    // MARK: Files, priorities & selection (piece 2g)
 
     func files() async throws -> [TorrentFile] {
-        throw LibTorrentEngineError.notImplemented(member: "files (piece 2g)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<[TorrentFile], Error>) in
+            queue.async {
+                // nil = torrent removed, no metadata yet, or the bridge refused.
+                // (Swift imports -filesForTorrent: as files(forTorrent:).)
+                guard let raw = self.session.files(forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.fileQueryFailed(id: self.id))
+                    return
+                }
+                continuation.resume(returning: raw.map { Self.mapFile($0) })
+            }
+        }
     }
 
     func filePriorities() async throws -> [FilePriority] {
-        throw LibTorrentEngineError.notImplemented(member: "filePriorities (piece 2g)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<[FilePriority], Error>) in
+            queue.async {
+                guard let raw = self.session.filePriorities(forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.prioritiesQueryFailed(id: self.id))
+                    return
+                }
+                continuation.resume(returning: raw.map { Self.mapPriority($0) })
+            }
+        }
     }
 
     func setFileSelection(indices: [Int], enabled: Bool) async throws {
-        throw LibTorrentEngineError.notImplemented(member: "setFileSelection (piece 2g)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard var priorities = self.session.filePriorities(forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.prioritiesQueryFailed(id: self.id))
+                    return
+                }
+                // The protocol throws when an index is out of range. Validate
+                // against the CURRENT file count before writing anything:
+                // libtorrent would silently resize a short vector, which would
+                // hide the caller's mistake instead of reporting it.
+                let count = priorities.count
+                if let bad = indices.first(where: { $0 < 0 || $0 >= count }) {
+                    continuation.resume(throwing: LibTorrentEngineError.invalidFileIndex(
+                        id: self.id, index: bad))
+                    return
+                }
+                // libtorrent's priority API is per-file and takes a FULL vector
+                // (there is no "set just these"), so the untouched files keep
+                // whatever priority they already had. Set (not a loop over
+                // `indices`) so a repeated index is written once.
+                for index in Set(indices) {
+                    priorities[index] = NSNumber(
+                        value: enabled ? FilePriorityScale.normal : FilePriorityScale.dontDownload)
+                }
+                guard self.session.setFilePriorities(priorities, forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.fileSelectionFailed(id: self.id))
+                    return
+                }
+                continuation.resume()
+            }
+        }
     }
 
     func pieceStatus() async throws -> TorrentPieceStatus {
-        throw LibTorrentEngineError.notImplemented(member: "pieceStatus (piece 2g)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<TorrentPieceStatus, Error>) in
+            queue.async {
+                guard let raw = self.session.pieceInfo(forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.pieceQueryFailed(id: self.id))
+                    return
+                }
+                continuation.resume(returning: Self.mapPieceStatus(raw))
+            }
+        }
     }
+
+    // MARK: - Piece 2g mapping (all interpretation lives here, in Swift)
+
+    /// libtorrent's file-priority scale, as raw values the bridge passes
+    /// through. Verified against download_priority.hpp @ f842b09:
+    /// `dont_download = 0`, `low_priority = 1`, `default_priority = 4`,
+    /// `top_priority = 7` — an 8-bit scale, NOT a boolean.
+    ///
+    /// The frozen 2b `FilePriority` has exactly two cases, so the mapping is
+    /// asymmetric by necessity: 0 -> `.notDownloaded`, anything else ->
+    /// `.normal`; and writing `.normal` means libtorrent's own DEFAULT priority
+    /// (4), not the highest — "Download this file at normal priority" is the
+    /// protocol's wording, and default is what "normal" means to libtorrent.
+    ///
+    /// These constants live in the libtorrent-aware layer and never in the
+    /// Obj-C++ bridge: the bridge copies raw priorities out and pushes raw
+    /// priorities back in.
+    private enum FilePriorityScale {
+        static let dontDownload: Int = 0
+        static let normal: Int = 4
+    }
+
+    /// Maps one raw LTFile onto the frozen TorrentFile value type.
+    ///
+    /// The bridge reports raw byte counts; the protocol wants a 0.0...1.0
+    /// fraction, so the division happens here. A zero-byte file reports 1.0 —
+    /// every one of its (zero) bytes is present — which is also libtorrent's own
+    /// convention (torrent.cpp's deprecated `file_progress_float` sets the
+    /// fraction to 1.f exactly when the file size is 0).
+    private static func mapFile(_ raw: LTFile) -> TorrentFile {
+        TorrentFile(
+            index: raw.index,
+            name: raw.name,
+            size: raw.size,
+            progress: raw.size > 0
+                ? Double(raw.downloaded) / Double(raw.size)
+                : 1.0
+        )
+    }
+
+    /// Maps a raw libtorrent priority value onto the frozen FilePriority.
+    private static func mapPriority(_ raw: NSNumber) -> FilePriority {
+        raw.intValue == FilePriorityScale.dontDownload ? .notDownloaded : .normal
+    }
+
+    /// Maps the bridge's raw piece facts onto the frozen TorrentPieceStatus.
+    /// The bridge hands back one byte per piece; the protocol wants [Bool].
+    private static func mapPieceStatus(_ raw: LTPieceInfo) -> TorrentPieceStatus {
+        let bits = raw.presenceBits as Data
+        var havePieces: [Bool] = []
+        havePieces.reserveCapacity(bits.count)
+        for byte in bits {
+            havePieces.append(byte != 0)
+        }
+        return TorrentPieceStatus(
+            pieceCount: raw.pieceCount,
+            pieceLength: raw.pieceLength,
+            havePieces: havePieces
+        )
+    }
+
+    // MARK: - Members owned by later pieces (honest stubs until 2h–2j land)
 
     func peers() async throws -> [TorrentPeer] {
         throw LibTorrentEngineError.notImplemented(member: "peers (piece 2h)")
