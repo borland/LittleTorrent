@@ -2,7 +2,7 @@
 
 Decomposition of `plan.md`'s next steps into small, sequentially executable pieces. Each piece targets ~20 minutes of focused work — **a goal, not a cap** (user, 2026-12-24): the hard boundary is one subagent session / one context window, so the execution loop never crosses autocompact boundaries. Prefer natural, stop-safe chunks; estimates are guidance.
 
-Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d ✅ (all 2026-12-24); next up 1e. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
+Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e ✅ (all 2026-12-24); next up 1f. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
 
 ## Execution protocol (for the loop)
 
@@ -22,11 +22,11 @@ Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d �
 Decomposed 2026-12-24 (subagent draft; orchestrator-integrated). Orchestrator-verified corrections:
 - **Xcode 27.2 does NOT ship CMake** (checked Xcode.app/Developer/usr/bin, Toolchains, PATH). CMake becomes a pinned dependency: v4.5.2 (verified = latest release; download URL returns 200), fetched by a committed script into gitignored `.cache/`. libtorrent floor: CMake ≥ 3.20 (CMakeLists.txt:1).
 - Boost pinned at **1.93.0** (tarball URL verified 200). The sha256 quoted in 1d is **not independently verified** — scripts verify at fetch time and fail loudly; on mismatch, re-source the official checksum and update the script before proceeding.
-- No OpenSSL in the macOS SDK → CMake takes the built-in crypto path (CommonCrypto SHA-1), matching decisions.md.
+- ~~No OpenSSL in the macOS SDK → CMake takes the built-in crypto path (CommonCrypto SHA-1), matching decisions.md.~~ **Corrected 2026-12-24 (piece 1e):** true of the *SDK* but false of the *machine* — Homebrew's OpenSSL 3.6.3 at `/opt/homebrew/lib/libcrypto.dylib` is discoverable by CMake's default search with no env var set, which would have linked a Homebrew dylib and overridden the built-in-crypto decision. Configure must pass `-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON`. See `decisions.md`.
 - `vendor/libtorrent` is a depth-1 clone at `f842b09` (~21 MB incl. `.git`). CMake target `torrent-rasterbar`, no OUTPUT_NAME → static artifact `libtorrent-rasterbar.a`. `BUILD_SHARED_LIBS` defaults ON → must pass OFF. `webtorrent=OFF` matters (deps/libdatachannel is an empty submodule; CMakeLists.txt gates static+webtorrent on it).
 - Smoke symbol: `libtorrent::version()` (include/libtorrent/version.hpp) — trivially callable from an Obj-C++ shim.
 
-Order: 1a ✅ → 1b → 1c → 1d → 1e → 1f → (1g only if 1f failed) → 1i (also needs 1h). 1h is independent of 1c–1g; may run any time after 1b.
+Order: 1a ✅ → 1b ✅ → 1c ✅ → 1d ✅ → 1e ✅ → 1f → (1g only if 1f failed) → 1i (also needs 1h). 1h is independent of 1c–1g; may run any time after 1b.
 
 ### 1a · Build-integration choices · **DECISION** · Deps: none · Est(goal): 10m · ✅ RESOLVED 2026-12-24 — answers recorded in decisions.md (committed with 1b)
 - **Q1 — libtorrent vendoring style → RESOLVED (user): (b) Git submodule** pinned at `f842b09`. Accepted consequence: local compile fixes live as local commits inside the submodule (detached-HEAD workflow); the root repo records the submodule's SHA; upstream reference stays clean and re-syncable.
@@ -66,9 +66,19 @@ Checksum provenance for the script's comment: the value is confirmed against Boo
 - **Orchestrator change before commit:** removed the script's `.gitignore`-appending block. A dependency-fetch script should not mutate tracked files — it would create unexpected diffs when 1j re-runs the pipeline from clean. `vendor/boost/` is committed in `.gitignore` instead. (The original append also had to repair a missing trailing newline in `.gitignore`; that repair is kept.)
 - The `.gitignore` previously had **no trailing newline** — fixed as part of this piece.
 
-### 1e · Configure libtorrent static build · EXEC · Deps: 1c, 1d · Est(goal): 10m · ⬜
-From repo root ($CM = cmake binary from 1c): `env -u BOOST_ROOT "$CM" -S vendor/libtorrent -B build/libtorrent -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_SHARED_LIBS=OFF -Dencryption=ON -Ddht=ON -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF -DBoost_INCLUDE_DIR=$PWD/vendor/boost -DBoost_NO_SYSTEM_PATHS=ON` (`env -u BOOST_ROOT` follows building.rst's warning about BOOST_ROOT env contamination).
+### 1e · Configure libtorrent static build · EXEC · Deps: 1c, 1d · Est(goal): 10m · ✅ 2026-12-24
+**Prerequisite (added 2026-12-24):** `git -C vendor/libtorrent submodule update --init deps/try_signal` — required unconditionally by the build; see `decisions.md`.
+From repo root ($CM = cmake binary from 1c): `env -u BOOST_ROOT "$CM" -S vendor/libtorrent -B build/libtorrent -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_SHARED_LIBS=OFF -Dencryption=ON -Ddht=ON -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF -DBoost_INCLUDE_DIR=$PWD/vendor/boost -DBoost_NO_SYSTEM_PATHS=ON -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON` (`env -u BOOST_ROOT` follows building.rst's warning about BOOST_ROOT env contamination; the last flag enforces the built-in crypto path — see `decisions.md`).
 **Done:** `build/libtorrent/CMakeCache.txt` exists; grep shows `BUILD_SHARED_LIBS:BOOL=OFF`, Boost_INCLUDE_DIR → vendor/boost, encryption/dht ON, webtorrent/build_tests OFF; configure log reports Boost 1.93.0; `grep TORRENT_USE_LIBCRYPTO build/libtorrent/CMakeFiles/torrent-rasterbar.dir/flags.make` returns nothing (built-in crypto).
+
+**Executed 2026-12-24 — notes for later pieces:**
+- First attempt FAILED at Generate with two independent causes, both now fixed and recorded in `decisions.md`: uninitialized nested submodules (`deps/try_signal`) and Homebrew OpenSSL hijacking the crypto backend. The corrected run above succeeded; **exit 0**, `Configuring done (2.4s)`.
+- Resolve cmake via the script, not `find`: `CM=$(./scripts/fetch-cmake.sh)` → CMake 4.5.2. Compiler picked up: **AppleClang 21.0.0.21000401** (`/usr/bin/c++`).
+- `-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON` works as intended: no OpenSSL discovery in the log, and `flags.make` carries none of `TORRENT_USE_LIBCRYPTO` / `TORRENT_USE_OPENSSL` / `TORRENT_USE_LIBGCRYPT`. The only `TORRENT_USE_*` define is `TORRENT_USE_RTC=0` (webtorrent-off marker). So `config.hpp:109-113` will select `TORRENT_USE_COMMONCRYPTO` — the built-in path, as decided.
+- Full `CXX_DEFINES`: `-DBOOST_ASIO_HAS_STD_CHRONO -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_SYSTEM_USE_UTF8 -DTORRENT_ABI_VERSION=2 -DTORRENT_BUILDING_LIBRARY -DTORRENT_USE_RTC=0 -D_FILE_OFFSET_BITS=64`.
+- Only `deps/try_signal` was initialized; `deps/asio-gnutls`, `deps/libdatachannel`, `simulation/libsimulator` remain uninitialized by design (all gated off or unreferenced). `try_signal.cpp` is wired into the target — confirmed by a `try_signal.cpp.o` rule in `build/libtorrent/CMakeFiles/torrent-rasterbar.dir/build.make`.
+- Benign: CMake developer warnings about policy CMP0183 from libtorrent's own `cmake/Modules/LibtorrentMacros.cmake:10` (CMake 4.x vs libtorrent 2.1 quirk). Does not affect the build.
+- **1f inherits this exact configure**; `build/libtorrent/` is already generated, so 1f can build directly without reconfiguring.
 
 ### 1f · Build libtorrent static library · EXEC · Deps: 1e · Est(goal): 20m (wall time 5-20 min, mostly waiting) · ⬜
 Run `cmake --build build/libtorrent --parallel $(sysctl -n hw.ncpu)`. Do NOT patch sources in this piece — on failure, capture the first error cluster (first ~50 errors, grouped by cause) and report to orchestrator; orchestrator inserts 1g. `build/` is gitignored, so a failed build leaves nothing to commit.
