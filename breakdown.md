@@ -6,10 +6,13 @@ Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d �
 
 ## Execution protocol (for the loop)
 
+- **The orchestrator orchestrates — it does no detail work** (user, 2026-12-24). The orchestrator's only jobs are: decide the next step from `plan.md`/`decisions.md`, brief a subagent precisely, and ensure that step gets taken and recorded. **Anything requiring investigation, verification, diagnosis, building, testing, or authoring is delegated to a subagent** — *including running a piece's done-criteria checks*. The orchestrator acts on the subagent's report; it does not grep, read sources, or run commands itself to establish facts. The only work that stays with the orchestrator is bookkeeping: committing, marking pieces ✅, and keeping `plan.md`/`breakdown.md`/`decisions.md` current.
+  - Rationale: the orchestrator's context window is the scarcest resource in the loop. Spending it on detail work causes autocompact before the plan finishes — exactly what the ~20-minute piece sizing exists to prevent. A delegated report costs a few hundred tokens; the same investigation done inline costs thousands and displaces later steps.
+  - Corollary: when a subagent's report raises a question, the orchestrator either decides it from `decisions.md`/`plan.md`, or **delegates the investigation** — it does not investigate inline to "check quickly".
 - Pieces are executed **one at a time, in ID order**, by fresh subagents. Steps run in order 1 → 5.
 - **Just-in-time decomposition** (user, 2026-12-24): do NOT decompose step N+1 before step N is fully executed and verified — a step's pieces may depend on what its execution reveals.
 - Before executing a piece: its stated dependencies must be complete.
-- After a piece: the orchestrator verifies the done criteria (runs the listed checks), **commits** the result, and marks the piece ✅ below.
+- After a piece: the orchestrator **has a subagent verify the done criteria** (that subagent runs the listed checks and reports their verbatim output), then the orchestrator **commits** the result and marks the piece ✅ below.
 - **Stop/abort is safe between any two pieces** — the repo is always left in a consistent, committed state. To resume, read this file and the status markers.
 - Pieces marked **DECISION** require the user/orchestrator to pick an option before execution; executors must not decide unilaterally.
 - Done-criteria commands assume repo root `/Users/orion/PersonalDev/LittleTorrent`.
