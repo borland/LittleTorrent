@@ -33,6 +33,10 @@ Running log of decisions made for this project. Add a bullet every time a decisi
   - Rationale: consistency with the CMake decision (1a-Q2 — pinned official tarball, checksum-verified, fetched into gitignored `.cache/`) and repo hygiene — committing ~150-250 MB of headers would permanently bloat git history and slow every clone. `decisions.md`'s earlier wording ("vendor the `boost/` header tree from a pinned official release") constrained the *source* (pinned official release, headers-only, no dylibs) but never decided the *mechanism*; the breakdown draft's "commit the tree" was a proposal, not a recorded decision.
   - Accepted consequence: a clean build needs network access once, then the extraction is cached and idempotent. Self-containment is preserved via the committed script + pinned version + verified checksum, exactly as with CMake.
   - This supersedes `breakdown.md` piece 1d's original "commit script + extracted tree" instruction.
+- **Real-torrent test fixtures: public torrents from linuxtracker.org** (user, 2026-12-24). Step 5 testing uses real torrents, not synthetic ones. Full URLs/info-hashes are recorded in `plan.md` step 5.
+  - **Primary: `alpine-standard-3.24.1-x86_64.iso`** (info-hash `F6A86EEE64D65F3F970F22F64E584DFBF3A76D84`). **Secondary — only if extra confidence is needed: `debian-13.8.0-arm64-netinst.iso`** (info-hash `44F71FBAAB6C1D4293944613B83E93DA21E7A92E`). Start with alpine; escalate to debian only when more confidence is wanted.
+  - **Caveat (user): these are real torrents — seed/peer availability is not guaranteed and download duration is unknown.** Consequence for test design: a test that stalls or finds zero peers is **not** evidence of a bug. Assertions must tolerate "no peers yet" and must not require completion within a fixed timeout.
+  - This **retracts** the earlier "we can't test with real torrents, so stop at that part of the plan" instruction — step 5 is no longer a hard stop.
 
 ## Open questions
 

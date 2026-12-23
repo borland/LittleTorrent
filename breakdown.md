@@ -2,7 +2,7 @@
 
 Decomposition of `plan.md`'s next steps into small, sequentially executable pieces. Each piece targets ~20 minutes of focused work — **a goal, not a cap** (user, 2026-12-24): the hard boundary is one subagent session / one context window, so the execution loop never crosses autocompact boundaries. Prefer natural, stop-safe chunks; estimates are guidance.
 
-Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅ (2026-12-24); next up 1c. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
+Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d ✅ (all 2026-12-24); next up 1e. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
 
 ## Execution protocol (for the loop)
 
@@ -49,11 +49,19 @@ Write `scripts/fetch-cmake.sh` (bash, `set -euo pipefail`, idempotent — skip i
 - Orchestrator hardening applied before commit: `find … | head -1` → `find … -print -quit`, removing a `pipefail`+SIGPIPE abort hazard if `find` ever matched more than one binary.
 - This machine has `/sbin/sha256sum`; the script prefers it and falls back to `shasum -a 256`.
 
-### 1d · Vendor Boost 1.93.0 headers · EXEC · Deps: 1b ✅ · Est(goal): 20m · ⬜
+### 1d · Vendor Boost 1.93.0 headers · EXEC · Deps: 1b ✅ · Est(goal): 20m · ✅ 2026-12-24
 **Mechanism changed 2026-12-24 (user): fetch at build time, do NOT commit the extracted tree** — see `decisions.md`. Consistent with 1a-Q2 (CMake).
 Write `scripts/vendor-boost.sh` (bash, `set -euo pipefail`, idempotent — skip download if the tarball is already in `.cache/downloads/`, skip extraction if `vendor/boost/boost/version.hpp` already exists): download `https://archives.boost.io/release/1.93.0/source/boost_1_93_0.tar.bz2` (234,106,379 bytes) into `.cache/downloads/`, verify sha256 `f398a9271c363c7a6bb51f57734db9226dd8a89be2bad6792ba906c9e5b0febb`, then extract only the header subtree: `tar -xjf <tarball> -C vendor/boost --strip-components=1 boost_1_93_0/boost` → `--strip-components=1` drops `boost_1_93_0/`, so headers land at `vendor/boost/boost/...` and the include dir is `<root>/vendor/boost` (so `#include <boost/asio.hpp>` resolves). Add `vendor/boost/` to `.gitignore` and commit the script **+ the .gitignore change only**. Record `du -sh vendor/boost` in the commit message as information (it is not committed).
 Checksum provenance for the script's comment: the value is confirmed against Boost's published metadata at `https://archives.boost.io/release/1.93.0/source/boost_1_93_0.tar.bz2.json` (verified 2026-12-24; there is no `.sha256` sidecar). On checksum mismatch: stop, re-fetch that `.json`, update the script, re-run.
-**Done:** `vendor/boost/boost/version.hpp` exists; `grep 'define BOOST_VERSION ' vendor/boost/boost/version.hpp` shows `109300`; spot-check `vendor/boost/boost/{asio.hpp,beast.hpp,json,multiprecision,crc,date_time}` exist; `scripts/vendor-boost.sh` is committed; `git check-ignore -q vendor/boost` exits 0; `git status --porcelain` empty after the orchestrator's commit (i.e. nothing under `vendor/boost` is tracked).
+**Done:** `vendor/boost/boost/version.hpp` exists; `grep 'define BOOST_VERSION ' vendor/boost/boost/version.hpp` shows `109300`; spot-check `vendor/boost/boost/{asio.hpp,beast.hpp,crc.hpp,json,multiprecision,date_time}` exist; `scripts/vendor-boost.sh` is committed; `git check-ignore -q vendor/boost` exits 0; `git status --porcelain` empty after the orchestrator's commit (i.e. nothing under `vendor/boost` is tracked).
+
+**Executed 2026-12-24 — notes for later pieces:**
+- **Criterion corrected:** Boost 1.93.0 ships CRC as a single header `boost/crc.hpp` — there is **no** `boost/crc/` directory (confirmed against the tarball: `tar -tf … 'boost_1_93_0/boost/crc*'` → `boost_1_93_0/boost/crc.hpp`). The original criterion asked for a `crc` directory, which does not exist. libtorrent includes `<boost/crc.hpp>`, so `crc.hpp` is the right check.
+- Checksum matched; tarball exactly 234,106,379 bytes. Extracted tree: **189 MB, 16,623 files**, gitignored (not committed).
+- Include dir confirmed: `<repo>/vendor/boost`, so `#include <boost/asio.hpp>` resolves.
+- **Boost components libtorrent actually includes** (cross-checked against `vendor/libtorrent/{include,src}` — all present in the extracted tree): dirs `asio, beast, container, date_time, functional, intrusive, json, logic, multi_index, multiprecision, pool, predef, range, system`; single headers `asio.hpp, config.hpp, crc.hpp, json.hpp, multi_index_container.hpp, shared_array.hpp, version.hpp`.
+- **Orchestrator change before commit:** removed the script's `.gitignore`-appending block. A dependency-fetch script should not mutate tracked files — it would create unexpected diffs when 1j re-runs the pipeline from clean. `vendor/boost/` is committed in `.gitignore` instead. (The original append also had to repair a missing trailing newline in `.gitignore`; that repair is kept.)
+- The `.gitignore` previously had **no trailing newline** — fixed as part of this piece.
 
 ### 1e · Configure libtorrent static build · EXEC · Deps: 1c, 1d · Est(goal): 10m · ⬜
 From repo root ($CM = cmake binary from 1c): `env -u BOOST_ROOT "$CM" -S vendor/libtorrent -B build/libtorrent -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_SHARED_LIBS=OFF -Dencryption=ON -Ddht=ON -Dwebtorrent=OFF -Dbuild_tests=OFF -Dbuild_examples=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF -DBoost_INCLUDE_DIR=$PWD/vendor/boost -DBoost_NO_SYSTEM_PATHS=ON` (`env -u BOOST_ROOT` follows building.rst's warning about BOOST_ROOT env contamination).

@@ -37,6 +37,18 @@ This file is a **checkpoint for resuming across sessions/days.** Read it togethe
 4. **Guarantee fast, clean shutdown** (in-process teardown; app gone on quit).
 5. **Test against real torrents** — including encrypted/PEX torrents and magnet links. (Note: with built-in crypto, `https://` tracker announces won't work — test torrents should use `http://` announces, magnets, and DHT.)
 
+   **Fixtures (user, 2026-12-24) — public torrents from linuxtracker.org:**
+   - **Primary: `alpine-standard-3.24.1-x86_64.iso`** — info-hash `F6A86EEE64D65F3F970F22F64E584DFBF3A76D84`
+     - torrent file: https://linuxtracker.org/torrents/f6a86eee64d65f3f970f22f64e584dfbf3a76d84/download/
+     - magnet: `magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso`
+   - **Secondary — only if extra confidence is needed: `debian-13.8.0-arm64-netinst.iso`** — info-hash `44F71FBAAB6C1D4293944613B83E93DA21E7A92E`
+     - torrent file: https://linuxtracker.org/torrents/44f71fbaab6c1d4293944613b83e93da21e7a92e/download/
+     - magnet: `magnet:?xt=urn:btih:44F71FBAAB6C1D4293944613B83E93DA21E7A92E&dn=debian-13.8.0-arm64-netinst.iso`
+
+   **Caveat (user): these are real torrents.** Seed/peer availability is **not guaranteed** and download duration is **unknown**. A test that stalls or reports zero peers is not evidence of a bug — assertions must tolerate "no peers yet" and must not require completion within a fixed timeout. Start with alpine; escalate to debian only when more confidence is wanted.
+
+   Also verify during this step whether linuxtracker's announce URLs are `http://` (compatible with built-in crypto) or `https://` (would not work — see the crypto limitation above).
+
 ## Open questions / blockers
 
 - None blocking. Architecture direction is decided (`TorrentEngine` abstraction, see `decisions.md`); the exact protocol surface/decomposition gets designed when implementation starts. Minor: exact pinned Boost version + Xcode-27 clang compatibility of libtorrent 2.1.3 — verify during scaffolding.
