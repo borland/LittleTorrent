@@ -124,6 +124,90 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// Raw facts for one peer of a torrent (piece 2h).
+///
+/// Deliberately raw, like LTStatus / LTFile: the bridge copies out the
+/// connection's address, the client string libtorrent decoded from the
+/// handshake, the individual connection-flag bits the protocol's
+/// `TorrentPeer.flags` string is built from, and the peer's progress and
+/// payload rates. Composing those into the protocol's single `flags` string is
+/// the Swift engine layer's job (thin-and-mechanical rule).
+@interface LTPeer : NSObject
+
+/// The peer's IP endpoint as "host:port". The EMPTY string when the peer has
+/// no IP endpoint at all — libtorrent returns a default-constructed (invalid)
+/// endpoint for an I2P peer, whose address is a destination rather than an
+/// IP. Callers must not read an empty address as a query failure.
+@property (nonatomic, readonly, copy) NSString *address;
+/// Client identification string libtorrent decoded from the peer's handshake.
+/// Empty while the handshake is still in progress, or when the peer sends
+/// nothing recognisable.
+@property (nonatomic, readonly, copy) NSString *client;
+/// The peer has every piece (peer_info::seed).
+@property (nonatomic, readonly) BOOL seed;
+/// We opened this connection (peer_info::outgoing_connection, the ABI-2 name
+/// for the flag 2.x deprecated the synonym `local_connection` for); NO means
+/// the peer connected to us.
+@property (nonatomic, readonly) BOOL outgoingConnection;
+/// The connection is half-open — being connected.
+@property (nonatomic, readonly) BOOL connecting;
+/// The connection is open but the handshake has not completed, so the peer
+/// cannot be identified yet.
+@property (nonatomic, readonly) BOOL awaitingHandshake;
+/// The socket is a uTP socket.
+@property (nonatomic, readonly) BOOL utpSocket;
+/// The socket runs on top of an SSL/TLS channel.
+@property (nonatomic, readonly) BOOL sslSocket;
+/// The connection is obfuscated with RC4.
+@property (nonatomic, readonly) BOOL rc4Encrypted;
+/// The handshake was obfuscated with a Diffie-Hellman exchange.
+@property (nonatomic, readonly) BOOL plaintextEncrypted;
+/// Fraction of the torrent's pieces this peer has, 0.0...1.0. libtorrent
+/// reports 0.0 when it has no piece list yet (no metadata for that peer).
+@property (nonatomic, readonly) double progress;
+/// Payload bytes/second we are downloading FROM this peer. The payload rates
+/// are used rather than peer_info's up_speed/down_speed, which include
+/// protocol chatter; the protocol's wording is "downloading from this peer".
+@property (nonatomic, readonly) NSInteger downloadRate;
+/// Payload bytes/second we are uploading TO this peer.
+@property (nonatomic, readonly) NSInteger uploadRate;
+
+@end
+
+/// Raw facts for one tracker announce entry of a torrent (piece 2h).
+///
+/// Deliberately raw, like the classes above. The protocol's single
+/// `TorrentTracker.state` string is composed on the Swift side from
+/// `message`/`lastError`/`updating`/`verified`.
+///
+/// ABI note: `announce_entry`'s own `message` / `last_error` / `fails` members
+/// are ABI-1 only and TORRENT_DEPRECATED, so they are NOT read here. At ABI 2
+/// that state lives per listen socket in `announce_entry::endpoints`, one
+/// `announce_infohash` per protocol version, and those fields are plain.
+@interface LTTracker : NSObject
+
+/// The tracker URL exactly as it appeared in the `.torrent` file, the magnet
+/// link's `tr=` parameter, or resume data.
+@property (nonatomic, readonly, copy) NSString *announceURL;
+/// The tier this tracker belongs to — lower tiers are announced first.
+@property (nonatomic, readonly) NSInteger tier;
+/// Number of local listen sockets this entry would announce through. ZERO
+/// until an announce has actually been attempted: libtorrent creates the
+/// endpoints inside `torrent::announce()`, so an entry for a torrent that has
+/// not announced yet (paused, or freshly added) has none.
+@property (nonatomic, readonly) NSInteger endpointCount;
+/// Error or warning message the tracker's last reply carried. Empty when none.
+@property (nonatomic, readonly, copy) NSString *message;
+/// libtorrent's own description of the last failure contacting this tracker.
+/// Empty when no failure is recorded.
+@property (nonatomic, readonly, copy) NSString *lastError;
+/// A request is outstanding for this tracker.
+@property (nonatomic, readonly) BOOL updating;
+/// The tracker has returned at least one valid response.
+@property (nonatomic, readonly) BOOL verified;
+
+@end
+
 /// Which libtorrent alert an LTAlert was built from (piece 2f).
 ///
 /// One case per member of the piece-2b event set that an alert can carry,
@@ -194,6 +278,8 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 ///   -filePrioritiesForTorrent      raw download priorities
 ///   -setFilePrioritiesForTorrent   set every file's priority
 ///   -pieceInfoForTorrent           raw piece facts (LTPieceInfo)
+///   -peersForTorrent               raw peer list (LTPeer)
+///   -trackersForTorrent            raw announce entries (LTTracker)
 ///   -popAlerts                     drain pending alerts (LTAlert)
 ///
 /// Callers must serialize -start/-stop with each other and with any other
@@ -346,6 +432,31 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// Piece count, piece length and per-piece presence for a torrent (see
 /// LTPieceInfo), or nil under the same conditions as -filesForTorrent:.
 - (nullable LTPieceInfo *)pieceInfoForTorrent:(NSString *)infoHash;
+
+// MARK: Peers & trackers (piece 2h)
+
+/// Raw facts for every peer of a torrent (see LTPeer).
+///
+/// An EMPTY array means the torrent answered and currently has no peers, which
+/// is the normal state for a torrent that cannot announce (no tracker, or a
+/// tracker that does not answer). `nil` means the query could not be answered
+/// at all: the session is not running or the info-hash is unknown. Unlike the
+/// piece-2g queries this does NOT require metadata — peers of a metadata-less
+/// magnet are reportable, and libtorrent itself omits peers whose handshake
+/// has not completed.
+- (nullable NSArray<LTPeer *> *)peersForTorrent:(NSString *)infoHash;
+
+/// Raw facts for every tracker announce entry of a torrent (see LTTracker), in
+/// the order libtorrent keeps them (lowest tier first).
+///
+/// An EMPTY array means the torrent genuinely has no trackers — a `.torrent`
+/// file with no `announce`/`announce-list` key, or a magnet with no `tr=`
+/// parameters. `nil` means the query could not be answered at all.
+///
+/// NO metadata is required: libtorrent turns a magnet's `tr=` parameters into
+/// announce entries in the torrent's constructor, so a metadata-less magnet
+/// answers with its parsed tracker list rather than nil.
+- (nullable NSArray<LTTracker *> *)trackersForTorrent:(NSString *)infoHash;
 
 // MARK: Alerts (piece 2f)
 

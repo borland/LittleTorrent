@@ -19,7 +19,9 @@ import Foundation
 // `setFileSelection(indices:enabled:)` and `pieceStatus()`. The remaining
 // members are honest stubs that throw
 // `LibTorrentEngineError.notImplemented(member:)` until their piece lands
-// (2h peers/trackers, 2i limits/queueing, 2j resume).
+// (2i limits/queueing, 2j resume).
+//
+// Piece 2h implements `peers()` and `trackers()`.
 
 final class LibTorrentTorrent: Torrent, @unchecked Sendable {
 
@@ -286,15 +288,127 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         )
     }
 
-    // MARK: - Members owned by later pieces (honest stubs until 2h–2j land)
+    // MARK: Peers & trackers (piece 2h)
 
+    /// Peers currently connected for this torrent.
+    ///
+    /// An EMPTY result is the normal, expected answer — a torrent with no
+    /// tracker, or one whose tracker does not answer, legitimately has no
+    /// peers (decisions.md real-torrent caveat). Only a query the bridge
+    /// could not answer at all throws.
     func peers() async throws -> [TorrentPeer] {
-        throw LibTorrentEngineError.notImplemented(member: "peers (piece 2h)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<[TorrentPeer], Error>) in
+            queue.async {
+                // nil = torrent removed or the bridge refused the query.
+                // (Swift imports -peersForTorrent: as peers(forTorrent:).)
+                guard let raw = self.session.peers(forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.peerQueryFailed(id: self.id))
+                    return
+                }
+                continuation.resume(returning: raw.map { Self.mapPeer($0) })
+            }
+        }
     }
 
+    /// Tracker announce entries for this torrent, lowest tier first.
+    ///
+    /// Empty is a real answer, not a failure: a `.torrent` file with no
+    /// `announce` key and a magnet with no `tr=` parameter have no trackers.
+    /// A metadata-less magnet still reports the trackers its magnet link
+    /// carried, so this does not wait for metadata.
     func trackers() async throws -> [TorrentTracker] {
-        throw LibTorrentEngineError.notImplemented(member: "trackers (piece 2h)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<[TorrentTracker], Error>) in
+            queue.async {
+                // (Swift imports -trackersForTorrent: as trackers(forTorrent:).)
+                guard let raw = self.session.trackers(forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.trackerQueryFailed(id: self.id))
+                    return
+                }
+                continuation.resume(returning: raw.map { Self.mapTracker($0) })
+            }
+        }
     }
+
+    // MARK: - Piece 2h mapping (all interpretation lives here, in Swift)
+
+    /// Maps one raw LTPeer onto the frozen TorrentPeer value type.
+    ///
+    /// The bridge hands back the individual connection-flag bits; the protocol
+    /// wants one engine-reported string, so the composition happens here.
+    private static func mapPeer(_ raw: LTPeer) -> TorrentPeer {
+        TorrentPeer(
+            address: raw.address,
+            client: raw.client,
+            flags: Self.peerFlags(raw),
+            progress: raw.progress,
+            downloadRate: raw.downloadRate,
+            uploadRate: raw.uploadRate
+        )
+    }
+
+    /// Builds the protocol's `TorrentPeer.flags` string from the bridge's raw
+    /// flag bits.
+    ///
+    /// Order is fixed so the string is comparable and readable: state
+    /// (seed/connecting/handshake), then who opened the connection, then
+    /// transport, then encryption. It is never empty for a real connection —
+    /// the incoming/outgoing pair is always reported — which is what makes
+    /// "empty when unknown" in the protocol mean "there is no such connection"
+    /// rather than "we could not tell".
+    private static func peerFlags(_ raw: LTPeer) -> String {
+        var parts: [String] = []
+        if raw.seed { parts.append("seed") }
+        if raw.connecting { parts.append("connecting") }
+        if raw.awaitingHandshake { parts.append("handshake") }
+        parts.append(raw.outgoingConnection ? "outgoing" : "incoming")
+        if raw.utpSocket { parts.append("utp") }
+        if raw.sslSocket { parts.append("ssl") }
+        // libtorrent distinguishes RC4-obfuscated payloads from a
+        // Diffie-Hellman-obfuscated handshake; both are "encrypted" to a UI.
+        if raw.rc4Encrypted || raw.plaintextEncrypted { parts.append("encrypted") }
+        return parts.joined(separator: " ")
+    }
+
+    /// Maps one raw LTTracker onto the frozen TorrentTracker value type.
+    private static func mapTracker(_ raw: LTTracker) -> TorrentTracker {
+        TorrentTracker(
+            announceURL: raw.announceURL,
+            tier: raw.tier,
+            state: Self.trackerState(raw)
+        )
+    }
+
+    /// Composes the protocol's single `TorrentTracker.state` string from the
+    /// bridge's raw per-endpoint facts.
+    ///
+    /// Failure first (it is the actionable case), then the tracker's own
+    /// message, then "announcing" while a request is outstanding, then
+    /// "working" once the tracker has answered validly at least once. When
+    /// nothing is known — the normal state before any announce has completed,
+    /// because libtorrent only creates a tracker's endpoints inside its own
+    /// announce attempt — the protocol's "empty when not yet known" applies and
+    /// the empty string is returned rather than a guess.
+    private static func trackerState(_ raw: LTTracker) -> String {
+        if !raw.lastError.isEmpty {
+            return "error: " + raw.lastError
+        }
+        if !raw.message.isEmpty {
+            return raw.message
+        }
+        if raw.updating {
+            return "announcing"
+        }
+        if raw.verified {
+            return "working"
+        }
+        return ""
+    }
+
+    // MARK: - Members owned by later pieces (honest stubs until 2i–2j land)
 
     func setDownloadLimit(bytesPerSecond: Int?) async throws {
         throw LibTorrentEngineError.notImplemented(member: "setDownloadLimit (piece 2i)")

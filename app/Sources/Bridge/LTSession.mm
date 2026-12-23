@@ -3,11 +3,13 @@
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/announce_entry.hpp>
 #include <libtorrent/download_priority.hpp>
 #include <libtorrent/file_storage.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/peer_info.hpp>
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
@@ -117,6 +119,25 @@ NSString* makeString(std::string const& value)
     return out ?: @"";
 }
 
+// Tests one bit of a peer's flag bitfield (piece 2h).
+//
+// peer_info::flags is a flags::bitfield_flag whose conversions to bool and to
+// the underlying integer are both `explicit` (flags.hpp @ f842b09), so a bit
+// test needs a cast. The flag type is templated rather than named because at
+// ABI 2 `peer_flags_t` is not a member of `peer_info` (the ABI-1 member
+// typedef is inside `#if TORRENT_ABI_VERSION == 1`), so
+// `lt::peer_info::peer_flags_t` does not compile.
+//
+// Every flag the piece-2h queries read is ABI-2 non-deprecated:
+// `local_connection` is a deprecated synonym of `outgoing_connection` at ABI
+// < 4 and `queued` is ABI-1 only, so neither is touched — this build does not
+// define TORRENT_NO_DEPRECATE and a deprecated member would emit a diagnostic.
+template <typename Flag>
+bool hasPeerFlag(lt::peer_info const& info, Flag flag)
+{
+    return static_cast<bool>(info.flags & flag);
+}
+
 }  // namespace
 
 // Internal readwrite view so +[LTSession capabilities] can populate the
@@ -171,6 +192,40 @@ NSString* makeString(std::string const& value)
 @end
 
 @implementation LTPieceInfo
+@end
+
+// Internal readwrite views so the piece-2h queries can populate the readonly
+// public properties (same pattern as LTCapabilities / LTStatus above).
+@interface LTPeer ()
+@property (nonatomic, readwrite, copy) NSString *address;
+@property (nonatomic, readwrite, copy) NSString *client;
+@property (nonatomic, readwrite) BOOL seed;
+@property (nonatomic, readwrite) BOOL outgoingConnection;
+@property (nonatomic, readwrite) BOOL connecting;
+@property (nonatomic, readwrite) BOOL awaitingHandshake;
+@property (nonatomic, readwrite) BOOL utpSocket;
+@property (nonatomic, readwrite) BOOL sslSocket;
+@property (nonatomic, readwrite) BOOL rc4Encrypted;
+@property (nonatomic, readwrite) BOOL plaintextEncrypted;
+@property (nonatomic, readwrite) double progress;
+@property (nonatomic, readwrite) NSInteger downloadRate;
+@property (nonatomic, readwrite) NSInteger uploadRate;
+@end
+
+@implementation LTPeer
+@end
+
+@interface LTTracker ()
+@property (nonatomic, readwrite, copy) NSString *announceURL;
+@property (nonatomic, readwrite) NSInteger tier;
+@property (nonatomic, readwrite) NSInteger endpointCount;
+@property (nonatomic, readwrite, copy) NSString *message;
+@property (nonatomic, readwrite, copy) NSString *lastError;
+@property (nonatomic, readwrite) BOOL updating;
+@property (nonatomic, readwrite) BOOL verified;
+@end
+
+@implementation LTTracker
 @end
 
 // Internal readwrite view so -popAlerts can populate the readonly public
@@ -680,6 +735,111 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         }
     }
     out.presenceBits = [bits copy];
+    return out;
+}
+
+// MARK: Peers & trackers (piece 2h)
+
+// Unlike the piece-2g queries, neither of these requires metadata: peers and
+// tracker announce entries both exist for a metadata-less magnet, so gating on
+// torrent_file() would answer nil for exactly the case a magnet client needs
+// to report.
+
+- (nullable NSArray<LTPeer *> *)peersForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    // get_peer_info(std::vector<peer_info>&) is a synchronous call onto the
+    // torrent's thread (torrent_handle.hpp @ f842b09), so it is safe from the
+    // engine's serial queue. torrent::get_peer_info() CLEARS the vector before
+    // filling it (torrent.cpp:8170) and skips peers whose torrent association
+    // has expired or whose handshake has not completed, so a fresh vector is
+    // the correct argument and the result needs no filtering here.
+    std::vector<lt::peer_info> peers;
+    h.get_peer_info(peers);
+    NSMutableArray<LTPeer*>* out = [NSMutableArray arrayWithCapacity:peers.size()];
+    for (lt::peer_info const& info : peers) {
+        LTPeer* peer = [[LTPeer alloc] init];
+        // peer_info::ip is TORRENT_DEPRECATED at ABI < 4 (peer_info.hpp:372-374)
+        // and this build does not define TORRENT_NO_DEPRECATE, so reading it
+        // would emit a diagnostic; remote_endpoint() is the supported accessor
+        // for the same fact. It returns a default-constructed (invalid) endpoint
+        // for an I2P peer, whose address is a destination rather than an IP —
+        // reported as the empty string rather than as "0.0.0.0:0".
+        auto const remote = info.remote_endpoint();
+        // boost::asio::ip::basic_endpoint has no valid() — the test libtorrent
+        // itself uses for "is this endpoint set" is the address not being
+        // unspecified (session_impl.cpp:470, ip_helpers.cpp:51), combined with
+        // a non-zero port so a default-constructed endpoint cannot slip through.
+        if (!remote.address().is_unspecified() && remote.port() != 0) {
+            peer.address = makeString(
+                remote.address().to_string() + ":" + std::to_string(remote.port()));
+        } else {
+            peer.address = @"";
+        }
+        peer.client = makeString(info.client);
+        peer.seed = hasPeerFlag(info, lt::peer_info::seed);
+        peer.outgoingConnection = hasPeerFlag(info, lt::peer_info::outgoing_connection);
+        peer.connecting = hasPeerFlag(info, lt::peer_info::connecting);
+        peer.awaitingHandshake = hasPeerFlag(info, lt::peer_info::handshake);
+        peer.utpSocket = hasPeerFlag(info, lt::peer_info::utp_socket);
+        peer.sslSocket = hasPeerFlag(info, lt::peer_info::ssl_socket);
+        peer.rc4Encrypted = hasPeerFlag(info, lt::peer_info::rc4_encrypted);
+        peer.plaintextEncrypted = hasPeerFlag(info, lt::peer_info::plaintext_encrypted);
+        // progress is 0.0 while libtorrent has no piece list for this peer, and
+        // pieces.count()/pieces.size() otherwise — never a division by zero
+        // (peer_connection.cpp:4839-4851).
+        peer.progress = static_cast<double>(info.progress);
+        // Payload rates, not up_speed/down_speed: those include protocol
+        // chatter, and the protocol asks for the rate "downloading from /
+        // uploading to this peer".
+        peer.downloadRate = static_cast<NSInteger>(info.payload_down_speed);
+        peer.uploadRate = static_cast<NSInteger>(info.payload_up_speed);
+        [out addObject:peer];
+    }
+    return out;
+}
+
+- (nullable NSArray<LTTracker *> *)trackersForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    // trackers() is a synchronous call (torrent_handle.cpp:1051). The entries
+    // come from the torrent's constructor: a .torrent file's announce/
+    // announce-list, a magnet's tr= parameters, or resume data — a metadata-less
+    // magnet already has its list (torrent.cpp:397-412, source_magnet_link).
+    std::vector<lt::announce_entry> trackers = h.trackers();
+    NSMutableArray<LTTracker*>* out = [NSMutableArray arrayWithCapacity:trackers.size()];
+    for (lt::announce_entry const& entry : trackers) {
+        LTTracker* tracker = [[LTTracker alloc] init];
+        tracker.announceURL = makeString(entry.url);
+        // announce_entry::tier is a plain std::uint8_t at ABI 2, not a
+        // strong_typedef, so no static_cast through int is needed.
+        tracker.tier = static_cast<NSInteger>(entry.tier);
+        tracker.verified = entry.verified;
+        tracker.endpointCount = static_cast<NSInteger>(entry.endpoints.size());
+        // Per-socket state. announce_entry's own message/last_error/fails are
+        // ABI-1-only and TORRENT_DEPRECATED, so they are not read; at ABI 2 the
+        // same facts live in announce_infohash, one per protocol version.
+        // V1 is reported because both torrents in the selftest are v1; for a
+        // hybrid torrent the v2 state would need endpoints[].info_hashes[V2].
+        if (!entry.endpoints.empty()) {
+            lt::announce_infohash const& state =
+                entry.endpoints.front().info_hashes[lt::protocol_version::V1];
+            tracker.message = makeString(state.message);
+            tracker.lastError = errorMessage(state.last_error);
+            tracker.updating = state.updating;
+        } else {
+            tracker.message = @"";
+            tracker.lastError = @"";
+            tracker.updating = NO;
+        }
+        [out addObject:tracker];
+    }
     return out;
 }
 
