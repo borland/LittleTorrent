@@ -38,9 +38,16 @@ Order: 1a ✅ → 1b → 1c → 1d → 1e → 1f → (1g only if 1f failed) → 
 - In-place submodule registration worked; no remove-and-re-clone fallback needed. `git submodule add` did not record the branch, so `branch = RC_2_1` was added via `git config -f .gitmodules`.
 - **Gotcha:** `git check-ignore -q build` exits 1 when `build` does not exist — git cannot tell a nonexistent path is a directory, so a trailing-slash pattern (`build/`) never matches it. Empty `build/` and `.cache/` directories were created to make the check pass; both are gitignored and untracked, and 1c/1e populate them anyway. If those dirs are ever removed, re-run the check as `git check-ignore -q build/` (or expect exit 1).
 
-### 1c · Pinned CMake fetch script · EXEC · Deps: 1b ✅ · Est(goal): 10m · ⬜
+### 1c · Pinned CMake fetch script · EXEC · Deps: 1b ✅ · Est(goal): 10m · ✅ 2026-12-24
 Write `scripts/fetch-cmake.sh` (bash, `set -euo pipefail`, idempotent — skip if already extracted): download `https://github.com/Kitware/CMake/releases/download/v4.5.2/cmake-4.5.2-macos-universal.tar.gz` into `.cache/downloads/`, verify sha256 `55d0cc30ab949dfa074a84cce5b90b45554ed035e032cd6470bc8dae09e86778`, extract into `.cache/cmake/4.5.2/`. Run it; commit the script (`.cache/` is gitignored). On checksum mismatch: stop, fetch the official checksum, update the script, re-run.
 **Done:** `CM=$(find .cache/cmake -type f -name cmake -perm -u+x | head -1); "$CM" --version` prints 4.5.2; `scripts/fetch-cmake.sh` exists and is committed.
+
+**Executed 2026-12-24 — notes for later pieces:**
+- Pinned checksum **matched on first fetch**; no mismatch handling needed. Tarball 92,800,526 bytes (~88.5 MiB); `.cache/` now 373 MB (gitignored).
+- **1e/1j should resolve the cmake binary via the script, not `find`:** `CM=$(./scripts/fetch-cmake.sh)` — the script prints the absolute path as its only stdout line and is idempotent. Layout is `cmake-4.5.2-macos-universal/CMake.app/Contents/bin/cmake`.
+- Both code paths exercised and verified: cached (prints path, no-ops) and fresh extract from the cached tarball (skip download → verify → extract).
+- Orchestrator hardening applied before commit: `find … | head -1` → `find … -print -quit`, removing a `pipefail`+SIGPIPE abort hazard if `find` ever matched more than one binary.
+- This machine has `/sbin/sha256sum`; the script prefers it and falls back to `shasum -a 256`.
 
 ### 1d · Vendor Boost 1.93.0 headers · EXEC · Deps: 1b ✅ · Est(goal): 20m · ⬜
 **Mechanism changed 2026-12-24 (user): fetch at build time, do NOT commit the extracted tree** — see `decisions.md`. Consistent with 1a-Q2 (CMake).
