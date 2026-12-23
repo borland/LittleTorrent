@@ -2,7 +2,7 @@
 
 Decomposition of `plan.md`'s next steps into small, sequentially executable pieces. Each piece targets ~20 minutes of focused work — **a goal, not a cap** (user, 2026-12-24): the hard boundary is one subagent session / one context window, so the execution loop never crosses autocompact boundaries. Prefer natural, stop-safe chunks; estimates are guidance.
 
-Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e ✅, 1f ✅, 1h ✅, 1i ✅ (all 2026-12-24); **1g skipped (not needed)**; **1j is the last piece of step 1.** Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
+Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e ✅, 1f ✅, 1h ✅, 1i ✅ (all 2026-12-24); **1g skipped (not needed)**; **1j running**; then **1k** (added post-hoc for the user's macOS 27 decision), which is the last piece of step 1. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
 
 ## Execution protocol (for the loop)
 
@@ -26,7 +26,7 @@ Decomposed 2026-12-24 (subagent draft; orchestrator-integrated). Orchestrator-ve
 - `vendor/libtorrent` is a depth-1 clone at `f842b09` (~21 MB incl. `.git`). CMake target `torrent-rasterbar`, no OUTPUT_NAME → static artifact `libtorrent-rasterbar.a`. `BUILD_SHARED_LIBS` defaults ON → must pass OFF. `webtorrent=OFF` matters (deps/libdatachannel is an empty submodule; CMakeLists.txt gates static+webtorrent on it).
 - Smoke symbol: `libtorrent::version()` (include/libtorrent/version.hpp) — trivially callable from an Obj-C++ shim.
 
-Order: 1a ✅ → 1b ✅ → 1c ✅ → 1d ✅ → 1e ✅ → 1f ✅ → ~~1g~~ **(skipped — 1f succeeded)** → 1h ✅ → 1i ✅ → **1j (last piece of step 1)**. 1h was independent of 1c–1g and ran after 1f.
+Order: 1a ✅ → 1b ✅ → 1c ✅ → 1d ✅ → 1e ✅ → 1f ✅ → ~~1g~~ **(skipped — 1f succeeded)** → 1h ✅ → 1i ✅ → 1j → **1k (last piece of step 1)**. 1h was independent of 1c–1g and ran after 1f. 1k was added after 1j was already dispatched, so it runs after 1j rather than in parallel — see its entry for why.
 
 ### 1a · Build-integration choices · **DECISION** · Deps: none · Est(goal): 10m · ✅ RESOLVED 2026-12-24 — answers recorded in decisions.md (committed with 1b)
 - **Q1 — libtorrent vendoring style → RESOLVED (user): (b) Git submodule** pinned at `f842b09`. Accepted consequence: local compile fixes live as local commits inside the submodule (detached-HEAD workflow); the root repo records the submodule's SHA; upstream reference stays clean and re-syncable.
@@ -127,6 +127,14 @@ Add `app/Sources/Bridge/SmokeBridge.h/.mm`: Obj-C class with `+ (NSString *)libt
 ### 1j · Clean end-to-end rebuild verification · EXEC · Deps: 1i · Est(goal): 20m · ⬜
 Write `scripts/build-engine.sh` wrapping 1e's configure + 1f's build commands verbatim (committed). Then `rm -rf build` and re-run the entire pipeline from clean: fetch-cmake.sh, vendor-boost.sh (both idempotent), build-engine.sh, xcodebuild, 1i's smoke checks — proving a reproducible from-source build using only committed artifacts and pinned downloads.
 **Done:** full pipeline green from a clean `build/`; `scripts/build-engine.sh` exists and is committed; `git status --porcelain` empty after orchestrator commit.
+
+### 1k · Pin the macOS deployment target to 27.0 · EXEC · Deps: 1j · Est(goal): 15m · ⬜
+**Added 2026-12-24 after a user decision** (*"Target MacOS 27 or above. This is just for me"*) — see `decisions.md`. This piece did not exist when step 1 was decomposed; the target was previously unpinned, which left libtorrent's objects tagged with the host version (27.3) while the app linked as 27.2 and ld warned about it.
+Set the minimum OS in **both** places — setting only one reproduces the mismatch:
+1. `scripts/build-engine.sh`: add `-DCMAKE_OSX_DEPLOYMENT_TARGET=27.0` to the configure command.
+2. `app/project.yml`: add `deploymentTarget: macos27.0` (verify xcodegen's exact accepted syntax empirically — do not guess; if `macos27.0` is rejected, report the error and the syntax it suggests rather than inventing a value).
+Then rebuild libtorrent **from clean** (the flag changes every compile, so an incremental build is not a valid test) and rebuild the app.
+**Done:** libtorrent rebuilds clean from scratch with the flag; the app builds; **the `ld: warning: … built for newer 'macOS' version` warning is GONE** (this is the actual proof the two sides now agree — grep the build log for `built for newer` and report it verbatim, empty included); `CMAKE_OSX_DEPLOYMENT_TARGET:STRING=27.0` appears in `build/libtorrent/CMakeCache.txt`; all of 1i's smoke checks still pass using the **corrected** criteria (nm against `LittleTorrent.debug.dylib`, version string `2.1.3.0`, `otool -L` allowing `@rpath/`); `git status --porcelain -uall` reported for commit.
 
 **Executor risks (from decomposition agent):** ~~Xcode-27 clang vs libtorrent 2.1.3 is the biggest unknown (1g absorbs the first fix cluster; may need repeats).~~ **Resolved 2026-12-24: libtorrent 2.1.3 compiles clean under AppleClang 21.0.0.21000401 with zero patches — 1g skipped.** CMake 4.5.2 FindBoost with a vendored header tree: ~~the `Boost_INCLUDE_DIR` override should work; fallbacks are `-DBOOST_ROOT` or pinning CMake 3.31.x (still ≥ 3.20).~~ **Resolved 2026-12-24: the `Boost_INCLUDE_DIR` override worked (Boost 1.93.0 found, no fallback needed).** ~~Committing the Boost tree adds ~100-250 MB to the repo~~ ** moot — resolved 2026-12-24: Boost is fetched at build time into gitignored `vendor/boost/`, not committed (see `decisions.md`)**. Possible minOS/arch mismatch between the CMake-built .a and the app target — add `-DCMAKE_OSX_DEPLOYMENT_TARGET` if the linker complains. 1h uses xcodegen (1a-Q3 resolved): the release publishes no checksum, so verification is **trust-on-first-use pinning — resolved 2026-12-24, see `decisions.md`**; xcodegen is a build-time generator whose output is gitignored and never linked, so the weakened verification carries no runtime risk. If xcodegen generation misbehaves, fallback = user creates the project once in Xcode GUI.
 
