@@ -2,7 +2,7 @@
 
 Decomposition of `plan.md`'s next steps into small, sequentially executable pieces. Each piece targets ~20 minutes of focused work — **a goal, not a cap** (user, 2026-12-24): the hard boundary is one subagent session / one context window, so the execution loop never crosses autocompact boundaries. Prefer natural, stop-safe chunks; estimates are guidance.
 
-Status: step 1 decomposed and **in execution** — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e ✅, 1f ✅, 1h ✅, 1i ✅, 1j ✅ (all 2026-12-24); **1g skipped (not needed)**; **1k is the last piece of step 1** (added post-hoc for the user's macOS 27 decision). Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
+Status: **STEP 1 COMPLETE** (2026-12-24) — 1a ✅, 1b ✅, 1c ✅, 1d ✅, 1e ✅, 1f ✅, 1h ✅, 1i ✅, 1j ✅, 1k ✅; **1g skipped (not needed — libtorrent compiled with zero patches)**. The scaffolding builds and verifies end to end from a clean tree in ~42 s. **Next: decompose step 2** (TorrentEngine protocol layer + libtorrent engine), then execute it piecewise. Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Steps 2–5: awaiting decomposition.
 
 ## Execution protocol (for the loop)
 
@@ -26,7 +26,7 @@ Decomposed 2026-12-24 (subagent draft; orchestrator-integrated). Orchestrator-ve
 - `vendor/libtorrent` is a depth-1 clone at `f842b09` (~21 MB incl. `.git`). CMake target `torrent-rasterbar`, no OUTPUT_NAME → static artifact `libtorrent-rasterbar.a`. `BUILD_SHARED_LIBS` defaults ON → must pass OFF. `webtorrent=OFF` matters (deps/libdatachannel is an empty submodule; CMakeLists.txt gates static+webtorrent on it).
 - Smoke symbol: `libtorrent::version()` (include/libtorrent/version.hpp) — trivially callable from an Obj-C++ shim.
 
-Order: 1a ✅ → 1b ✅ → 1c ✅ → 1d ✅ → 1e ✅ → 1f ✅ → ~~1g~~ **(skipped — 1f succeeded)** → 1h ✅ → 1i ✅ → 1j ✅ → **1k (last piece of step 1)**. 1h was independent of 1c–1g and ran after 1f. 1k was added after 1j was already dispatched, so it runs after 1j rather than in parallel — see its entry for why.
+Order: 1a ✅ → 1b ✅ → 1c ✅ → 1d ✅ → 1e ✅ → 1f ✅ → ~~1g~~ **(skipped — 1f succeeded)** → 1h ✅ → 1i ✅ → 1j ✅ → 1k ✅ — **STEP 1 COMPLETE**. 1h was independent of 1c–1g and ran after 1f. 1k was added after 1j was already dispatched, so it ran after 1j rather than in parallel — see its entry for why.
 
 ### 1a · Build-integration choices · **DECISION** · Deps: none · Est(goal): 10m · ✅ RESOLVED 2026-12-24 — answers recorded in decisions.md (committed with 1b)
 - **Q1 — libtorrent vendoring style → RESOLVED (user): (b) Git submodule** pinned at `f842b09`. Accepted consequence: local compile fixes live as local commits inside the submodule (detached-HEAD workflow); the root repo records the submodule's SHA; upstream reference stays clean and re-syncable.
@@ -140,13 +140,29 @@ Write `scripts/build-engine.sh` wrapping 1e's configure + 1f's build commands ve
 - Logs retained at `/tmp/1j-engine.log`, `/tmp/1j-engine-rerun.log`, `/tmp/1j-xcodebuild.log`, `/tmp/1j-app.out`.
 - **Note for future concurrent work:** the orchestrator was editing `breakdown.md`/`decisions.md` while this piece ran, so the tree moved underneath it. No conflict resulted, but executors should re-check `git status` late rather than trusting an early snapshot.
 
-### 1k · Pin the macOS deployment target to 27.0 · EXEC · Deps: 1j · Est(goal): 15m · ⬜
+### 1k · Pin the macOS deployment target to 27.0 · EXEC · Deps: 1j · Est(goal): 15m · ✅ 2026-12-24
 **Added 2026-12-24 after a user decision** (*"Target MacOS 27 or above. This is just for me"*) — see `decisions.md`. This piece did not exist when step 1 was decomposed; the target was previously unpinned, which left libtorrent's objects tagged with the host version (27.3) while the app linked as 27.2 and ld warned about it.
 Set the minimum OS in **both** places — setting only one reproduces the mismatch:
 1. `scripts/build-engine.sh`: add `-DCMAKE_OSX_DEPLOYMENT_TARGET=27.0` to the configure command.
 2. `app/project.yml`: add `deploymentTarget: macos27.0` (verify xcodegen's exact accepted syntax empirically — do not guess; if `macos27.0` is rejected, report the error and the syntax it suggests rather than inventing a value).
 Then rebuild libtorrent **from clean** (the flag changes every compile, so an incremental build is not a valid test) and rebuild the app.
-**Done:** libtorrent rebuilds clean from scratch with the flag; the app builds; **the `ld: warning: … built for newer 'macOS' version` warning is GONE** (this is the actual proof the two sides now agree — grep the build log for `built for newer` and report it verbatim, empty included); `CMAKE_OSX_DEPLOYMENT_TARGET:STRING=27.0` appears in `build/libtorrent/CMakeCache.txt`; all of 1i's smoke checks still pass using the **corrected** criteria (nm against `LittleTorrent.debug.dylib`, version string `2.1.3.0`, `otool -L` allowing `@rpath/`); `git status --porcelain -uall` reported for commit.
+**Done:** libtorrent rebuilds clean from scratch with the flag; the app builds; **the `ld: warning: … built for newer 'macOS' version` warning is GONE** (this is the actual proof the two sides now agree — grep the build log for `built for newer` and report it verbatim, empty included); `CMAKE_OSX_DEPLOYMENT_TARGET` is `27.0` in `build/libtorrent/CMakeCache.txt`; all of 1i's smoke checks still pass using the **corrected** criteria (nm against `LittleTorrent.debug.dylib`, version string `2.1.3.0`, `otool -L` allowing `@rpath/`); `git status --porcelain -uall` reported for commit.
+
+**Executed 2026-12-24 — notes for later pieces:**
+- **Done. Both sides now agree at minOS 27.0.** `vtool -show-build-version` on `LittleTorrent.debug.dylib` reports `minos 27.0, sdk 27.2`; the stub executable reports the same. The `ld: warning: … built for newer 'macOS' version` warning is **gone**, and the executor proved a *real* relink rather than accepting an empty grep: three `Ld` steps ran, and the driver line carries `-target arm64-apple-macos27.0 … -ltorrent-rasterbar`. Deleting `build/DerivedData` was not needed — the changed `libtorrent-rasterbar.a` timestamp forced the relink.
+- **xcodegen syntax that works** (accepted first try, target-level, *not* under `options:`):
+  ```yaml
+  targets:
+    LittleTorrent:
+      platform: macOS
+      deploymentTarget:
+        macOS: "27.0"
+  ```
+  Generated `project.pbxproj` carries `MACOSX_DEPLOYMENT_TARGET = 27.0;` in both Debug and Release.
+- **Criterion spelling corrected:** the cache entry is `CMAKE_OSX_DEPLOYMENT_TARGET:UNINITIALIZED=27.0`, **not** `:STRING=27.0`. CMake tags a `-D` value with no declared type as `UNINITIALIZED`. The value is right; grep for `CMAKE_OSX_DEPLOYMENT_TARGET` rather than the full `:STRING=` form or the check will falsely fail.
+- **Terminology correction worth keeping:** the earlier "app links as 27.2" framing conflated two things. **27.2 is the SDK version, not a deployment target.** The app previously pinned *nothing* and inherited the host default; the SDK is 27.2 while the host is 27.3. The warning compared libtorrent's 27.3-tagged objects against a 27.2 link.
+- OpenSSL suppression and the no-third-party-dylib constraint both re-verified after the rebuild: no `found openssl`, no `TORRENT_USE_LIBCRYPTO`/`OPENSSL`/`LIBGCRYPT`, and the mechanical `otool -L` filter returned nothing outside `@rpath/`, `/usr/lib/`, `/System/`.
+- **Step 1 is complete after this piece.** Next: decompose step 2 (TorrentEngine protocol layer + libtorrent engine).
 
 **Executor risks (from decomposition agent):** ~~Xcode-27 clang vs libtorrent 2.1.3 is the biggest unknown (1g absorbs the first fix cluster; may need repeats).~~ **Resolved 2026-12-24: libtorrent 2.1.3 compiles clean under AppleClang 21.0.0.21000401 with zero patches — 1g skipped.** CMake 4.5.2 FindBoost with a vendored header tree: ~~the `Boost_INCLUDE_DIR` override should work; fallbacks are `-DBOOST_ROOT` or pinning CMake 3.31.x (still ≥ 3.20).~~ **Resolved 2026-12-24: the `Boost_INCLUDE_DIR` override worked (Boost 1.93.0 found, no fallback needed).** ~~Committing the Boost tree adds ~100-250 MB to the repo~~ ** moot — resolved 2026-12-24: Boost is fetched at build time into gitignored `vendor/boost/`, not committed (see `decisions.md`)**. Possible minOS/arch mismatch between the CMake-built .a and the app target — add `-DCMAKE_OSX_DEPLOYMENT_TARGET` if the linker complains. 1h uses xcodegen (1a-Q3 resolved): the release publishes no checksum, so verification is **trust-on-first-use pinning — resolved 2026-12-24, see `decisions.md`**; xcodegen is a build-time generator whose output is gitignored and never linked, so the weakened verification carries no runtime risk. If xcodegen generation misbehaves, fallback = user creates the project once in Xcode GUI.
 
@@ -154,7 +170,7 @@ Then rebuild libtorrent **from clean** (the flag changes every compile, so an in
 
 ## Step 2 — TorrentEngine protocol layer + libtorrent engine
 
-_Pending decomposition._
+**Decomposition is next** — step 1 completed 2026-12-24, so per the just-in-time rule this step may now be broken down. Carry forward from step 1: the bridge seam validated by 1i (`app/Sources/Bridge/`, bridging header via `SWIFT_OBJC_BRIDGING_HEADER`, `$(SRCROOT)` resolves to `app/`), the requirement for **nullability annotations** on bridge headers so optionality stops leaking into the `TorrentEngine` surface, minOS **27.0** on both build sides, and the corrected verification criteria (nm against `LittleTorrent.debug.dylib`, version string `2.1.3.0`, `otool -L` allowing `@rpath/`).
 
 ## Step 3 — SwiftUI app
 

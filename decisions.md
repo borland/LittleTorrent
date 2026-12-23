@@ -74,3 +74,12 @@ Running log of decisions made for this project. Add a bullet every time a decisi
   - **"This is just for me" removes the usual constraints:** no broad-compatibility requirement, no App Store distribution, no need to test on older macOS, and no hesitation about dropping support for anything below 27. This also means the libtorrent objects and the app finally agree on a minOS, which eliminates the `ld: warning: … built for newer 'macOS' version (27.3) than being linked (27.2)` seen in piece 1i.
   - Consequence accepted: the app will not run on macOS < 27. Since the build host is macOS 27.3, that is a non-issue locally.
   - Changing this later is not free — it requires rebuilding libtorrent — so it is worth pinning now rather than deferring again.
+  - **Executed 2026-12-24 (piece 1k).** xcodegen syntax that works is target-level, *not* under `options:`:
+    ```yaml
+    targets:
+      LittleTorrent:
+        deploymentTarget:
+          macOS: "27.0"
+    ```
+    Verified by `vtool -show-build-version`: `minos 27.0, sdk 27.2` on both the debug dylib and the stub executable, and the `ld: warning: … built for newer 'macOS' version` warning is gone after a clean libtorrent rebuild with a demonstrated fresh relink.
+  - **Two spelling corrections for future checks:** the CMake cache entry is `CMAKE_OSX_DEPLOYMENT_TARGET:UNINITIALIZED=27.0`, **not** `:STRING=27.0` (CMake tags an untyped `-D` value as `UNINITIALIZED`) — grep for the name, not the typed form. And **27.2 is the SDK version, not a deployment target**: the app previously pinned nothing and inherited the host default, so the old warning compared libtorrent's 27.3-tagged objects against a 27.2 link.
