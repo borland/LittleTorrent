@@ -25,6 +25,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Test fixtures live in the repo, NOT in the app bundle (the bundle is a
+# build artifact). Scenarios that need a fixture read this env var (piece
+# 2e's `addremove` uses test/fixtures/test1.torrent).
+export LT_FIXTURE_DIR="$ROOT/test/fixtures"
+
 WATCHDOG_SECONDS=20
 
 if [[ $# -lt 1 ]]; then

@@ -1,14 +1,24 @@
 #import "LTSession.h"
 
+#include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
+#include <libtorrent/hex.hpp>
+#include <libtorrent/load_torrent.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/settings_pack.hpp>
+#include <libtorrent/sha1_hash.hpp>
+#include <libtorrent/torrent_flags.hpp>
+#include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_status.hpp>
 #include <libtorrent/version.hpp>
 
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -35,6 +45,29 @@ constexpr lt::alert_category_t kAlertMask =
     | lt::alert_category::error
     | lt::alert_category::session_log;
 
+// Parses a 40-char lowercase/uppercase-hex v1 info-hash string into a
+// sha1_hash. Returns false for anything else (wrong length, non-hex, or
+// not UTF-8 encodable). Verified against hex.hpp @ f842b09:
+// lt::aux::from_hex(span<char const>, char* out) -> bool, writing
+// (len + 1) / 2 bytes; sha1_hash = digest32<160> (20 bytes), whose
+// explicit char-const-pointer constructor memcpy's size() bytes.
+bool parseInfoHash(NSString* hex, lt::sha1_hash& out)
+{
+    if (hex.length != 40) {
+        return false;
+    }
+    const char* utf8 = hex.UTF8String;
+    if (utf8 == nullptr) {
+        return false;
+    }
+    char buf[20];
+    if (!lt::aux::from_hex(lt::span<char const>(utf8, 40), buf)) {
+        return false;
+    }
+    out = lt::sha1_hash(buf);
+    return true;
+}
+
 }  // namespace
 
 // Internal readwrite view so +[LTSession capabilities] can populate the
@@ -46,6 +79,38 @@ constexpr lt::alert_category_t kAlertMask =
 @end
 
 @implementation LTCapabilities
+@end
+
+// Internal readwrite view so -statusForTorrent: can populate the readonly
+// public properties (same pattern as LTCapabilities above).
+@interface LTStatus ()
+@property (nonatomic, readwrite, copy) NSString *name;
+@property (nonatomic, readwrite, copy) NSString *savePath;
+@property (nonatomic, readwrite) long long totalSize;
+@property (nonatomic, readwrite) long long wantedSize;
+@property (nonatomic, readwrite) long long wantedDone;
+@property (nonatomic, readwrite) NSInteger downloadRate;
+@property (nonatomic, readwrite) NSInteger uploadRate;
+@property (nonatomic, readwrite) NSInteger peerCount;
+@property (nonatomic, readwrite) NSInteger seedCount;
+@property (nonatomic, readwrite) NSInteger queuePosition;
+@property (nonatomic, readwrite) NSInteger stateRaw;
+@property (nonatomic, readwrite) BOOL paused;
+@property (nonatomic, readwrite) BOOL autoManaged;
+@property (nonatomic, readwrite) BOOL hasMetadata;
+@end
+
+@implementation LTStatus
+@end
+
+// Private helpers with C++ types — declared here (in the .mm) so the public
+// header stays pure Obj-C.
+@interface LTSession ()
+- (nullable NSString *)addWithParams:(lt::add_torrent_params)params
+                           savePath:(NSString *)savePath
+                             paused:(BOOL)paused
+                    downloadLimit:(NSInteger)downloadLimit
+                      uploadLimit:(NSInteger)uploadLimit;
 @end
 
 @implementation LTSession
@@ -124,6 +189,235 @@ constexpr lt::alert_category_t kAlertMask =
     // threads have finished. No torrents are involved at this point, so this
     // is prompt; full quit-hardening is step 4.
     _session.reset();
+}
+
+// MARK: Adding & removing torrents (piece 2e)
+
+- (NSString *)addMagnet:(NSString *)uri
+               savePath:(NSString *)savePath
+                 paused:(BOOL)paused
+        downloadLimit:(NSInteger)downloadLimit
+          uploadLimit:(NSInteger)uploadLimit
+             resumeData:(nullable NSData *)resumeData
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: addMagnet called without a running session\n");
+        return nil;
+    }
+    lt::error_code ec;
+    lt::add_torrent_params p;
+    if (resumeData.length > 0) {
+        // Resume blob is the identity/progress source. read_resume_data()
+        // populates the resume fields (and may carry an embedded info dict);
+        // per its documented pattern the caller may then attach the actual
+        // torrent_info on top. A blob with neither metadata nor an info-hash
+        // makes add_torrent() throw below, which surfaces as nil here.
+        p = lt::read_resume_data(
+            lt::span<char const>(static_cast<char const*>(resumeData.bytes), resumeData.length),
+            ec, lt::load_torrent_limits{});
+        if (ec) {
+            fprintf(stderr, "LTSession: addMagnet resume data invalid: %s\n",
+                    ec.message().c_str());
+            return nil;
+        }
+    } else {
+        const char* uriUtf8 = uri.UTF8String;
+        if (uriUtf8 == nullptr) {
+            fprintf(stderr, "LTSession: addMagnet: uri is not UTF-8 encodable\n");
+            return nil;
+        }
+        // parse_magnet_uri(string_view, error_code&) -> add_torrent_params
+        // (magnet_uri.hpp @ f842b09); sets info_hashes (+ trackers/name).
+        p = lt::parse_magnet_uri(std::string(uriUtf8), ec);
+        if (ec) {
+            fprintf(stderr, "LTSession: addMagnet: invalid magnet link: %s\n",
+                    ec.message().c_str());
+            return nil;
+        }
+    }
+    return [self addWithParams:std::move(p) savePath:savePath paused:paused
+                downloadLimit:downloadLimit uploadLimit:uploadLimit];
+}
+
+- (NSString *)addTorrentFile:(NSData *)torrentData
+                    savePath:(NSString *)savePath
+                      paused:(BOOL)paused
+             downloadLimit:(NSInteger)downloadLimit
+               uploadLimit:(NSInteger)uploadLimit
+                  resumeData:(nullable NSData *)resumeData
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: addTorrentFile called without a running session\n");
+        return nil;
+    }
+    if (torrentData.length == 0) {
+        fprintf(stderr, "LTSession: addTorrentFile: empty torrent data\n");
+        return nil;
+    }
+    lt::error_code ec;
+    lt::add_torrent_params p;
+    if (resumeData.length > 0) {
+        // Layer the resume fields underneath the metadata (the documented
+        // read_resume_data pattern), so re-adding restores progress without
+        // re-checking from scratch.
+        p = lt::read_resume_data(
+            lt::span<char const>(static_cast<char const*>(resumeData.bytes), resumeData.length),
+            ec, lt::load_torrent_limits{});
+        if (ec) {
+            fprintf(stderr, "LTSession: addTorrentFile resume data invalid: %s\n",
+                    ec.message().c_str());
+            return nil;
+        }
+    }
+    // The .torrent data is always the metadata source (load_torrent.hpp @
+    // f842b09: load_torrent_buffer(span, error_code&, load_torrent_limits)
+    // -> add_torrent_params with ti set).
+    lt::add_torrent_params fileParams = lt::load_torrent_buffer(
+        lt::span<char const>(static_cast<char const*>(torrentData.bytes), torrentData.length),
+        ec, lt::load_torrent_limits{});
+    if (ec) {
+        fprintf(stderr, "LTSession: addTorrentFile: invalid torrent data: %s\n",
+                ec.message().c_str());
+        return nil;
+    }
+    p.ti = fileParams.ti;
+    return [self addWithParams:std::move(p) savePath:savePath paused:paused
+                downloadLimit:downloadLimit uploadLimit:uploadLimit];
+}
+
+- (NSString *)addWithParams:(lt::add_torrent_params)params
+                   savePath:(NSString *)savePath
+                     paused:(BOOL)paused
+            downloadLimit:(NSInteger)downloadLimit
+              uploadLimit:(NSInteger)uploadLimit
+{
+    // The engine layer's save path always overrides anything carried by
+    // resume data (add_torrent_params.save_path, add_torrent_params.hpp).
+    params.save_path = savePath.UTF8String;
+    if (paused) {
+        // torrent_flags::paused = 4_bit (torrent_flags.hpp @ f842b09). |=
+        // preserves the default flags the params constructor set.
+        params.flags |= lt::torrent_flags::paused;
+    }
+    // upload_limit/download_limit are bytes/second at add time; -1 means
+    // unlimited (the same sentinel the handle setters use).
+    params.upload_limit = static_cast<int>(uploadLimit);
+    params.download_limit = static_cast<int>(downloadLimit);
+    try {
+        // add_torrent(add_torrent_params const&) throws system_error on
+        // failure; a duplicate add returns the existing torrent's handle
+        // (session_handle.hpp @ f842b09).
+        lt::torrent_handle h = _session->add_torrent(std::move(params));
+        // info_hash() is the v1 SHA-1 hash; TorrentID is defined as the
+        // lowercase-hex v1 info-hash string (EngineSession.swift).
+        lt::sha1_hash ih = h.info_hash();
+        std::string hex = lt::aux::to_hex(lt::span<char const>(ih.data(),
+                                                               static_cast<std::ptrdiff_t>(ih.size())));
+        return [NSString stringWithUTF8String:hex.c_str()];
+    } catch (const std::exception& e) {
+        fprintf(stderr, "LTSession: add_torrent failed: %s\n", e.what());
+        return nil;
+    }
+}
+
+- (BOOL)removeTorrent:(NSString *)infoHash deleteFiles:(BOOL)deleteFiles
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: removeTorrent called without a running session\n");
+        return NO;
+    }
+    lt::sha1_hash ih;
+    if (!parseInfoHash(infoHash, ih)) {
+        fprintf(stderr, "LTSession: removeTorrent: invalid info-hash '%s'\n",
+                infoHash.UTF8String);
+        return NO;
+    }
+    // find_torrent(sha1_hash) returns an invalid handle when unknown
+    // (session_handle.hpp @ f842b09); is_valid() never throws.
+    lt::torrent_handle h = _session->find_torrent(ih);
+    if (!h.is_valid()) {
+        return NO;
+    }
+    // session_handle::delete_files = 0_bit (session_handle.hpp @ f842b09).
+    // Removal is immediate for session bookkeeping (remove_torrent_impl
+    // erases from the torrent list synchronously); file deletion happens
+    // asynchronously on the disk threads.
+    _session->remove_torrent(h, deleteFiles ? lt::session_handle::delete_files
+                                             : lt::remove_flags_t{});
+    return YES;
+}
+
+// MARK: Test seams
+
+- (NSInteger)torrentCount
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: torrentCount called without a running session\n");
+        return 0;
+    }
+    // get_torrents() -> std::vector<torrent_handle> of all torrents
+    // (session_handle.hpp @ f842b09). libtorrent 2.x has no torrent_count().
+    return static_cast<NSInteger>(_session->get_torrents().size());
+}
+
+- (BOOL)hasTorrent:(NSString *)infoHash
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: hasTorrent called without a running session\n");
+        return NO;
+    }
+    lt::sha1_hash ih;
+    if (!parseInfoHash(infoHash, ih)) {
+        return NO;
+    }
+    return _session->find_torrent(ih).is_valid();
+}
+
+// MARK: Status
+
+- (LTStatus *)statusForTorrent:(NSString *)infoHash
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: statusForTorrent called without a running session\n");
+        return nil;
+    }
+    lt::sha1_hash ih;
+    if (!parseInfoHash(infoHash, ih)) {
+        return nil;
+    }
+    lt::torrent_handle h = _session->find_torrent(ih);
+    if (!h.is_valid()) {
+        return nil;
+    }
+    // torrent_handle::status() -> torrent_status (torrent_handle.hpp @
+    // f842b09). Raw facts only — the Swift engine layer owns the mapping
+    // onto the frozen TorrentStatus value type.
+    lt::torrent_status st = h.status();
+    LTStatus* s = [[LTStatus alloc] init];
+    // torrent_handle::name() does not exist at ABI 2 (deprecated in 1.0,
+    // "use status() instead"); torrent_status::name carries it — empty for
+    // magnets that have not fetched metadata yet (torrent_status.hpp @
+    // f842b09:157).
+    s.name = [NSString stringWithUTF8String:st.name.c_str()];
+    s.savePath = [NSString stringWithUTF8String:st.save_path.c_str()];
+    s.totalSize = static_cast<long long>(st.total);
+    s.wantedSize = static_cast<long long>(st.total_wanted);
+    s.wantedDone = static_cast<long long>(st.total_wanted_done);
+    s.downloadRate = st.download_payload_rate;
+    s.uploadRate = st.upload_payload_rate;
+    s.peerCount = st.num_peers;
+    s.seedCount = st.num_seeds;
+    // queue_position_t is a strong_typedef<int> whose conversion operator is
+    // explicit at ABI 2 (units.hpp), so the int step is required; -1 means
+    // "not queued" (torrent_status.hpp @ f842b09).
+    s.queuePosition = static_cast<NSInteger>(static_cast<int>(st.queue_position));
+    s.stateRaw = static_cast<NSInteger>(st.state);
+    // paused/auto_managed are not torrent_status fields at ABI 2 (they are
+    // ABI-1-only there); the flags come from torrent_handle::flags().
+    s.paused = (h.flags() & lt::torrent_flags::paused) ? YES : NO;
+    s.autoManaged = (h.flags() & lt::torrent_flags::auto_managed) ? YES : NO;
+    s.hasMetadata = st.has_metadata;
+    return s;
 }
 
 @end

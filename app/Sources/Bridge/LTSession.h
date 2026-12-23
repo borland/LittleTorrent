@@ -34,12 +34,59 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// Raw per-torrent facts for the engine's status snapshot (piece 2e).
+///
+/// Deliberately raw: numeric state codes, no libtorrent enums, no policy.
+/// The Swift engine layer maps these onto the frozen TorrentStatus value
+/// type; the bridge never interprets them (thin-and-mechanical rule).
+@interface LTStatus : NSObject
+
+/// Torrent name from metadata. Empty while metadata is not yet available
+/// (magnets still fetching metadata).
+@property (nonatomic, readonly, copy) NSString *name;
+/// Directory the torrent's files live in.
+@property (nonatomic, readonly, copy) NSString *savePath;
+/// Total size of all files in bytes.
+@property (nonatomic, readonly) long long totalSize;
+/// Total size of the files the user actually wants, in bytes.
+@property (nonatomic, readonly) long long wantedSize;
+/// Size of the wanted data already present, in bytes.
+@property (nonatomic, readonly) long long wantedDone;
+/// Current download speed in payload bytes/second.
+@property (nonatomic, readonly) NSInteger downloadRate;
+/// Current upload speed in payload bytes/second.
+@property (nonatomic, readonly) NSInteger uploadRate;
+/// Number of peers currently connected.
+@property (nonatomic, readonly) NSInteger peerCount;
+/// Number of connected peers that are seeds.
+@property (nonatomic, readonly) NSInteger seedCount;
+/// Position in the engine's download queue; -1 when not queued.
+@property (nonatomic, readonly) NSInteger queuePosition;
+/// libtorrent torrent_status::state_t numeric value (1 = checking files,
+/// 2 = downloading metadata, 3 = downloading, 4 = finished, 5 = seeding,
+/// 7 = checking resume data — the complete ABI-2 set). The engine maps it.
+@property (nonatomic, readonly) NSInteger stateRaw;
+/// Torrent is paused (torrent_flags::paused).
+@property (nonatomic, readonly) BOOL paused;
+/// Torrent is auto-managed (torrent_flags::auto_managed) — the engine
+/// combines this with paused to detect the "queued for an active slot"
+/// state (see torrent.cpp current_stats_state()).
+@property (nonatomic, readonly) BOOL autoManaged;
+/// Full metadata (name, file list, pieces) is available.
+@property (nonatomic, readonly) BOOL hasMetadata;
+
+@end
+
 /// One libtorrent session. Maps ~1:1 onto lt::session:
 ///   -initWithSavePath:dhtEnabled:  stores the session properties
 ///   -start                         creates the lt::session
 ///   -stop                          synchronous teardown
+///   -addMagnet / -addTorrentFile   add a torrent, returning its info-hash
+///   -removeTorrent                 remove a torrent (optionally its files)
+///   -torrentCount / -hasTorrent    test seams
+///   -statusForTorrent              raw status facts (LTStatus)
 ///
-/// Callers must serialize -start/-stop with each other and with any future
+/// Callers must serialize -start/-stop with each other and with any other
 /// per-session bridge calls; the Swift engine layer owns that serialization
 /// (one serial queue — decision 2a-Q3(b)).
 @interface LTSession : NSObject
@@ -77,6 +124,68 @@ NS_ASSUME_NONNULL_BEGIN
 /// threads to finish. No-op when not started. Full quit-hardening is step 4;
 /// with no torrents this is correct and prompt.
 - (void)stop;
+
+// MARK: Adding & removing torrents (piece 2e)
+
+/// Adds a torrent from a magnet link.
+///
+/// When `resumeData` is non-nil it is the source of the torrent's identity
+/// and progress state (parsed via read_resume_data); `uri` is then only
+/// used as a fallback when the blob carries neither metadata nor an
+/// info-hash. Otherwise the magnet link is parsed (parse_magnet_uri).
+///
+/// `savePath` always overrides any path carried by the resume data.
+/// `downloadLimit`/`uploadLimit` are bytes/second applied at add time;
+/// pass -1 for unlimited (libtorrent's sentinel). `paused` starts the
+/// torrent paused.
+///
+/// Returns the info-hash as a lowercase-hex string (v1), or nil if the
+/// session is not running, the link/blob is invalid, or the add failed;
+/// the failure reason is printed to stderr.
+- (nullable NSString *)addMagnet:(NSString *)uri
+                        savePath:(NSString *)savePath
+                          paused:(BOOL)paused
+                 downloadLimit:(NSInteger)downloadLimit
+                   uploadLimit:(NSInteger)uploadLimit
+                      resumeData:(nullable NSData *)resumeData;
+
+/// Adds a torrent from the contents of a `.torrent` file.
+///
+/// `torrentData` is always the metadata source. When `resumeData` is
+/// non-nil its progress/state fields are layered underneath (the documented
+/// read_resume_data pattern: parse resume fields, then attach the
+/// torrent_info on top), so re-adding restores progress without re-checking.
+///
+/// Otherwise identical to -addMagnet:savePath:paused:downloadLimit:uploadLimit:resumeData:.
+- (nullable NSString *)addTorrentFile:(NSData *)torrentData
+                             savePath:(NSString *)savePath
+                               paused:(BOOL)paused
+                      downloadLimit:(NSInteger)downloadLimit
+                        uploadLimit:(NSInteger)uploadLimit
+                           resumeData:(nullable NSData *)resumeData;
+
+/// Removes a torrent by its lowercase-hex info-hash. When `deleteFiles` is
+/// YES the torrent's files are deleted from disk as well.
+///
+/// Returns NO if the session is not running, the hash is not valid hex, or
+/// no torrent with that info-hash exists (the engine maps that to a
+/// throw); removal itself is immediate for session bookkeeping.
+- (BOOL)removeTorrent:(NSString *)infoHash deleteFiles:(BOOL)deleteFiles;
+
+// MARK: Test seams
+
+/// Number of torrents currently in the session.
+- (NSInteger)torrentCount;
+
+/// Whether a torrent with the given lowercase-hex info-hash (v1) is in the
+/// session.
+- (BOOL)hasTorrent:(NSString *)infoHash;
+
+// MARK: Status
+
+/// Raw status facts for a torrent (see LTStatus), or nil if the session is
+/// not running or no torrent with that info-hash exists.
+- (nullable LTStatus *)statusForTorrent:(NSString *)infoHash;
 
 @end
 
