@@ -43,6 +43,7 @@ enum SelfTest {
         "alerts": alertsScenario,
         "files": filesScenario,
         "peers": peersScenario,
+        "limits": limitsScenario,
     ]
 
     // MARK: - Scenarios
@@ -882,6 +883,490 @@ enum SelfTest {
         }
         semaphore.wait()
         return outcome.value
+    }
+
+    /// `limits` (piece 2i): global and per-torrent speed limits round-trip,
+    /// pause/resume move the torrent out of and back into the paused state,
+    /// and the queue-position and auto-manage controls actually take effect.
+    ///
+    /// ## Every mutator here is asynchronous — every read-back polls
+    ///
+    /// Verified in the vendored libtorrent source @ f842b09 rather than assumed:
+    ///  - `torrent_handle::set_upload_limit` / `set_download_limit` are
+    ///    `async_call`s (src/torrent_handle.cpp:600-615) while
+    ///    `upload_limit()` / `download_limit()` are `sync_call_ret`s (:606-620).
+    ///  - `torrent_handle::pause` / `resume` are `async_call`s (:661-664,
+    ///    :781-784) while `flags()` is a `sync_call_ret` (:666-669).
+    ///  - all five `queue_position_*()` calls are `async_call`s (:792-817)
+    ///    while `queue_position()` is a `sync_call_ret` (:786-790).
+    ///  - `session_handle::apply_settings` — the route to
+    ///    `settings_pack::download_rate_limit` / `upload_rate_limit` — is an
+    ///    `async_call` (src/session_handle.cpp:993) while `get_settings()` is
+    ///    a `sync_call_ret` (:996). The stale value here lives in the APPLIED
+    ///    settings, and libtorrent posts no alert for a settings change, so a
+    ///    bounded poll is the only way to observe the write.
+    ///
+    /// A set-then-read would return the PREVIOUS value and pass or fail on a
+    /// race, exactly as piece 2g's `prioritize_files()` did.
+    ///
+    /// ## Why "pause -> state is paused" needs auto-manage turned off
+    ///
+    /// The 2i spec asks for "pause -> status state is paused (deterministic)".
+    /// **`torrent::pause()` does not clear `torrent_flags::auto_managed`.** It
+    /// calls `set_paused(true, flags)` (src/torrent.cpp:10599 -> :10808), which
+    /// writes only `m_paused`; the sole writer of `m_auto_managed` is
+    /// `torrent::auto_managed(bool)` (:10355), reachable at ABI 2 only through
+    /// `set_flags`/`unset_flags` because `torrent_handle::auto_managed(bool)`
+    /// is inside `#if TORRENT_ABI_VERSION == 1`.
+    ///
+    /// A freshly added torrent is auto-managed (`torrent_flags::default_flags`,
+    /// recorded by piece 2f), and the engine's state mapping is
+    /// `queued = paused && autoManaged`. So `pause()` on an untouched torrent
+    /// reports `.queued`, not `.paused` — the spec's literal assertion cannot
+    /// hold for an auto-managed torrent.
+    ///
+    /// This check therefore pauses a torrent whose auto-manage flag has been
+    /// cleared, which is what makes the pause *user-owned* and the state
+    /// deterministic. That is not a workaround for a bug: libtorrent's own
+    /// auto-manager deliberately UN-pauses auto-managed torrents within its
+    /// limits (`session_impl::auto_manage_torrents` -> `set_paused(false)`,
+    /// src/session_impl.cpp:4590-4600), so asserting a stable paused state on
+    /// an auto-managed torrent would encode a timing guess — the same trap
+    /// piece 2f's `isActive`, 2g's `wantedSize` and 2h's tracker `state`
+    /// assertions hit.
+    ///
+    /// The auto-managed case is still checked, but on the fact that CANNOT
+    /// flake: that `pause()` leaves `autoManaged` set. The resulting state is
+    /// printed as evidence and not asserted, for the reason above.
+    ///
+    /// ## Why two torrents
+    ///
+    /// With one torrent in the download queue, moving it down or to the back is
+    /// clamped to the slot it already occupies (`session_impl::set_queue_position`
+    /// clamps `p` to `prev(end_index())`, src/session_impl.cpp:5188), so the
+    /// read-back could not distinguish "the move worked" from "the move was a
+    /// no-op". Two torrents give the moves somewhere to go, and make the
+    /// swap of the two positions itself an assertion.
+    ///
+    /// Positions are deterministic: a torrent's `m_sequence_number` starts at
+    /// `no_pos` (src/torrent.cpp:260) and its constructor's
+    /// `set_queue_position(last_pos)` (:2599) takes the insert branch
+    /// (`session_impl.cpp:5143-5151`), giving it `end_index()` — so torrents
+    /// hold the slots in add order. Nothing else reorders the queue:
+    /// `recalculate_auto_managed_torrents` partial_sorts COPIES of the lists
+    /// (:4566-4582) and `pause`/`resume` never call `set_queue_position`.
+    ///
+    /// Network independence: both fixtures carry no `announce` key
+    /// (pieces 2e/2g/2h), so nothing here touches the network.
+    ///
+    /// Threading: no @MainActor delivery is asserted, so the DispatchSemaphore
+    /// bridge is used, as in session/addremove/status/files/peers.
+    private static func limitsScenario(_ scenario: String) -> Bool {
+        // The spec's value for the round-trip, used at both levels.
+        let limit = 1_234_567
+
+        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
+            report(scenario, "fixture-dir", passed: false,
+                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
+            return false
+        }
+        let singleURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("test1.torrent")
+        let multiURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("multifile.torrent")
+
+        let engine = LibTorrentEngine()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-limits-\(UUID().uuidString)", isDirectory: true)
+
+        let outcome = SyncFlag()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            defer { semaphore.signal() }
+            var ok = true
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
+                try await engine.start(settings: settings)
+
+                // Add order fixes the download-queue slots (see the doc comment).
+                let firstID = try await engine.addTorrent(
+                    data: try Data(contentsOf: singleURL),
+                    options: TorrentAddOptions(savePath: tempDir))
+                guard let first = await engine.torrent(id: firstID) else {
+                    report(scenario, "execution", passed: false, detail: "first torrent not visible")
+                    ok = false
+                    await engine.stop()
+                    outcome.value = ok
+                    return
+                }
+                let secondID = try await engine.addTorrent(
+                    data: try Data(contentsOf: multiURL),
+                    options: TorrentAddOptions(savePath: tempDir))
+                guard let second = await engine.torrent(id: secondID) else {
+                    report(scenario, "execution", passed: false, detail: "second torrent not visible")
+                    ok = false
+                    await engine.stop()
+                    outcome.value = ok
+                    return
+                }
+
+                // ---- (1) global-limit-roundtrip -----------------------------------
+                do {
+                    let baselineDown = await engine.globalDownloadLimit()
+                    let baselineUp = await engine.globalUploadLimit()
+                    // libtorrent's documented unlimited value is 0, so a fresh
+                    // session must read as nil at both ends.
+                    let baselineOK = baselineDown == nil && baselineUp == nil
+
+                    // The protocol's setGlobal*Limit members are NOT throwing.
+                    await engine.setGlobalDownloadLimit(bytesPerSecond: limit)
+                    await engine.setGlobalUploadLimit(bytesPerSecond: limit)
+                    let set = await pollGlobalLimit(engine, expect: limit)
+                    let setOK = set.down == limit && set.up == limit
+
+                    // Removing the limit must come back off, which fails an
+                    // implementation that only ever installs a limit.
+                    await engine.setGlobalDownloadLimit(bytesPerSecond: nil)
+                    await engine.setGlobalUploadLimit(bytesPerSecond: nil)
+                    let cleared = await pollGlobalLimit(engine, expect: nil)
+                    let clearOK = cleared.down == nil && cleared.up == nil
+
+                    let passed = baselineOK && setOK && clearOK
+                    report(scenario, "global-limit-roundtrip", passed: passed,
+                           detail: "baseline=down:\(text(baselineDown))/up:\(text(baselineUp)) "
+                                 + "set=down:\(text(set.down))/up:\(text(set.up)) "
+                                 + "want=down:\(limit)/up:\(limit) "
+                                 + "cleared=down:\(text(cleared.down))/up:\(text(cleared.up)) "
+                                 + "wantCleared=nil/nil waitedS=\(joinedWait(seconds(set.waited), seconds(cleared.waited)))")
+                    ok = ok && passed
+                }
+
+                // ---- (2) per-torrent-limit-roundtrip ------------------------------
+                do {
+                    let baselineDown = try await first.downloadLimit()
+                    let baselineUp = try await first.uploadLimit()
+                    // A torrent that has never had a limit set has no rate-limit
+                    // class at all, so libtorrent reports -1 -> nil.
+                    let baselineOK = baselineDown == nil && baselineUp == nil
+
+                    try await first.setDownloadLimit(bytesPerSecond: limit)
+                    try await first.setUploadLimit(bytesPerSecond: limit)
+                    let set = await pollTorrentLimit(first, expect: limit)
+                    let setOK = set.down == limit && set.up == limit
+
+                    try await first.setDownloadLimit(bytesPerSecond: nil)
+                    try await first.setUploadLimit(bytesPerSecond: nil)
+                    let cleared = await pollTorrentLimit(first, expect: nil)
+                    let clearOK = cleared.down == nil && cleared.up == nil
+
+                    let passed = baselineOK && setOK && clearOK
+                    report(scenario, "per-torrent-limit-roundtrip", passed: passed,
+                           detail: "id=\(firstID) baseline=down:\(text(baselineDown))/up:\(text(baselineUp)) "
+                                 + "set=down:\(text(set.down))/up:\(text(set.up)) "
+                                 + "want=down:\(limit)/up:\(limit) "
+                                 + "cleared=down:\(text(cleared.down))/up:\(text(cleared.up)) "
+                                 + "wantCleared=nil/nil waitedS=\(joinedWait(seconds(set.waited), seconds(cleared.waited)))")
+                    ok = ok && passed
+                }
+
+                // ---- (3) queue ----------------------------------------------------
+                do {
+                    var passed = true
+                    var detail = ""
+
+                    // Both torrents must hold distinct slots, in add order.
+                    let start = await pollStatusPair(first, second,
+                                                     firstExpected: 0, secondExpected: 1)
+                    passed = passed && start.passed
+                    detail += start.detail + " "
+
+                    // Each move is verified on BOTH torrents, so a mutation that
+                    // only moved one of them fails too.
+                    let down = await applyAndVerify(first, second, "down",
+                                                    firstExpected: 1, secondExpected: 0) {
+                        try await first.moveQueuePosition(.down)
+                    }
+                    let top = await applyAndVerify(first, second, "top",
+                                                   firstExpected: 0, secondExpected: 1) {
+                        try await first.moveQueuePosition(.top)
+                    }
+                    let bottom = await applyAndVerify(first, second, "bottom",
+                                                      firstExpected: 1, secondExpected: 0) {
+                        try await first.moveQueuePosition(.bottom)
+                    }
+                    let up = await applyAndVerify(first, second, "up",
+                                                  firstExpected: 0, secondExpected: 1) {
+                        try await first.moveQueuePosition(.up)
+                    }
+                    let setTo1 = await applyAndVerify(first, second, "set1",
+                                                      firstExpected: 1, secondExpected: 0) {
+                        try await first.setQueuePosition(1)
+                    }
+                    let setTo0 = await applyAndVerify(first, second, "set0",
+                                                      firstExpected: 0, secondExpected: 1) {
+                        try await first.setQueuePosition(0)
+                    }
+                    // A negative position is invalid; the protocol says it throws.
+                    var negativeThrew = false
+                    do {
+                        try await first.setQueuePosition(-1)
+                    } catch is LibTorrentEngineError {
+                        negativeThrew = true
+                    }
+
+                    // Auto-manage toggle round-trip: each write must be observed
+                    // in the flag it names, in both directions.
+                    try await second.setAutoManage(false)
+                    let offSettled = await pollStatus(second, until: { !$0.autoManaged })
+                    try await second.setAutoManage(true)
+                    let onSettled = await pollStatus(second, until: { $0.autoManaged })
+                    let autoOff = offSettled.status?.autoManaged
+                    let autoOn = onSettled.status?.autoManaged
+                    let autoToggleOK = autoOff == false && autoOn == true
+
+                    passed = passed && down.passed && top.passed && bottom.passed
+                        && up.passed && setTo1.passed && setTo0.passed
+                        && negativeThrew && autoToggleOK
+
+                    let autoText = "autoOff=\(autoOff.map(String.init) ?? "nil") "
+                        + "autoOn=\(autoOn.map(String.init) ?? "nil")"
+                    report(scenario, "queue", passed: passed,
+                           detail: "first=\(firstID) second=\(secondID) "
+                                 + "negativePositionThrew=\(negativeThrew) \(autoText) "
+                                 + detail + down.detail + " " + top.detail + " "
+                                 + bottom.detail + " " + up.detail + " "
+                                 + setTo1.detail + " " + setTo0.detail)
+                    ok = ok && passed
+                }
+
+                // ---- (4) pause-resume ---------------------------------------------
+                // Done on `second`, whose auto-manage flag is cleared below: that
+                // is what makes the paused state deterministic (see the doc
+                // comment for why an auto-managed torrent cannot be asserted).
+                do {
+                    try await second.setAutoManage(false)
+                    let settled = await pollStatus(second, until: { !$0.autoManaged })
+                    let autoCleared = settled.status?.autoManaged
+                    let unmanagedOK = autoCleared == false
+
+                    // RESUME FIRST, so the pause that follows is a real
+                    // transition instead of a no-op on a torrent that already
+                    // happens to be paused. A freshly added torrent is paused by
+                    // torrent_flags::default_flags (piece 2f) and the queue
+                    // checks above may have left it either way — without this
+                    // step "pause -> .paused" could pass without pause() doing
+                    // anything at all. With auto-manage cleared the resume is
+                    // deterministic: libtorrent's queue manager only acts on
+                    // torrents in its auto-managed lists.
+                    try await second.resume()
+                    let started = await pollStatus(second, until: { $0.state.isActive })
+                    let startOK = started.status?.state.isActive == true
+                    let startName = started.status.map { stateName($0.state) } ?? "nil"
+
+                    try await second.pause()
+                    let paused = await pollStatus(second, until: { $0.state == .paused })
+                    let pauseOK = paused.status?.state == .paused
+                    let pausedName = paused.status.map { stateName($0.state) } ?? "nil"
+
+                    try await second.resume()
+                    let resumed = await pollStatus(second, until: { $0.state.isActive })
+                    // "Leaves paused" means the state is active and is neither
+                    // of the two paused-shaped states — which the engine's own
+                    // mapping produces only while the paused flag is still set.
+                    let resumeOK = resumed.status.map {
+                        $0.state.isActive && $0.state != .paused && $0.state != .queued
+                    } ?? false
+                    let resumedName = resumed.status.map { stateName($0.state) } ?? "nil"
+
+                    // The auto-managed case, asserted on the one fact that
+                    // cannot flake: pause() leaves auto_managed set. The state
+                    // it produces is printed as evidence and NOT asserted,
+                    // because libtorrent's auto-manager is entitled to
+                    // un-pause an auto-managed torrent at any point after this.
+                    try await first.setAutoManage(true)
+                    try await first.pause()
+                    let autoPaused = await pollStatus(first, until: { $0.autoManaged })
+                    let autoManagedAfterPause = autoPaused.status?.autoManaged
+                    let autoManagedAfterPauseOK = autoManagedAfterPause == true
+                    let autoStateName = autoPaused.status.map { stateName($0.state) } ?? "nil"
+                    try await first.resume()
+
+                    let stateText = startName + "->" + pausedName + "->" + resumedName
+                    let autoText = "autoManagedAfterPause="
+                        + (autoManagedAfterPause.map(String.init) ?? "nil")
+                    let waitedText = seconds(started.waited) + "+" + seconds(paused.waited)
+                        + "+" + seconds(resumed.waited)
+                    let passed = unmanagedOK && startOK && pauseOK && resumeOK
+                        && autoManagedAfterPauseOK
+                    report(scenario, "pause-resume", passed: passed,
+                           detail: "id=\(secondID) autoCleared=\(unmanagedOK) "
+                                 + "state \(stateText) activeBeforePause=\(startOK) "
+                                 + "activeAfterResume=\(resumeOK) | auto-managed torrent "
+                                 + "id=\(firstID): \(autoText) "
+                                 + "stateAfterPause=\(autoStateName) "
+                                 + "(stateAfterPause printed, not asserted — libtorrent's "
+                                 + "auto-manager may un-pause an auto-managed torrent) "
+                                 + "waitedS=\(waitedText)")
+                    ok = ok && passed
+                }
+
+                await engine.stop()
+            } catch {
+                report(scenario, "execution", passed: false, detail: "error: \(error)")
+                ok = false
+            }
+            outcome.value = ok
+        }
+        semaphore.wait()
+        return outcome.value
+    }
+
+    // MARK: - Piece 2i scenario helpers
+
+    /// Result of one queue-move verification.
+    private struct QueueCheck {
+        let passed: Bool
+        let detail: String
+    }
+
+    /// Reads a torrent's status until `predicate` holds, or the bound expires.
+    ///
+    /// Returns the LAST observed snapshot when the predicate never held, so a
+    /// FAIL line can show what was actually seen rather than just "no". The
+    /// bound matters: a mutator that never lands must fail here, not pass.
+    private static func pollStatus(
+        _ torrent: any Torrent,
+        until predicate: (TorrentStatus) -> Bool,
+        timeout: TimeInterval = 4
+    ) async -> (status: TorrentStatus?, waited: Double) {
+        var waited = 0.0
+        while waited < timeout {
+            if let status = try? await torrent.status(), predicate(status) {
+                return (status, waited)
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        return (try? await torrent.status(), waited)
+    }
+
+    private static func pollStatusPair(
+        _ first: any Torrent, _ second: any Torrent,
+        firstExpected: Int, secondExpected: Int
+    ) async -> QueueCheck {
+        let a = await pollStatus(first, until: { $0.queuePosition == firstExpected })
+        let b = await pollStatus(second, until: { $0.queuePosition == secondExpected })
+        return queueCheck(a.status, b.status,
+                          firstExpected: firstExpected, secondExpected: secondExpected,
+                          waited: a.waited + b.waited)
+    }
+
+    /// Runs one queue mutation, then requires BOTH torrents to land on the
+    /// expected slots. The mutation's own throw fails the check under its name
+    /// rather than aborting the scenario.
+    private static func applyAndVerify(
+        _ first: any Torrent, _ second: any Torrent, _ label: String,
+        firstExpected: Int, secondExpected: Int,
+        _ mutation: () async throws -> Void
+    ) async -> QueueCheck {
+        do {
+            try await mutation()
+        } catch {
+            return QueueCheck(passed: false,
+                              detail: "\(label) threw: \(error)")
+        }
+        let a = await pollStatus(first, until: { $0.queuePosition == firstExpected })
+        let b = await pollStatus(second, until: { $0.queuePosition == secondExpected })
+        return queueCheck(a.status, b.status,
+                          firstExpected: firstExpected, secondExpected: secondExpected,
+                          waited: a.waited + b.waited)
+    }
+
+    private static func queueCheck(
+        _ a: TorrentStatus?, _ b: TorrentStatus?,
+        firstExpected: Int, secondExpected: Int, waited: Double
+    ) -> QueueCheck {
+        let gotFirst = a?.queuePosition ?? -99
+        let gotSecond = b?.queuePosition ?? -99
+        let passed = gotFirst == firstExpected && gotSecond == secondExpected
+        let got = "[\(gotFirst),\(gotSecond)]"
+        let want = "[\(firstExpected),\(secondExpected)]"
+        let waitedText = seconds(waited)
+        return QueueCheck(
+            passed: passed,
+            detail: "pos\(got) want\(want) waitedS=\(waitedText)")
+    }
+
+    /// Polls both global limits until `expect` is observed at both, or the
+    /// bound expires.
+    private static func pollGlobalLimit(
+        _ engine: LibTorrentEngine, expect: Int?, timeout: TimeInterval = 4
+    ) async -> (down: Int?, up: Int?, waited: Double) {
+        var waited = 0.0
+        while waited < timeout {
+            let down = await engine.globalDownloadLimit()
+            let up = await engine.globalUploadLimit()
+            if down == expect && up == expect {
+                return (down, up, waited)
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        return (await engine.globalDownloadLimit(),
+                await engine.globalUploadLimit(), waited)
+    }
+
+    /// Polls both per-torrent limits until `expect` is observed at both, or the
+    /// bound expires. A throwing query is reported as "did not settle".
+    private static func pollTorrentLimit(
+        _ torrent: any Torrent, expect: Int?, timeout: TimeInterval = 4
+    ) async -> (down: Int?, up: Int?, waited: Double) {
+        var waited = 0.0
+        while waited < timeout {
+            let down = try? await torrent.downloadLimit()
+            let up = try? await torrent.uploadLimit()
+            if down == expect && up == expect {
+                return (down, up, waited)
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        return (try? await torrent.downloadLimit(),
+                try? await torrent.uploadLimit(), waited)
+    }
+
+    /// Renders an optional limit for a PASS line. Built outside the caller's
+    /// interpolation: Swift cannot nest one interpolation inside another.
+    private static func text(_ value: Int?) -> String {
+        value.map(String.init) ?? "nil"
+    }
+
+    private static func seconds(_ value: Double) -> String {
+        String(format: "%.1f", value)
+    }
+
+    /// Joins two elapsed times for a PASS line. Concatenating two formatted
+    /// numbers directly renders "0.00.0", which reads as a typo.
+    private static func joinedWait(_ a: String, _ b: String) -> String {
+        a + "+" + b
+    }
+
+    /// Prints a state by name so a PASS line shows the transition rather than
+    /// just "ok". Exhaustive over the frozen `TorrentState` plus a `default:`
+    /// for version drift.
+    private static func stateName(_ state: TorrentState) -> String {
+        switch state {
+        case .paused: return "paused"
+        case .checking: return "checking"
+        case .checkingResumeData: return "checkingResumeData"
+        case .fetchingMetadata: return "fetchingMetadata"
+        case .queued: return "queued"
+        case .downloading: return "downloading"
+        case .seeding: return "seeding"
+        case .allocating: return "allocating"
+        case .moving: return "moving"
+        }
     }
 
     /// Waits until `flag.value` is true or `timeout` seconds elapse, WITHOUT

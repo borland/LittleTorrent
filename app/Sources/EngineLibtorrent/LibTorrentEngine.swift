@@ -10,10 +10,12 @@ import Foundation
 // implements lifecycle (start/stop), engine info, and capabilities by wrapping
 // `LTSession`; piece 2e implements add/remove and the torrent-access lookups
 // (handle objects live in LibTorrentTorrent.swift); piece 2f implements the
-// alert loop that turns bridge alerts into `EngineEvent` deliveries. Members
-// owned by later pieces (2g–2j) are honest stubs — they throw or return empty —
-// until those pieces land. The protocol surface itself is never changed from
-// here (frozen at 2b's commit).
+// alert loop that turns bridge alerts into `EngineEvent` deliveries; piece 2i
+// implements the four session-wide speed-limit members and applies the frozen
+// SessionSettings' queuing limits at start. Members owned by later pieces
+// (2j) are honest stubs — they throw or return empty — until those pieces
+// land. The protocol surface itself is never changed from here (frozen at
+// 2b's commit).
 //
 // Decision 2a-Q3(b): ONE serial DispatchQueue owns all libtorrent/bridge
 // session access; the public API is `async`; events are delivered to
@@ -65,6 +67,26 @@ enum LibTorrentEngineError: Error {
     /// refused the query) — piece 2h. An EMPTY tracker list is not a failure:
     /// it is the honest answer for a torrent with no announce URL.
     case trackerQueryFailed(id: TorrentID)
+    /// The bridge refused a session-wide rate-limit write (no running session)
+    /// — piece 2i. The protocol's `setGlobal*Limit` members are NOT throwing,
+    /// so this is recorded on stderr rather than surfaced; it exists so the
+    /// failure is not silent in the code path that logs it.
+    case globalLimitFailed(kind: String)
+    /// The bridge refused a per-torrent rate-limit write — piece 2i.
+    case limitChangeFailed(id: TorrentID, kind: String)
+    /// A per-torrent rate-limit query could not be answered (torrent removed,
+    /// or the bridge refused the query) — piece 2i.
+    case limitQueryFailed(id: TorrentID, kind: String)
+    /// The bridge refused a pause request — piece 2i.
+    case pauseFailed(id: TorrentID)
+    /// The bridge refused a resume request — piece 2i.
+    case resumeFailed(id: TorrentID)
+    /// The bridge refused a queue-position move or auto-manage toggle —
+    /// piece 2i.
+    case queueOperationFailed(id: TorrentID, operation: String)
+    /// `setQueuePosition(_:)` was given a negative position — the protocol's
+    /// "throws if the position is invalid".
+    case invalidQueuePosition(id: TorrentID, position: Int)
 }
 
 // MARK: - Engine
@@ -124,19 +146,24 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.alreadyRunning)
                     return
                 }
+                // Piece 2i: the frozen SessionSettings DOES carry the three
+                // queuing limits, so they are applied here rather than left
+                // unconsumed. `nil` becomes -1, the bridge's "not specified"
+                // sentinel, which leaves libtorrent's own default in place.
                 let bridge = LTSession(
                     savePath: settings.savePath.path,
-                    dhtEnabled: settings.dhtEnabled
+                    dhtEnabled: settings.dhtEnabled,
+                    activeDownloads: settings.maxActiveDownloads ?? -1,
+                    activeSeeds: settings.maxActiveSeeds ?? -1,
+                    activeLimit: settings.maxActiveTorrents ?? -1
                 )
                 guard bridge.start() else {
                     continuation.resume(throwing: LibTorrentEngineError.sessionStartFailed)
                     return
                 }
                 self.session = bridge
-                // Retained for later pieces: resumeDirectory / listenPort /
-                // maxActive* are consumed by 2i (queueing settings) and 2j
-                // (session-state persistence). Piece 2d maps only savePath and
-                // DHT — the full surface LTSession's init accepts.
+                // resumeDirectory / listenPort are still consumed by 2j
+                // (session-state persistence).
                 self.settings = settings
                 // Piece 2f: the alert loop starts with the session.
                 self.armAlertTimer()
@@ -407,24 +434,98 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         alert.torrentID.isEmpty ? nil : alert.torrentID
     }
 
-    // MARK: - Members owned by later pieces (honest stubs until 2f–2j land)
+    // MARK: Global speed limits (piece 2i)
 
+    /// libtorrent's documented "unlimited" value for a session rate-limit
+    /// setting. It is **0, not -1** — settings_pack.hpp @ f842b09:1685 says
+    /// "A value of 0 means unlimited", and that is also libtorrent's own
+    /// default (settings_pack.cpp @ f842b09). Sending -1 here would install a
+    /// nonsensical negative throttle instead of removing one.
+    private static let unlimitedSessionLimit = 0
+
+    /// Sets the session-wide download limit. `nil` removes it.
+    ///
+    /// The write is asynchronous inside libtorrent (`session_handle::apply_settings`
+    /// posts to the network thread), so the protocol's non-throwing setter
+    /// cannot report a delayed failure — the bridge prints the reason on stderr
+    /// instead. Readers must poll: `globalDownloadLimit()` can legitimately
+    /// return the previous value for a short while after this returns.
     func setGlobalDownloadLimit(bytesPerSecond: Int?) async {
-        // Piece 2i owns global speed limits.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                guard let session = self.session else {
+                    Self.logLimitFailure("download", reason: "no running session")
+                    continuation.resume()
+                    return
+                }
+                if !session.setGlobalDownloadLimit(bytesPerSecond ?? Self.unlimitedSessionLimit) {
+                    Self.logLimitFailure("download", reason: "bridge refused the write")
+                }
+                continuation.resume()
+            }
+        }
     }
 
+    /// Sets the session-wide upload limit. `nil` removes it. See
+    /// `setGlobalDownloadLimit` for the async caveat.
     func setGlobalUploadLimit(bytesPerSecond: Int?) async {
-        // Piece 2i owns global speed limits.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                guard let session = self.session else {
+                    Self.logLimitFailure("upload", reason: "no running session")
+                    continuation.resume()
+                    return
+                }
+                if !session.setGlobalUploadLimit(bytesPerSecond ?? Self.unlimitedSessionLimit) {
+                    Self.logLimitFailure("upload", reason: "bridge refused the write")
+                }
+                continuation.resume()
+            }
+        }
     }
 
+    /// The session-wide download limit, or `nil` when unlimited.
+    ///
+    /// libtorrent reports 0 for "unlimited", and the protocol has no way to
+    /// express a 0-byte limit, so any non-positive value reads as `nil`.
     func globalDownloadLimit() async -> Int? {
-        // Piece 2i owns global speed limits; nil = "no limit in effect".
-        nil
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
+            queue.async {
+                guard let session = self.session else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let raw = session.globalDownloadLimit()
+                // -1 is the bridge's "no session" sentinel; it must not be
+                // reported as a limit either.
+                continuation.resume(returning: raw <= 0 ? nil : raw)
+            }
+        }
     }
 
+    /// The session-wide upload limit, or `nil` when unlimited.
     func globalUploadLimit() async -> Int? {
-        nil
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
+            queue.async {
+                guard let session = self.session else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let raw = session.globalUploadLimit()
+                continuation.resume(returning: raw <= 0 ? nil : raw)
+            }
+        }
     }
+
+    /// Reports a global-limit failure without throwing. The protocol's
+    /// `setGlobal*Limit` members are non-throwing, so there is no channel to
+    /// report through; silence would be worse than a line on stderr.
+    private static func logLimitFailure(_ kind: String, reason: String) {
+        FileHandle.standardError.write(
+            Data("LibTorrentEngine: global \(kind) limit not applied: \(reason)\n".utf8))
+    }
+
+    // MARK: - Members owned by later pieces (honest stubs until 2j lands)
 
     func saveSessionState() async throws {
         throw LibTorrentEngineError.notImplemented(member: "saveSessionState (piece 2j)")

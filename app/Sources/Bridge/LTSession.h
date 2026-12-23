@@ -208,6 +208,23 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// Which direction to move a torrent within libtorrent's download queue
+/// (piece 2i).
+///
+/// The bridge exposes libtorrent's own four relative queue moves and does not
+/// interpret them; composing "up means closer to the front of the queue" into
+/// the protocol's `QueueDirection` is the Swift engine layer's job.
+typedef NS_ENUM(NSInteger, LTQueueDirection) {
+    /// Closer to the front of the queue.
+    LTQueueDirectionUp = 0,
+    /// Closer to the back of the queue.
+    LTQueueDirectionDown,
+    /// Front of the queue.
+    LTQueueDirectionTop,
+    /// Back of the queue.
+    LTQueueDirectionBottom,
+};
+
 /// Which libtorrent alert an LTAlert was built from (piece 2f).
 ///
 /// One case per member of the piece-2b event set that an alert can carry,
@@ -280,7 +297,19 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 ///   -pieceInfoForTorrent           raw piece facts (LTPieceInfo)
 ///   -peersForTorrent               raw peer list (LTPeer)
 ///   -trackersForTorrent            raw announce entries (LTTracker)
+///   -setGlobalDownloadLimit etc.   session-wide rate limits (piece 2i)
+///   -setDownloadLimit:forTorrent:   per-torrent rate limits (piece 2i)
+///   -pauseTorrent: / -resumeTorrent queueing (piece 2i)
+///   -moveQueuePosition:forTorrent:
+///   -setQueuePosition:forTorrent:
+///   -setAutoManage:forTorrent:
 ///   -popAlerts                     drain pending alerts (LTAlert)
+///
+/// Every MUTATOR below is asynchronous inside libtorrent (they are
+/// `async_call`s onto libtorrent's network thread) while the matching getters
+/// are synchronous. Callers must therefore POLL after writing — see each
+/// method's TIMING note. This is not a stylistic preference: a set-then-read
+/// returns the previous value.
 ///
 /// Callers must serialize -start/-stop with each other and with any other
 /// per-session bridge calls; the Swift engine layer owns that serialization
@@ -305,8 +334,21 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// settings_pack::enable_dht at -start.
 @property (nonatomic, readonly) BOOL dhtEnabled;
 
+/// Queuing limits applied at -start (piece 2i). Each is a libtorrent setting
+/// — `active_downloads`, `active_seeds` and `active_limit`
+/// (settings_pack.hpp @ f842b09) — and each is **-1 when the caller did not
+/// specify one**, in which case libtorrent's own default is left in place.
+///
+/// libtorrent's semantics are upper bounds on how many torrents of each kind
+/// the queue manager may keep active; `active_limit` is a hard cap over all of
+/// them together and a value <= 0 there means "pause everything". They are
+/// write-only as far as the engine protocol is concerned: the frozen surface
+/// has no getter for session settings, so an engine cannot read them back.
 - (instancetype)initWithSavePath:(NSString * _Nonnull)savePath
-                      dhtEnabled:(BOOL)dhtEnabled;
+                      dhtEnabled:(BOOL)dhtEnabled
+                activeDownloads:(NSInteger)activeDownloads
+                    activeSeeds:(NSInteger)activeSeeds
+                   activeLimit:(NSInteger)activeLimit;
 
 /// Creates the underlying lt::session, with the fixed internal alert mask
 /// covering the engine event set (see LTSession.mm).
@@ -457,6 +499,138 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// announce entries in the torrent's constructor, so a metadata-less magnet
 /// answers with its parsed tracker list rather than nil.
 - (nullable NSArray<LTTracker *> *)trackersForTorrent:(NSString *)infoHash;
+
+// MARK: Global speed limits (piece 2i)
+
+/// Sets the session-wide download rate limit in bytes/second.
+///
+/// **0 means unlimited** — that is libtorrent's documented value for this
+/// setting (settings_pack.hpp @ f842b09:1685, "A value of 0 means unlimited"),
+/// and it is also libtorrent's own default (settings_pack.cpp @ f842b09). It
+/// is NOT -1.
+///
+/// TIMING — callers MUST poll before reading the result back:
+/// `session_handle::apply_settings()` is an `async_call` onto libtorrent's
+/// network thread (session_handle.cpp @ f842b09), while `get_settings()` is a
+/// `sync_call`. A set-then-read therefore legitimately returns the PREVIOUS
+/// limit. This is the same class of trap as piece 2g's `prioritize_files()`,
+/// but the staleness lives in the applied settings rather than in a torrent's
+/// own state, and libtorrent posts no alert for a settings change.
+///
+/// Returns NO if the session is not running.
+- (BOOL)setGlobalDownloadLimit:(NSInteger)bytesPerSecond;
+
+/// The current session-wide download rate limit; 0 = unlimited.
+/// Returns -1 if the session is not running (no legitimate limit value is
+/// negative, so -1 cannot be confused with a real answer).
+- (NSInteger)globalDownloadLimit;
+
+/// Sets the session-wide upload rate limit. See -setGlobalDownloadLimit: for
+/// the unlimited value, the async timing, and the polling requirement.
+- (BOOL)setGlobalUploadLimit:(NSInteger)bytesPerSecond;
+
+/// The current session-wide upload rate limit; 0 = unlimited. See
+/// -globalDownloadLimit for the not-running sentinel.
+- (NSInteger)globalUploadLimit;
+
+// MARK: Per-torrent speed limits (piece 2i)
+
+/// Sets this torrent's download rate limit in bytes/second.
+///
+/// Pass a value <= 0 for unlimited: libtorrent normalises any non-positive
+/// limit to "unthrottled" in `torrent::set_limit_impl` (torrent.cpp @
+/// f842b09), and -1 is the sentinel the add-time limits already use.
+///
+/// TIMING — callers MUST poll: `torrent_handle::set_download_limit()` is an
+/// `async_call` (torrent_handle.cpp @ f842b09) while `download_limit()` is a
+/// `sync_call`, so a set-then-read returns the PREVIOUS limit. No alert marks
+/// the write as complete.
+///
+/// Returns NO if the session is not running or the info-hash is unknown.
+- (BOOL)setDownloadLimit:(NSInteger)bytesPerSecond forTorrent:(NSString *)infoHash;
+
+/// This torrent's current download rate limit, or nil if the query could not
+/// be answered (session not running, unknown info-hash).
+///
+/// The value is RAW: **-1 means "no rate-limit class exists"** and 0 means
+/// "throttled to nothing, i.e. unthrottled" — libtorrent encodes unlimited
+/// two ways depending on whether a peer class has ever been created for this
+/// torrent (torrent.cpp `limit_impl` @ f842b09). Deciding that both mean
+/// "unlimited" is the Swift engine layer's job.
+- (nullable NSNumber *)downloadLimitForTorrent:(NSString *)infoHash;
+
+/// Sets this torrent's upload rate limit. See -setDownloadLimit:forTorrent:
+/// for the unlimited value and the async/polling requirement.
+- (BOOL)setUploadLimit:(NSInteger)bytesPerSecond forTorrent:(NSString *)infoHash;
+
+/// This torrent's current upload rate limit, or nil if the query could not be
+/// answered. See -downloadLimitForTorrent: for the raw encoding.
+- (nullable NSNumber *)uploadLimitForTorrent:(NSString *)infoHash;
+
+// MARK: Queueing (piece 2i)
+
+/// Pauses a torrent (no network activity), via `torrent_handle::pause()`.
+///
+/// NOTE the flag semantics: `torrent::pause()` sets `torrent_flags::paused`
+/// and does **NOT** clear `torrent_flags::auto_managed` (torrent.cpp @
+/// f842b09 — `pause()` -> `set_paused(true, …)` touches only `m_paused`). A
+/// freshly added torrent is auto-managed, so after a pause it reads
+/// paused + auto-managed, which libtorrent's own accounting calls "queued"
+/// rather than "user paused". Use -setAutoManage:forTorrent: to make a pause
+/// user-owned.
+///
+/// TIMING — `torrent_handle::pause()` is an `async_call`; poll
+/// `-statusForTorrent:`'s `paused` field before asserting the result.
+///
+/// Returns NO if the session is not running or the info-hash is unknown.
+- (BOOL)pauseTorrent:(NSString *)infoHash;
+
+/// Resumes a paused torrent, via `torrent_handle::resume()`. Like
+/// -pauseTorrent: it leaves `auto_managed` exactly as it was, and it is an
+/// `async_call` — poll before asserting.
+///
+/// Returns NO if the session is not running or the info-hash is unknown.
+- (BOOL)resumeTorrent:(NSString *)infoHash;
+
+/// Moves a torrent within the download queue by one step, to the front, or to
+/// the back (see LTQueueDirection).
+///
+/// The moves are relative and clamped by libtorrent: moving up a torrent that
+/// is already at the front, or "to the back" of a queue whose last slot this
+/// torrent already occupies, is a no-op. A torrent that is not in the queue
+/// (a finished/seeded torrent sits at -1) cannot be moved.
+///
+/// TIMING — all five `queue_position_*()` calls are `async_call`s
+/// (torrent_handle.cpp @ f842b09) while `queue_position()` is a `sync_call`,
+/// so poll `-statusForTorrent:`'s `queuePosition` before asserting.
+///
+/// Returns NO if the session is not running, the info-hash is unknown, or the
+/// direction is unrecognised.
+- (BOOL)moveQueuePosition:(LTQueueDirection)direction forTorrent:(NSString *)infoHash;
+
+/// Sets a torrent's absolute queue position (0 = the front). Positions beyond
+/// the end of the queue are clamped to the last slot by libtorrent.
+///
+/// TIMING — as for -moveQueuePosition:forTorrent:: poll before asserting.
+///
+/// Returns NO if the session is not running, the info-hash is unknown, or
+/// `position` is negative.
+- (BOOL)setQueuePosition:(NSInteger)position forTorrent:(NSString *)infoHash;
+
+/// Turns libtorrent's queue management for this torrent on or off.
+///
+/// At ABI 2 there is no `torrent_handle::auto_managed(bool)` — that member is
+/// inside `#if TORRENT_ABI_VERSION == 1` (torrent_handle.cpp @ f842b09) — so
+/// this goes through `set_flags()` / `unset_flags()` on
+/// `torrent_flags::auto_managed` instead. Both are `async_call`s; poll
+/// `-statusForTorrent:`'s `autoManaged` field before asserting.
+///
+/// Turning it OFF also makes the torrent invisible to libtorrent's queue
+/// manager, which is what makes an explicit pause/resume on that torrent
+/// deterministic (see -pauseTorrent:).
+///
+/// Returns NO if the session is not running or the info-hash is unknown.
+- (BOOL)setAutoManage:(BOOL)enabled forTorrent:(NSString *)infoHash;
 
 // MARK: Alerts (piece 2f)
 

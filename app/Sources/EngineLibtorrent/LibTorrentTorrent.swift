@@ -16,12 +16,18 @@ import Foundation
 // pulled forward from piece 2f because 2e's file-add selftest must assert
 // the torrent's name, and the frozen protocol only exposes name through
 // `Torrent.status()`. Piece 2g implements `files()`, `filePriorities()`,
-// `setFileSelection(indices:enabled:)` and `pieceStatus()`. The remaining
-// members are honest stubs that throw
-// `LibTorrentEngineError.notImplemented(member:)` until their piece lands
-// (2i limits/queueing, 2j resume).
+// `setFileSelection(indices:enabled:)` and `pieceStatus()`. Piece 2h
+// implements `peers()` and `trackers()`.
 //
-// Piece 2h implements `peers()` and `trackers()`.
+// Piece 2i implements the speed limits (`setDownloadLimit`, `setUploadLimit`,
+// `downloadLimit`, `uploadLimit`) and the queueing members (`pause`,
+// `resume`, `moveQueuePosition`, `setQueuePosition`, `setAutoManage`).
+// `saveResumeData()` remains an honest stub that throws
+// `LibTorrentEngineError.notImplemented(member:)` until 2j lands.
+//
+// EVERY mutator 2i added is asynchronous inside libtorrent, so anything that
+// writes and then reads back must poll — see the per-member comments and
+// LTSession.h's TIMING notes.
 
 final class LibTorrentTorrent: Torrent, @unchecked Sendable {
 
@@ -408,43 +414,213 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         return ""
     }
 
-    // MARK: - Members owned by later pieces (honest stubs until 2i–2j land)
+    // MARK: Speed limits (piece 2i)
 
+    /// libtorrent's "unlimited" sentinel for a per-torrent rate limit. Any
+    /// non-positive value reaches the same place — `torrent::set_limit_impl`
+    /// normalises `limit <= 0` to unthrottled (torrent.cpp @ f842b09) — and -1
+    /// is the sentinel the add-time limits already use (piece 2e).
+    private static let unlimitedTorrentLimit = -1
+
+    /// Sets this torrent's download limit; `nil` removes it.
+    ///
+    /// The write is asynchronous inside libtorrent (`torrent_handle::set_download_limit`
+    /// is an `async_call`), so a caller that reads `downloadLimit()` back
+    /// immediately may still see the previous value.
     func setDownloadLimit(bytesPerSecond: Int?) async throws {
-        throw LibTorrentEngineError.notImplemented(member: "setDownloadLimit (piece 2i)")
+        try await setTorrentLimit(bytesPerSecond, kind: .download)
     }
 
+    /// Sets this torrent's upload limit; `nil` removes it.
     func setUploadLimit(bytesPerSecond: Int?) async throws {
-        throw LibTorrentEngineError.notImplemented(member: "setUploadLimit (piece 2i)")
+        try await setTorrentLimit(bytesPerSecond, kind: .upload)
     }
 
+    /// Which direction a limit applies to. Used only to keep the download and
+    /// upload paths from duplicating their bodies, and to name the direction in
+    /// an error message.
+    private enum LimitKind {
+        case download
+        case upload
+
+        var name: String {
+            switch self {
+            case .download: return "download"
+            case .upload: return "upload"
+            }
+        }
+    }
+
+    private func setTorrentLimit(_ bytesPerSecond: Int?, kind: LimitKind) async throws {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                let limit = bytesPerSecond ?? Self.unlimitedTorrentLimit
+                let applied: Bool
+                switch kind {
+                case .download:
+                    applied = self.session.setDownloadLimit(limit, forTorrent: self.id)
+                case .upload:
+                    applied = self.session.setUploadLimit(limit, forTorrent: self.id)
+                }
+                guard applied else {
+                    continuation.resume(throwing: LibTorrentEngineError.limitChangeFailed(
+                        id: self.id, kind: kind.name))
+                    return
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    /// This torrent's download limit, or `nil` when unlimited.
     func downloadLimit() async throws -> Int? {
-        throw LibTorrentEngineError.notImplemented(member: "downloadLimit (piece 2i)")
+        try await torrentLimit(kind: .download)
     }
 
+    /// This torrent's upload limit, or `nil` when unlimited.
     func uploadLimit() async throws -> Int? {
-        throw LibTorrentEngineError.notImplemented(member: "uploadLimit (piece 2i)")
+        try await torrentLimit(kind: .upload)
     }
 
+    private func torrentLimit(kind: LimitKind) async throws -> Int? {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Int?, Error>) in
+            queue.async {
+                let raw: NSNumber?
+                switch kind {
+                case .download:
+                    raw = self.session.downloadLimit(forTorrent: self.id)
+                case .upload:
+                    raw = self.session.uploadLimit(forTorrent: self.id)
+                }
+                guard let raw else {
+                    continuation.resume(throwing: LibTorrentEngineError.limitQueryFailed(
+                        id: self.id, kind: kind.name))
+                    return
+                }
+                // libtorrent encodes "unlimited" TWO ways: -1 when this torrent
+                // has no rate-limit class at all, and 0 when the class exists
+                // but is unthrottled (torrent.cpp `limit_impl` @ f842b09).
+                // Both mean "no limit" to the protocol, and a 0-byte limit is
+                // not a thing the protocol can express.
+                let value = raw.intValue
+                continuation.resume(returning: value <= 0 ? nil : value)
+            }
+        }
+    }
+
+    // MARK: Queueing (piece 2i)
+
+    /// Pauses this torrent.
+    ///
+    /// ⚠️ This sets libtorrent's `paused` flag and leaves `auto_managed` alone
+    /// — `torrent::pause()` only touches `m_paused` (torrent.cpp @ f842b09). A
+    /// freshly added torrent is auto-managed, so afterwards it reads
+    /// paused + auto-managed, which `status()` reports as `.queued` (libtorrent
+    /// counts that as "queued", not "user paused"). Call `setAutoManage(false)`
+    /// first if you need the state to read `.paused`.
     func pause() async throws {
-        throw LibTorrentEngineError.notImplemented(member: "pause (piece 2i)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard self.session.pauseTorrent(self.id) else {
+                    continuation.resume(throwing: LibTorrentEngineError.pauseFailed(id: self.id))
+                    return
+                }
+                continuation.resume()
+            }
+        }
     }
 
+    /// Resumes this torrent after `pause()`. Like `pause()`, it does not touch
+    /// `auto_managed`.
     func resume() async throws {
-        throw LibTorrentEngineError.notImplemented(member: "resume (piece 2i)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard self.session.resumeTorrent(self.id) else {
+                    continuation.resume(throwing: LibTorrentEngineError.resumeFailed(id: self.id))
+                    return
+                }
+                continuation.resume()
+            }
+        }
     }
 
+    /// Moves this torrent one step / to the front / to the back of libtorrent's
+    /// download queue.
+    ///
+    /// The moves are relative and clamped by libtorrent: moving up a torrent
+    /// already at the front, or "to the back" of a queue whose last slot it
+    /// already occupies, changes nothing. A torrent outside the queue (a
+    /// finished or seeded torrent sits at -1) cannot be moved at all.
     func moveQueuePosition(_ direction: QueueDirection) async throws {
-        throw LibTorrentEngineError.notImplemented(member: "moveQueuePosition (piece 2i)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                // Swift's Obj-C importer strips the enum's own name prefix from
+                // its cases, so LTQueueDirectionUp imports as `.up` on the
+                // LTQueueDirection type — the same spelling the protocol's own
+                // QueueDirection uses. The types are distinct; only the case
+                // names coincide.
+                let bridgeDirection: LTQueueDirection
+                switch direction {
+                case .up: bridgeDirection = .up
+                case .down: bridgeDirection = .down
+                case .top: bridgeDirection = .top
+                case .bottom: bridgeDirection = .bottom
+                }
+                guard self.session.moveQueuePosition(
+                    bridgeDirection, forTorrent: self.id) else {
+                    continuation.resume(throwing: LibTorrentEngineError.queueOperationFailed(
+                        id: self.id, operation: "moveQueuePosition"))
+                    return
+                }
+                continuation.resume()
+            }
+        }
     }
 
+    /// Sets this torrent's absolute queue position (0 = the front). Positions
+    /// past the end of the queue are clamped by libtorrent to the last slot.
     func setQueuePosition(_ position: Int) async throws {
-        throw LibTorrentEngineError.notImplemented(member: "setQueuePosition (piece 2i)")
+        guard position >= 0 else {
+            throw LibTorrentEngineError.invalidQueuePosition(id: id, position: position)
+        }
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard self.session.setQueuePosition(position, forTorrent: self.id) else {
+                    continuation.resume(throwing: LibTorrentEngineError.queueOperationFailed(
+                        id: self.id, operation: "setQueuePosition"))
+                    return
+                }
+                continuation.resume()
+            }
+        }
     }
 
+    /// Turns the engine's queue management for this torrent on or off.
+    ///
+    /// Turning it OFF also removes the torrent from libtorrent's auto-managed
+    /// lists, so an explicit `pause()`/`resume()` afterwards is not undone by
+    /// the queue manager.
     func setAutoManage(_ enabled: Bool) async throws {
-        throw LibTorrentEngineError.notImplemented(member: "setAutoManage (piece 2i)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard self.session.setAutoManage(enabled, forTorrent: self.id) else {
+                    continuation.resume(throwing: LibTorrentEngineError.queueOperationFailed(
+                        id: self.id, operation: "setAutoManage"))
+                    return
+                }
+                continuation.resume()
+            }
+        }
     }
+
+    // MARK: - Members owned by later pieces (honest stubs until 2j lands)
 
     func saveResumeData() async throws -> Data {
         throw LibTorrentEngineError.notImplemented(member: "saveResumeData (piece 2j)")

@@ -279,6 +279,11 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // Lives in the implementation block so LTSession.h stays pure Obj-C —
     // the bridging header must never expose C++ types to Swift.
     std::unique_ptr<lt::session> _session;
+    // Queuing limits supplied at init (piece 2i); -1 means "the caller
+    // specified nothing", which leaves libtorrent's own default in place.
+    NSInteger _activeDownloads;
+    NSInteger _activeSeeds;
+    NSInteger _activeLimit;
 }
 
 + (NSString *)engineVersion
@@ -308,12 +313,19 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     return caps;
 }
 
-- (instancetype)initWithSavePath:(NSString *)savePath dhtEnabled:(BOOL)dhtEnabled
+- (instancetype)initWithSavePath:(NSString *)savePath
+                       dhtEnabled:(BOOL)dhtEnabled
+                 activeDownloads:(NSInteger)activeDownloads
+                     activeSeeds:(NSInteger)activeSeeds
+                    activeLimit:(NSInteger)activeLimit
 {
     self = [super init];
     if (self) {
         _savePath = [savePath copy];
         _dhtEnabled = dhtEnabled;
+        _activeDownloads = activeDownloads;
+        _activeSeeds = activeSeeds;
+        _activeLimit = activeLimit;
     }
     return self;
 }
@@ -330,6 +342,21 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // alert_mask is an int_types setting taking an alert_category_t bitmask;
     // settings_pack's public template overload accepts the flag type directly.
     pack.set_int(lt::settings_pack::alert_mask, kAlertMask);
+    // Queueing limits (piece 2i). Each is an int_types setting
+    // (settings_pack.hpp @ f842b09); a negative value means "the caller
+    // specified nothing", so libtorrent's own default stays in place rather
+    // than being overwritten with a sentinel. libtorrent would reject a
+    // negative limit anyway, so treating negatives as "unset" is the only
+    // reading that cannot corrupt the session.
+    if (_activeDownloads >= 0) {
+        pack.set_int(lt::settings_pack::active_downloads, static_cast<int>(_activeDownloads));
+    }
+    if (_activeSeeds >= 0) {
+        pack.set_int(lt::settings_pack::active_seeds, static_cast<int>(_activeSeeds));
+    }
+    if (_activeLimit >= 0) {
+        pack.set_int(lt::settings_pack::active_limit, static_cast<int>(_activeLimit));
+    }
     try {
         // session_params is the non-deprecated route at TORRENT_ABI_VERSION=2:
         // the settings_pack-based session constructors are TORRENT_DEPRECATED
@@ -841,6 +868,199 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         [out addObject:tracker];
     }
     return out;
+}
+
+// MARK: Global speed limits (piece 2i)
+
+// Applies one session-wide rate-limit setting and reports whether the session
+// exists. The two directions differ only in the settings_pack key, so the
+// shared shape lives here and the public methods below stay one-liners.
+//
+// Asynchronous on the libtorrent side: session_handle::apply_settings() is an
+// async_call onto the network thread (session_handle.cpp @ f842b09), and
+// get_settings() reads m_settings, which only that posted job updates. Callers
+// MUST poll — there is no alert for a settings change to wait on.
+- (BOOL)applyGlobalRateLimit:(lt::settings_pack::int_types)setting
+                 bytesPerSecond:(NSInteger)bytesPerSecond
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: global rate limit called without a running session\n");
+        return NO;
+    }
+    lt::settings_pack pack;
+    // Only this one key is present, so apply_settings_pack_impl leaves every
+    // other setting alone (it gates each update on has_val).
+    pack.set_int(setting, static_cast<int>(bytesPerSecond));
+    _session->apply_settings(std::move(pack));
+    return YES;
+}
+
+- (NSInteger)globalRateLimit:(lt::settings_pack::int_types)setting
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: global rate limit queried without a running session\n");
+        // -1 is not a legal value for these settings (0 is the documented
+        // "unlimited"), so it cannot be mistaken for a real answer.
+        return -1;
+    }
+    // settings_pack::get_int(int) (settings_pack.hpp @ f842b09); the member
+    // accessors exist too but the explicit getter keeps the key visible.
+    return static_cast<NSInteger>(_session->get_settings().get_int(setting));
+}
+
+- (BOOL)setGlobalDownloadLimit:(NSInteger)bytesPerSecond
+{
+    return [self applyGlobalRateLimit:lt::settings_pack::download_rate_limit
+                       bytesPerSecond:bytesPerSecond];
+}
+
+- (NSInteger)globalDownloadLimit
+{
+    return [self globalRateLimit:lt::settings_pack::download_rate_limit];
+}
+
+- (BOOL)setGlobalUploadLimit:(NSInteger)bytesPerSecond
+{
+    return [self applyGlobalRateLimit:lt::settings_pack::upload_rate_limit
+                       bytesPerSecond:bytesPerSecond];
+}
+
+- (NSInteger)globalUploadLimit
+{
+    return [self globalRateLimit:lt::settings_pack::upload_rate_limit];
+}
+
+// MARK: Per-torrent speed limits (piece 2i)
+
+- (BOOL)setDownloadLimit:(NSInteger)bytesPerSecond forTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    // torrent_handle::set_download_limit(int) (torrent_handle.hpp @ f842b09).
+    // torrent::set_limit_impl normalises any non-positive value to
+    // "unthrottled", so -1 and 0 both mean unlimited (see the header).
+    h.set_download_limit(static_cast<int>(bytesPerSecond));
+    return YES;
+}
+
+- (NSNumber *)downloadLimitForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    // torrent_handle::download_limit() -> int, RAW. -1 = no peer class, 0 =
+    // unthrottled; collapsing those onto "unlimited" is the Swift layer's job.
+    return @(static_cast<NSInteger>(h.download_limit()));
+}
+
+- (BOOL)setUploadLimit:(NSInteger)bytesPerSecond forTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    h.set_upload_limit(static_cast<int>(bytesPerSecond));
+    return YES;
+}
+
+- (NSNumber *)uploadLimitForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    return @(static_cast<NSInteger>(h.upload_limit()));
+}
+
+// MARK: Queueing (piece 2i)
+
+- (BOOL)pauseTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    // torrent_handle::pause(pause_flags_t = {}) — the default flag set carries
+    // no graceful_pause bit, so with no peers this pauses immediately
+    // (torrent::set_paused drops graceful_pause when num_peers() == 0). It
+    // does NOT clear torrent_flags::auto_managed.
+    h.pause();
+    return YES;
+}
+
+- (BOOL)resumeTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    h.resume();
+    return YES;
+}
+
+- (BOOL)moveQueuePosition:(LTQueueDirection)direction forTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    switch (direction) {
+    case LTQueueDirectionUp:
+        h.queue_position_up();
+        return YES;
+    case LTQueueDirectionDown:
+        h.queue_position_down();
+        return YES;
+    case LTQueueDirectionTop:
+        h.queue_position_top();
+        return YES;
+    case LTQueueDirectionBottom:
+        h.queue_position_bottom();
+        return YES;
+    }
+    fprintf(stderr, "LTSession: moveQueuePosition: unknown direction %ld\n",
+            static_cast<long>(direction));
+    return NO;
+}
+
+- (BOOL)setQueuePosition:(NSInteger)position forTorrent:(NSString *)infoHash
+{
+    if (position < 0) {
+        fprintf(stderr, "LTSession: setQueuePosition: negative position %ld\n",
+                static_cast<long>(position));
+        return NO;
+    }
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    // queue_position_t is a strong_typedef<int> at lt:: scope
+    // (torrent_handle.hpp:73 @ f842b09), not a member of torrent_handle, and
+    // its constructor from the underlying type is implicit — so only the way
+    // OUT needs the static_cast chain (that is what -statusForTorrent: does).
+    h.queue_position_set(lt::queue_position_t(static_cast<int>(position)));
+    return YES;
+}
+
+- (BOOL)setAutoManage:(BOOL)enabled forTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    // torrent_handle::auto_managed(bool) does not exist at ABI 2 — it sits
+    // inside `#if TORRENT_ABI_VERSION == 1` in torrent_handle.cpp — so the
+    // flag route is the only one available here. set_flags/unset_flags are
+    // both async_call.
+    if (enabled) {
+        h.set_flags(lt::torrent_flags::auto_managed);
+    } else {
+        h.unset_flags(lt::torrent_flags::auto_managed);
+    }
+    return YES;
 }
 
 // MARK: Alerts (piece 2f)
