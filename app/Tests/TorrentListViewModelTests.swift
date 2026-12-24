@@ -253,4 +253,73 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertFalse(rowsAfterForget.contains { $0.id == id })
         XCTAssertTrue(rowsAfterForget.isEmpty)
     }
+
+    // MARK: Save-path provider (piece 5b, resolution 3)
+
+    func testConvenienceInitUsesConstantProvider() async throws {
+        // F2's convenience path: init(engine:savePath:) maps to a CONSTANT
+        // provider — every pre-5b call site keeps its exact behavior.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        _ = try await vm.add(torrentData: Data("bytes".utf8))
+        XCTAssertEqual(engine.addedSavePaths, [savePath],
+                       "the convenience init must pass its savePath at add time")
+    }
+
+    func testAddRecordsProviderSavePathAtAddTime() async throws {
+        // The provider is evaluated INSIDE add at add time and the value
+        // reaches the engine as TorrentAddOptions.savePath (FakeEngine's
+        // one recorded field — F8).
+        let engine = FakeEngine()
+        let dirA = URL(fileURLWithPath: "/tmp/lt-xctest-savepath-a")
+        let vm = await TorrentListViewModel(engine: engine, savePathProvider: { dirA })
+        _ = try await vm.add(torrentData: Data("bytes".utf8))
+        XCTAssertEqual(engine.addedSavePaths, [dirA])
+    }
+
+    func testProviderEvaluatedAtAddTimeNeverCached() async throws {
+        // 5b mutation M1's unit form: a provider cached at init would record
+        // [dirA, dirA]; the live provider records [dirA, dirB]. The backing
+        // value is mutated BETWEEN the adds — the proof is the second add's
+        // recorded path.
+        let engine = FakeEngine()
+        let dirA = URL(fileURLWithPath: "/tmp/lt-xctest-provider-a")
+        let dirB = URL(fileURLWithPath: "/tmp/lt-xctest-provider-b")
+        let box = SavePathBox(dirA)
+        let vm = await TorrentListViewModel(engine: engine, savePathProvider: { box.value })
+        _ = try await vm.add(torrentData: Data("bytes".utf8))
+        box.value = dirB
+        _ = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        XCTAssertEqual(engine.addedSavePaths, [dirA, dirB],
+                       "the provider must be evaluated at add time, never cached at init")
+    }
+
+    func testExplicitSavePathOverrideWinsOverProvider() async throws {
+        // 5b mutation M2's unit form: an explicit `savePath:` argument beats
+        // the provider on BOTH add paths — the provider's dirA must never be
+        // recorded while an override is given.
+        let engine = FakeEngine()
+        let dirA = URL(fileURLWithPath: "/tmp/lt-xctest-provider-a")
+        let dirC = URL(fileURLWithPath: "/tmp/lt-xctest-override-c")
+        let vm = await TorrentListViewModel(engine: engine, savePathProvider: { dirA })
+        _ = try await vm.add(torrentData: Data("bytes".utf8), savePath: dirC)
+        _ = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123", savePath: dirC)
+        XCTAssertEqual(engine.addedSavePaths, [dirC, dirC],
+                       "an explicit savePath: must win over the provider")
+    }
+}
+
+/// A mutable, lock-guarded URL box for the provider-not-cached test: the
+/// test flips the value between adds while the @MainActor provider closure
+/// reads it at add time (same pattern as SelfTest.SyncFlag).
+final class SavePathBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: URL
+
+    init(_ url: URL) { stored = url }
+
+    var value: URL {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
 }

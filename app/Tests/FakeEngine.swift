@@ -149,6 +149,7 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     private var addCounter = 0
     private var storedAddedData: [Data] = []
     private var storedAddedLinks: [String] = []
+    private var storedAddedSavePaths: [URL] = []
     private var storedRemovals: [(TorrentID, Bool)] = []
 
     // MARK: Test control surface
@@ -186,6 +187,16 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         return storedAddedLinks
     }
 
+    /// The `options.savePath` values the session received via
+    /// `addTorrent`/`addMagnet`, in order — piece 5b's proof that the
+    /// save-path provider / explicit-override plumbing reaches the engine
+    /// (F8's one-recorded-field extension; the double still implements the
+    /// frozen protocol as-is, it never extends it).
+    var addedSavePaths: [URL] {
+        lock.lock(); defer { lock.unlock() }
+        return storedAddedSavePaths
+    }
+
     /// The (id, deleteFiles) pairs the session received via `removeTorrent`,
     /// in order — proves the flag the executor/view model passes through.
     var removals: [(TorrentID, Bool)] {
@@ -205,6 +216,7 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         addCounter += 1
         let id = "fake-\(addCounter)"
         storedAddedData.append(data)
+        storedAddedSavePaths.append(options.savePath)
         storedTorrents[id] = FakeTorrent(
             id: id, status: makeFakeStatus(name: "", progress: 0.0, state: .queued))
         lock.unlock()
@@ -217,6 +229,7 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         addCounter += 1
         let id = "fake-\(addCounter)"
         storedAddedLinks.append(link)
+        storedAddedSavePaths.append(options.savePath)
         storedTorrents[id] = FakeTorrent(
             id: id, status: makeFakeStatus(name: "", progress: 0.0, state: .queued))
         lock.unlock()

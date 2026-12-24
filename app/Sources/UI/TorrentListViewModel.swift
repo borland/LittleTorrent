@@ -36,6 +36,28 @@
 //    timer timing.
 //  - Row enablement (start/stop availability) is presentation and lives in
 //    RowPresentation.swift, derived from `TorrentState.isActive`.
+//
+// Piece 5b adds the save-path provider and the filter/sort pipeline:
+//  - Save-path plumbing (resolution 3): the save location is an injected
+//    `savePathProvider` closure evaluated INSIDE add/addMagnet at ADD TIME —
+//    never cached at init (the `savepath` scenario's check 2 proves
+//    liveness against the real engine; 5b mutation M1 targets it). An
+//    explicit per-add `savePath:` argument overrides the provider —
+//    explicit wins, else provider (5b mutation M2 targets it). The
+//    convenience `init(engine:savePath:)` maps to a CONSTANT provider, so
+//    every pre-5b call site keeps compiling untouched (F2). "Ask each
+//    time" is honored ONLY in the GUI interactive path (5c presents
+//    NSOpenPanel and passes the chosen folder as the explicit override);
+//    the AE/panel-less add path uses the provider's no-panel default — a
+//    synchronous AE handler must never present a modal panel.
+//  - Filter/sort (resolution 7): nameFilter/statusFilter/rowSort are seeded
+//    from an injected AppPreferences (5a) and publish AND write through an
+//    optional injected PreferencesStore (nil in pure tests). Filtering/
+//    sorting derive `visibleRows` ONLY — `rows` itself is NEVER mutated by
+//    filtering/sorting (AE list/count read `rows` unfiltered; step 4's
+//    proven semantics hold). The nil-state rule (F4): a nil state matches
+//    ONLY `.all` — a just-added row vanishes from every non-All filter
+//    until the first refresh; documented behavior, not a bug.
 
 import Combine
 import Foundation
@@ -81,12 +103,55 @@ final class TorrentListViewModel: ObservableObject {
 
     /// The engine — consumed strictly through the protocol.
     private let engine: any TorrentEngine
-    /// Directory torrents are saved into, passed as `TorrentAddOptions.savePath`.
-    private let savePath: URL
+    /// The save-path provider (piece 5b, resolution 3): evaluated INSIDE
+    /// add/addMagnet at ADD TIME — never cached at init. An explicit
+    /// per-add `savePath:` argument overrides it (explicit wins, else
+    /// provider).
+    private let savePathProvider: @MainActor () -> URL
 
-    init(engine: any TorrentEngine, savePath: URL) {
+    // MARK: Filter/sort state (piece 5b)
+
+    /// Case-insensitive substring filter on the display name (F3's fallback
+    /// included; empty query matches all). Seeded from the injected
+    /// AppPreferences; published on change; written through to the injected
+    /// PreferencesStore (nil in pure tests).
+    @Published private(set) var nameFilter: String
+    /// Status bucket filter (5a's `TorrentStatusFilter`; a nil state matches
+    /// ONLY `.all` — F4).
+    @Published private(set) var statusFilter: TorrentStatusFilter
+    /// Row ordering (`.none` = add order — the default).
+    @Published private(set) var rowSort: RowSort
+
+    /// The full seeded preferences, for write-through persistence: the
+    /// store takes a WHOLE `AppPreferences`, so the view model keeps the
+    /// seeded value and updates the one field each setter changed.
+    /// `saveLocation` rides along untouched — the provider closure owns the
+    /// save location; the view model never mutates it here.
+    private var persistedPreferences: AppPreferences
+
+    /// Optional — nil in pure tests (XCTest builds without a store).
+    private let preferencesStore: PreferencesStore?
+
+    init(
+        engine: any TorrentEngine,
+        savePathProvider: @escaping @MainActor () -> URL,
+        preferences: AppPreferences = AppPreferences(),
+        preferencesStore: PreferencesStore? = nil
+    ) {
         self.engine = engine
-        self.savePath = savePath
+        self.savePathProvider = savePathProvider
+        self.persistedPreferences = preferences
+        self.preferencesStore = preferencesStore
+        self.nameFilter = preferences.nameFilter
+        self.statusFilter = preferences.statusFilter
+        self.rowSort = preferences.rowSort
+    }
+
+    /// Convenience init (F2): a CONSTANT save-path provider. Every pre-5b
+    /// call site (tests, selftest scenarios, the GUI bootstrap) uses this
+    /// form and keeps compiling untouched.
+    convenience init(engine: any TorrentEngine, savePath: URL) {
+        self.init(engine: engine, savePathProvider: { savePath })
     }
 
     /// Registers the engine event handler. Must be called once after the
@@ -109,13 +174,18 @@ final class TorrentListViewModel: ObservableObject {
 
     /// Adds a torrent from `.torrent` file contents.
     ///
+    /// The save path is resolved AT ADD TIME (piece 5b, resolution 3): the
+    /// explicit `savePath:` argument wins; otherwise the injected
+    /// `savePathProvider` is evaluated now (never cached at init).
+    ///
     /// - Returns: the engine-owned `TorrentID` of the added torrent.
     /// - Throws: if the data is invalid or the add fails — in that case NO
     ///   row is created (the row is appended only after the engine accepts).
     @discardableResult
-    func add(torrentData: Data) async throws -> TorrentID {
+    func add(torrentData: Data, savePath: URL? = nil) async throws -> TorrentID {
         let id = try await engine.addTorrent(
-            data: torrentData, options: TorrentAddOptions(savePath: savePath))
+            data: torrentData,
+            options: TorrentAddOptions(savePath: savePath ?? savePathProvider()))
         appendRow(id: id)
         return id
     }
@@ -124,12 +194,16 @@ final class TorrentListViewModel: ObservableObject {
     /// `TorrentStatus.name` is `""` until metadata arrives, which may never
     /// happen without peers.
     ///
+    /// The save path is resolved AT ADD TIME, exactly as `add` does:
+    /// explicit `savePath:` wins, else the provider is evaluated now.
+    ///
     /// - Returns: the engine-owned `TorrentID` (the magnet's info-hash).
     /// - Throws: if the link is invalid or the add fails — NO row is created.
     @discardableResult
-    func addMagnet(link: String) async throws -> TorrentID {
+    func addMagnet(link: String, savePath: URL? = nil) async throws -> TorrentID {
         let id = try await engine.addMagnet(
-            link: link, options: TorrentAddOptions(savePath: savePath))
+            link: link,
+            options: TorrentAddOptions(savePath: savePath ?? savePathProvider()))
         appendRow(id: id)
         return id
     }
@@ -149,6 +223,53 @@ final class TorrentListViewModel: ObservableObject {
     func remove(id: TorrentID, deleteFiles: Bool) async throws {
         try await engine.removeTorrent(id: id, deleteFiles: deleteFiles)
         rows.removeAll { $0.id == id }
+    }
+
+    // MARK: Filter/sort setters (piece 5b)
+
+    /// Sets the name filter: publishes AND writes through to the injected
+    /// PreferencesStore (a nil store is a no-op persist — pure tests).
+    func setNameFilter(_ value: String) {
+        nameFilter = value
+        persistedPreferences.nameFilter = value
+        preferencesStore?.save(persistedPreferences)
+    }
+
+    /// Sets the status bucket filter: publishes AND writes through (same
+    /// contract as `setNameFilter`).
+    func setStatusFilter(_ value: TorrentStatusFilter) {
+        statusFilter = value
+        persistedPreferences.statusFilter = value
+        preferencesStore?.save(persistedPreferences)
+    }
+
+    /// Sets the row ordering: publishes AND writes through (same contract
+    /// as `setNameFilter`).
+    func setRowSort(_ value: RowSort) {
+        rowSort = value
+        persistedPreferences.rowSort = value
+        preferencesStore?.save(persistedPreferences)
+    }
+
+    // MARK: Derived visible rows (piece 5b, resolution 7)
+
+    /// The rows to DISPLAY: name filter (case-insensitive substring of the
+    /// display name — F3's fallback included; empty query matches all) AND
+    /// status filter (5a's buckets via `RowFilter.matchesStatus`; a NIL
+    /// state matches ONLY `.all` — F4), then a STABLE sort (`RowSorting`;
+    /// `.none` = add order). The matching/sort functions are pure
+    /// (RowFilterSort.swift) — no engine, no state.
+    ///
+    /// 🔴 `rows` itself is NEVER mutated by filtering/sorting (resolution
+    /// 7): AE `list`/`count` read `rows` unfiltered, so step 4's proven
+    /// semantics hold regardless of the display filters. 5b mutation M3
+    /// targets this invariant.
+    var visibleRows: [TorrentRow] {
+        let filtered = rows.filter { row in
+            RowFilter.matchesName(row, query: nameFilter)
+                && RowFilter.matchesStatus(row, filter: statusFilter)
+        }
+        return RowSorting.sorted(filtered, by: rowSort)
     }
 
     // MARK: Start / stop (piece 3c)

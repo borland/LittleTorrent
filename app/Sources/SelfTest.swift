@@ -51,6 +51,7 @@ enum SelfTest {
         "deletefiles": deletefilesScenario,
         "scripting": scriptingScenario,
         "scriptingeA": scriptingeAScenario,
+        "savepath": savepathScenario,
     ]
 
     // New scenarios do NOT go in this file. Put each new scenario in the

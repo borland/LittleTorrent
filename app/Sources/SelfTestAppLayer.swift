@@ -1,7 +1,8 @@
 import Foundation
 
-// appenvScenario, viewmodelScenario, uistateScenario — new scenarios of this
-// functionality go here, and get registered in SelfTest.swift's registry.
+// appenvScenario, viewmodelScenario, uistateScenario, savepathScenario —
+// new scenarios of this functionality go here, and get registered in
+// SelfTest.swift's registry.
 
 extension SelfTest {
     /// `appenv` (piece 3a): the composition root resolves the app's
@@ -624,4 +625,191 @@ extension SelfTest {
         }
         return outcome.value
     }
+
+    /// `savepath` (piece 5b): the save-path provider + the explicit per-add
+    /// override, proven against the REAL LibTorrentEngine with temp dirs.
+    ///
+    /// F6: assertions go through `TorrentStatus.savePath` — the status echo
+    /// of the add-time `TorrentAddOptions.savePath` — NEVER by waiting for
+    /// files on disk: a paused/queued torrent never touches disk (3d), so a
+    /// disk-waiting scenario would hang to the watchdog or pass vacuously.
+    ///
+    /// Checks:
+    ///  1. `provider-dir-a` — the provider is backed by a mutable box →
+    ///     dirA; add test1.torrent through the view model; bounded poll:
+    ///     status().savePath == dirA (path printed).
+    ///  2. `provider-live-dir-b` — flip the box to dirB; add
+    ///     multifile.torrent; status().savePath == dirB. Proves the provider
+    ///     is evaluated AT ADD TIME, not cached at init (5b mutation M1
+    ///     targets this check).
+    ///  3. `explicit-override-dir-c` — REMOVE the test1 torrent FIRST
+    ///     (remove-first rule: info-hash ids are deterministic — never
+    ///     re-add a live torrent), then re-add with an explicit `savePath:`
+    ///     override of dirC while the provider still reads dirB → dirC wins
+    ///     over the provider (5b mutation M2 targets this check).
+    ///
+    /// Timing: status facts exist immediately after add (F6). Each check's
+    /// bounded poll is capped at 2.5 s — three checks, ≤ 7.5 s worst case,
+    /// well under the 15 s pump bound and the 20 s watchdog (4a's ceiling
+    /// lesson). Threading: the `waitForMainActorFlag` pattern (2f), never
+    /// DispatchSemaphore.
+    static func savepathScenario(_ scenario: String) -> Bool {
+        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
+            report(scenario, "fixture-dir", passed: false,
+                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
+            return false
+        }
+        let fileFixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("test1.torrent")
+        let multiFixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("multifile.torrent")
+
+        let engine = LibTorrentEngine()
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-savepath-\(UUID().uuidString)", isDirectory: true)
+        let dirA = baseDir.appendingPathComponent("a", isDirectory: true)
+        let dirB = baseDir.appendingPathComponent("b", isDirectory: true)
+        let dirC = baseDir.appendingPathComponent("c", isDirectory: true)
+
+        let scenarioFinished = SyncFlag()
+        let outcome = SyncFlag()
+
+        Task {
+            defer { scenarioFinished.value = true }
+            var ok = true
+            do {
+                try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+                for dir in [dirA, dirB, dirC] {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                }
+                // The session-level default save path is the temp base dir;
+                // the per-add options (provider / explicit override) are what
+                // is under test — all three asserted dirs are DISTINCT
+                // subdirectories, so the session default can never satisfy an
+                // assertion by accident.
+                let settings = SessionSettings(savePath: baseDir, resumeDirectory: baseDir)
+                try await engine.start(settings: settings)
+
+                // The provider is backed by a mutable, lock-guarded box: the
+                // driving Task flips it between adds (off the main actor)
+                // while the @MainActor provider closure reads it at add time.
+                let dirBox = SaveDirBox(dirA)
+                let vm = await TorrentListViewModel(
+                    engine: engine, savePathProvider: { dirBox.value })
+                await vm.attach()
+
+                let fileData = try Data(contentsOf: fileFixtureURL)
+                let multiData = try Data(contentsOf: multiFixtureURL)
+
+                // ---- (1) provider-dir-a -------------------------------------------
+                let idA = try await vm.add(torrentData: fileData)
+                let a = await pollSavePath(engine: engine, id: idA, expected: dirA)
+                report(scenario, "provider-dir-a", passed: a.matched,
+                       detail: "id=\(idA) observedSavePath=[\(a.observed)] "
+                             + "expected=[\(a.expected)] waitedS=\(seconds(a.waited))")
+                ok = ok && a.matched
+
+                // ---- (2) provider-live-dir-b --------------------------------------
+                dirBox.value = dirB
+                let idB = try await vm.add(torrentData: multiData)
+                let b = await pollSavePath(engine: engine, id: idB, expected: dirB)
+                report(scenario, "provider-live-dir-b", passed: b.matched,
+                       detail: "id=\(idB) observedSavePath=[\(b.observed)] "
+                             + "expected=[\(b.expected)] (provider flipped dirA->dirB "
+                             + "after the first add; a provider cached at init would "
+                             + "still read dirA) waitedS=\(seconds(b.waited))")
+                ok = ok && b.matched
+
+                // ---- (3) explicit-override-dir-c ----------------------------------
+                // Remove-first: the info-hash id is deterministic, so the
+                // torrent must be OUT of the session before it is re-added.
+                try await vm.remove(id: idA, deleteFiles: false)
+                let providerStillAt = normalizedSavePath(dirBox.value)
+                let idC = try await vm.add(torrentData: fileData, savePath: dirC)
+                let c = await pollSavePath(engine: engine, id: idC, expected: dirC)
+                report(scenario, "explicit-override-dir-c", passed: c.matched,
+                       detail: "id=\(idC) observedSavePath=[\(c.observed)] "
+                             + "expected=[\(c.expected)] providerStillAt=[\(providerStillAt)] "
+                             + "(the explicit override must win over the provider) "
+                             + "waitedS=\(seconds(c.waited))")
+                ok = ok && c.matched
+
+                // Cleanup through the view model; stop the engine.
+                try await vm.remove(id: idB, deleteFiles: false)
+                try await vm.remove(id: idC, deleteFiles: false)
+                await engine.stop()
+            } catch {
+                report(scenario, "execution", passed: false, detail: "error: \(error)")
+                ok = false
+            }
+            outcome.value = ok
+        }
+
+        // Main thread: pump the run loop so @MainActor work (the view model
+        // and the engine's event delivery) can run, until the driving Task
+        // finishes.
+        if !waitForMainActorFlag(scenarioFinished, timeout: 15) {
+            report(scenario, "execution", passed: false,
+                   detail: "scenario did not finish within 15s")
+        }
+        return outcome.value
+    }
+
+    /// One bounded-poll save-path check: polls the torrent's status until
+    /// `TorrentStatus.savePath` equals `expected` (normalized on BOTH sides —
+    /// see `normalizedSavePath`), or the 2.5 s bound expires. The bound is
+    /// the 5b budget (≤ 3 × 2.5 s across the three checks); status facts
+    /// exist immediately after add (F6), so the real wait is ~0.1 s. Returns
+    /// the LAST observed raw path so a FAIL line shows what was actually
+    /// seen (2i's pollStatus principle) rather than just "no".
+    private static func pollSavePath(
+        engine: LibTorrentEngine, id: TorrentID, expected: URL,
+        timeout: TimeInterval = 2.5
+    ) async -> (observed: String, expected: String, matched: Bool, waited: Double) {
+        let want = normalizedSavePath(expected)
+        var waited = 0.0
+        var last = "<no status>"
+        while waited < timeout {
+            if let torrent = await engine.torrent(id: id),
+               let status = try? await torrent.status() {
+                last = status.savePath.path
+                if normalizedSavePath(status.savePath) == want {
+                    return (last, want, true, waited)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        return (last, want, false, waited)
+    }
+}
+
+/// A mutable, lock-guarded URL box: the `savepath` scenario's provider
+/// backing. The driving Task flips the value between adds (cross-thread,
+/// off the main actor) while the @MainActor provider closure reads it at
+/// add time. Same pattern as `SelfTest.SyncFlag` (lock-guarded, @unchecked
+/// Sendable).
+final class SaveDirBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: URL
+
+    init(_ url: URL) { stored = url }
+
+    var value: URL {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+}
+
+/// Normalizes a save path for comparison: resolves symlinks (TMPDIR sits
+/// under /var, itself a symlink to /private/var — libtorrent may echo
+/// either form) and strips any trailing separator. BOTH sides of every
+/// save-path assertion go through this, so the comparison is honest
+/// without depending on libtorrent's path-echo quirks.
+private func normalizedSavePath(_ url: URL) -> String {
+    var path = url.resolvingSymlinksInPath().standardizedFileURL.path
+    while path.count > 1, path.hasSuffix("/") {
+        path.removeLast()
+    }
+    return path
 }
