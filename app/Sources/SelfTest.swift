@@ -1897,6 +1897,13 @@ enum SelfTest {
     ///     CRASH-SAFETY ONLY: the timer is GUI-only sugar (spec), so its
     ///     timing is deliberately NOT asserted — a mutation that never
     ///     starts the timer cannot fail this check (documented, not hidden).
+    ///  6. `unknown-id-throws` — (piece 3f, folding in 3c's gate)
+    ///     `start(id)`/`stop(id)` with a `TorrentID` the session does not
+    ///     know must throw `TorrentListError.unknownTorrent` carrying that
+    ///     same id. The view model's guard (TorrentListViewModel.swift:161,
+    ///     :183) fires before any engine operation, so the check is
+    ///     deterministic and network-independent — no polling, and the
+    ///     timing budget below is unchanged.
     ///
     /// Threading: the `waitForMainActorFlag` pattern (2f) — the driving Task
     /// runs on the cooperative pool while the main thread pumps the run
@@ -2156,6 +2163,52 @@ enum SelfTest {
                              + "idPresent=\(smokePresent) expected=true "
                              + "(crash-safety only; timer timing not asserted per spec)")
                 ok = ok && smokeOK
+
+                // ---- (6) unknown-id-throws -------------------------------------------
+                // Piece 3f, folding in 3c's implemented-but-untested gate:
+                // start/stop with a TorrentID the session does not know must
+                // throw TorrentListError.unknownTorrent carrying that same id
+                // (the view model never names the engine's error type). Each
+                // call owns its own do/catch (2h's lesson) so a wrong error
+                // type or a silent no-return is reported distinctly instead
+                // of falling into the scenario's outer catch. The bogus id is
+                // absent from the session by construction — no polling, no
+                // timing budget change.
+                let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
+                var startThrewUnknown = false
+                var stopThrewUnknown = false
+                var startOutcome = "did not throw (silent no-op)"
+                var stopOutcome = "did not throw (silent no-op)"
+                do {
+                    try await vm.start(id: bogusID)
+                } catch let error as TorrentListError {
+                    if case .unknownTorrent(let threwID) = error, threwID == bogusID {
+                        startThrewUnknown = true
+                        startOutcome = "threw unknownTorrent, id matches"
+                    } else {
+                        startOutcome = "wrong TorrentListError case: \(error)"
+                    }
+                } catch {
+                    startOutcome = "wrong error type: \(error)"
+                }
+                do {
+                    try await vm.stop(id: bogusID)
+                } catch let error as TorrentListError {
+                    if case .unknownTorrent(let threwID) = error, threwID == bogusID {
+                        stopThrewUnknown = true
+                        stopOutcome = "threw unknownTorrent, id matches"
+                    } else {
+                        stopOutcome = "wrong TorrentListError case: \(error)"
+                    }
+                } catch {
+                    stopOutcome = "wrong error type: \(error)"
+                }
+                let unknownIDOK = startThrewUnknown && stopThrewUnknown
+                report(scenario, "unknown-id-throws", passed: unknownIDOK,
+                       detail: "bogusID=\(bogusID) "
+                             + "startThrewUnknown=\(boolText(startThrewUnknown)) [\(startOutcome)] "
+                             + "stopThrewUnknown=\(boolText(stopThrewUnknown)) [\(stopOutcome)]")
+                ok = ok && unknownIDOK
 
                 // Cleanup: drop the row through the view model, stop the engine.
                 try await vm.remove(id: id, deleteFiles: false)
