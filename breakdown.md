@@ -41,7 +41,7 @@ Non-vacuity was proven by mutation in five pieces — **24 mutations total** (2f
 | 2 | TorrentEngine protocol layer + libtorrent engine | `breakdown-2.md` | ✅ Complete 2026-12-24 (2a–2k; verified from clean tree, 8/8 scenarios) |
 | 3 | Basic UI *(first half of old step 3)* | `breakdown-3.md` | ✅ Complete 2026-12-24 (3a–3f; verified from clean tree, 12/12 scenarios) |
 | 4 | AppleScript support *(new)* | `breakdown-4.md` | ✅ Complete 2026-12-24 (4a–4e; verified from clean tree, 14/14 scenarios; osascript drove the running app) — 4a ✅ (`d5e3824`); SelfTest split ✅ (`863c99b`); 4b ✅ (`7d27241`); XCTest task ✅ (`6674bce`); 4c ✅ (`626d835`); 4d ✅ (`0a22aca` sdef fix; **GREEN** post-grant); 4e ✅ (step verified end to end) |
-| 5 | Advanced UI *(second half of old step 3)* | `breakdown-5.md` | Decomposed 2026-12-24 (5 pieces 5a–5e, no DECISION pieces) — 5a ✅ (`9a0ec5c`), 5b ✅ (`a864e62`); next: 5c |
+| 5 | Advanced UI *(second half of old step 3)* | `breakdown-5.md` | Decomposed 2026-12-24 (5 pieces 5a–5e, no DECISION pieces) — 5a ✅ (`9a0ec5c`), 5b ✅ (`a864e62`), 5c ✅ (`fe5ccc0`); next: 5d |
 | 6 | Fast, clean shutdown *(was step 4)* | `breakdown-6.md` | Awaiting decomposition |
 | 7 | Real-torrent testing *(was step 5)* | `breakdown-7.md` | Awaiting decomposition |
 
