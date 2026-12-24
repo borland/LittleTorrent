@@ -14,7 +14,7 @@ Per-piece highlights: **2a** the only DECISION (Q1(a) single app target, Q2(b) `
 
 Non-vacuity was proven by mutation in five pieces — **24 mutations total** (2f: 1, 2g: 3, 2h: 4, 2i: 7, 2j: 9), each with the failing layer attributed. Three specs turned out to contain false premises and were corrected rather than worked around: 2h's "fixture has an announce URL", 2i's "pause → state is paused" (libtorrent's `pause()` never clears `auto_managed`), and the decomposition notes' "`test1.torrent` is single-file" (it is **multi-file** — 4 files, 104485 bytes, 7 pieces; still **zero `announce` keys**, so network independence is unaffected).
 
-**Known gaps, recorded not hidden:** `save_resume_data_failed_alert` is code-inspected but not runtime-exercised; `TorrentPeer` field mapping is compile-verified but never executed (no network-independent way to produce a peer); `SessionSettings`' queuing limits are compile-verified only. **Steps 6 and 7 are where these could get genuine coverage.** Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Step 3 was completed 2026-12-24 (`breakdown-3.md`); step 4 was completed 2026-12-24 (`breakdown-4.md`); step 5 is next (awaiting decomposition); steps 6–7 await decomposition (requirements recorded 2026-12-24; see the pointer table below).
+**Known gaps, recorded not hidden:** `save_resume_data_failed_alert` is code-inspected but not runtime-exercised; `TorrentPeer` field mapping is compile-verified but never executed (no network-independent way to produce a peer); `SessionSettings`' queuing limits are compile-verified only. **Steps 6 and 7 are where these could get genuine coverage.** Decomposition is **just-in-time** (user decision, 2026-12-24): a step gets decomposed only after the previous step has been fully executed and verified. Step 3 was completed 2026-12-24 (`breakdown-3.md`); step 4 was completed 2026-12-24 (`breakdown-4.md`); step 5 was decomposed 2026-12-24 (`breakdown-5.md`); steps 6–7 await decomposition (requirements recorded 2026-12-24; see the pointer table below).
 
 ## Execution protocol (for the loop)
 
@@ -41,7 +41,7 @@ Non-vacuity was proven by mutation in five pieces — **24 mutations total** (2f
 | 2 | TorrentEngine protocol layer + libtorrent engine | `breakdown-2.md` | ✅ Complete 2026-12-24 (2a–2k; verified from clean tree, 8/8 scenarios) |
 | 3 | Basic UI *(first half of old step 3)* | `breakdown-3.md` | ✅ Complete 2026-12-24 (3a–3f; verified from clean tree, 12/12 scenarios) |
 | 4 | AppleScript support *(new)* | `breakdown-4.md` | ✅ Complete 2026-12-24 (4a–4e; verified from clean tree, 14/14 scenarios; osascript drove the running app) — 4a ✅ (`d5e3824`); SelfTest split ✅ (`863c99b`); 4b ✅ (`7d27241`); XCTest task ✅ (`6674bce`); 4c ✅ (`626d835`); 4d ✅ (`0a22aca` sdef fix; **GREEN** post-grant); 4e ✅ (step verified end to end) |
-| 5 | Advanced UI *(second half of old step 3)* | `breakdown-5.md` | Requirements recorded 2026-12-24 — awaiting decomposition |
+| 5 | Advanced UI *(second half of old step 3)* | `breakdown-5.md` | Decomposed 2026-12-24 (5 pieces 5a–5e, no DECISION pieces) — next: 5a |
 | 6 | Fast, clean shutdown *(was step 4)* | `breakdown-6.md` | Awaiting decomposition |
 | 7 | Real-torrent testing *(was step 5)* | `breakdown-7.md` | Awaiting decomposition |
 
