@@ -5,9 +5,10 @@
 // depends only on the frozen value types in Engine/.
 //
 // These are PURE presentation formatters — no engine, no window, no state.
-// They are unit-checkable headlessly (the `uistate` selftest scenario asserts
-// them directly), which is the point of keeping them separate from the view
-// model (breakdown-3.md decision 7):
+// They are unit-tested in XCTest (`app/Tests/RowPresentationTests.swift` —
+// the 2026-12-24 XCTest migration moved the `uistate` selftest scenario's
+// pure `formatters` check here), which is the point of keeping them separate
+// from the view model (breakdown-3.md decision 7):
 //  - progress text: one-decimal percentage (0.0 -> "0.0%", 0.4242 -> "42.4%",
 //    1.0 -> "100.0%"). The fixed en_US_POSIX locale keeps the decimal point
 //    and the exact strings deterministic on every host (the spec pins ASCII

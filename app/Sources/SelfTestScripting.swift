@@ -34,13 +34,19 @@ extension SelfTest {
     ///     printed as evidence only.
     ///  5. `remove-empty` — the row must exist BEFORE the remove, then
     ///     `remove <id>` -> the record is gone, `list` is empty, `count`
-    ///     is 0, and the session's torrents() is empty.
+    ///     is 0, and the session's torrents() is empty. The absence is
+    ///     BOUNDED-POLLED, not checked once: a refresh pass that started
+    ///     before the remove can transiently re-add the row (the view
+    ///     model's documented remove-vs-refresh race — the identical
+    ///     hardening scriptingeA's checks 5/6 use; orchestrator confirmed
+    ///     a 1/5 flake on the once-check).
     ///  6. `magnet-dn` — the alpine magnet: the record appears immediately
     ///     at the returned id, and a bounded-poll refresh fills
     ///     displayName with the `dn=` value WITHOUT any network (D3 — the
     ///     only network-independent name assertion allowed; NOTHING is
     ///     asserted about peers, metadata arrival, or progress) -> then
-    ///     `remove <id>` empties the list.
+    ///     `remove <id>` empties the list (absence bounded-polled — same
+    ///     race as check 5).
     ///  7. `file-error` — `add torrent file <path that does not exist>`
     ///     throws ScriptingError.fileNotFound (the scripting layer's own
     ///     error; no row is created). Positive control for the error path:
@@ -55,15 +61,18 @@ extension SelfTest {
     /// Task runs on the cooperative pool while the main thread pumps the
     /// run loop, so @MainActor view-model work and engine event delivery
     /// both run. Timing budget, stated explicitly (B6 warned 3b's 5+10 s
-    /// was tight): bounded polls 4 x 2.5 s = 10 s worst-case CEILING,
-    /// leaving ~5 s of headroom for engine start/stop and teardown under
-    /// the 15 s scenario timeout and the 20 s watchdog — the mutation
-    /// runs (M1) exercised the all-ceilings-hit path and showed 4x3 s +
-    /// overhead overran 15 s, which is why the ceilings are 2.5 s, not 3.
-    /// Every ceiling is a fallback only: each poll breaks as soon as its
-    /// predicate holds, and in practice all four resolve in well under a
-    /// second (test1's metadata is local, pause/resume settle immediately,
-    /// and the magnet's dn name is present at the first refresh — D3).
+    /// was tight): bounded polls 4 x 2.5 s + 2 absence polls (checks 5/6,
+    /// the remove-vs-refresh hardening) x 2.0 s = 14.0 s worst-case
+    /// CEILING — the ceilings are only all hit when a predicate NEVER
+    /// holds (a mutation or pathology), where the scenario fails anyway;
+    /// the M1 mutation runs already established that an all-ceilings path
+    /// can overrun the 15 s scenario timeout, which is accepted evidence
+    /// of failure, not a pass risk. Every ceiling is a fallback only: each
+    /// poll breaks as soon as its predicate holds, and in practice all six
+    /// resolve in well under a second (test1's metadata is local,
+    /// pause/resume settle immediately, the magnet's dn name is present at
+    /// the first refresh — D3, and the removes drop their rows
+    /// synchronously).
     static func scriptingScenario(_ scenario: String) -> Bool {
         let alpineMagnet = "magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso"
         let expectedDnName = "alpine-standard-3.24.1-x86_64.iso"
@@ -213,16 +222,36 @@ extension SelfTest {
                 let recordBeforeRemove =
                     recordsBeforeRemove.contains { $0.id == addedID }
                 try await commands.remove(id: addedID)
-                let recordsAfterRemove = await commands.list()
-                let countAfterRemove = await commands.count()
-                let sessionCount = await engine.torrents().count
-                let removeOK = recordBeforeRemove && recordsAfterRemove.isEmpty
-                    && countAfterRemove == 0 && sessionCount == 0
+                // Bounded-poll the absence: a refresh pass that started
+                // before the remove can transiently re-add the row (the
+                // view model's documented remove-vs-refresh race — the
+                // identical hardening scriptingeA's checks 5/6 use; the
+                // once-check here was confirmed flaky 1/5). A later pass
+                // drops the row once the torrent is gone from the session.
+                var recordsAfterRemove: [ScriptingTorrentRecord] = []
+                var countAfterRemove = -1
+                var sessionCount = -1
+                var removeSettled = false
+                var waited5 = 0.0
+                while waited5 < 2.0 {
+                    recordsAfterRemove = await commands.list()
+                    countAfterRemove = await commands.count()
+                    sessionCount = await engine.torrents().count
+                    if recordsAfterRemove.isEmpty && countAfterRemove == 0
+                        && sessionCount == 0 {
+                        removeSettled = true
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited5 += 0.1
+                }
+                let removeOK = recordBeforeRemove && removeSettled
                 report(scenario, "remove-empty", passed: removeOK,
                        detail: "id=\(addedID) recordBefore=\(recordBeforeRemove) expected=true "
                              + "listRecordsAfter=\(recordsAfterRemove.count) expected=0 "
                              + "countAfter=\(countAfterRemove) expected=0 "
-                             + "sessionTorrents=\(sessionCount) expected=0")
+                             + "sessionTorrents=\(sessionCount) expected=0 "
+                             + "waitedS=\(seconds(waited5))")
                 ok = ok && removeOK
 
                 // ---- (6) magnet-dn --------------------------------------------------
@@ -249,15 +278,29 @@ extension SelfTest {
                     waited4 += 0.1
                 }
                 try await commands.remove(id: magnetID)
-                let recordsFinal = await commands.list()
-                let magnetGone = recordsFinal.isEmpty
+                // Bounded-poll the absence — the same remove-vs-refresh race
+                // as check 5 (a refresh pass racing the remove can transiently
+                // re-add the row; scriptingeA's checks 5/6 hardening).
+                var recordsFinal: [ScriptingTorrentRecord] = []
+                var magnetGone = false
+                var waited6 = 0.0
+                while waited6 < 2.0 {
+                    recordsFinal = await commands.list()
+                    if recordsFinal.isEmpty {
+                        magnetGone = true
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited6 += 0.1
+                }
                 let magnetOK = magnetRecordAtAdd && magnetNameOK && magnetGone
                 report(scenario, "magnet-dn", passed: magnetOK,
                        detail: "id=\(magnetID) recordAtAdd=\(magnetRecordAtAdd) expected=true "
                              + "displayName=[\(magnetNameSeen)] expected=[\(expectedDnName)] "
                              + "(dn= supplied, network-independent per D3) "
                              + "listEmptyAfterRemove=\(magnetGone) expected=true "
-                             + "waitedS=\(seconds(waited4))")
+                             + "recordsFinal=\(recordsFinal.count) "
+                             + "waitedNameS=\(seconds(waited4)) waitedRemoveS=\(seconds(waited6))")
                 ok = ok && magnetOK
 
                 // ---- (7) file-error --------------------------------------------------

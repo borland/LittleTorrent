@@ -97,10 +97,38 @@ targets:
           - BOOST_ASIO_NO_DEPRECATED
           - BOOST_SYSTEM_USE_UTF8
 
-# Explicit shared scheme so the build is reproducible from the command line
-# (`xcodebuild -scheme LittleTorrent`). XcodeGen writes schemes into the
-# project's xcshareddata/xcschemes/ directory — the committed/shared location —
-# and never into xcuserdata/, which is user-specific and gitignored.
+  # Unit Testing Bundle (XCTest migration task, 2026-12-24 — extends 2a-Q1(a)'s
+  # single-app-target discipline by user decision; see decisions.md "Test
+  # strategy split"). Pure-logic unit tests live here (app/Tests/); the
+  # LT_SELFTEST harness in the app target keeps the integration-style
+  # scenarios. The app target stays SINGLE — this bundle sits beside it.
+  LittleTorrentTests:
+    type: bundle.unit-test
+    platform: macOS
+    # Same minimum OS as the app target (user decision: macOS 27+).
+    deploymentTarget:
+      macOS: "27.0"
+    sources:
+      - path: app/Tests
+    dependencies:
+      # Hosted on the app target: the bundle is injected into the running
+      # app process, so `@testable import LittleTorrent` resolves against
+      # the app's loaded image and its Info.plist/signing context.
+      - target: LittleTorrent
+    settings:
+      base:
+        # Ad-hoc signing, mirroring the app target — no certificate needed.
+        # (Signing posture unchanged from the app target: decision 2 held —
+        # no signing-related keys added for this target.)
+        CODE_SIGN_IDENTITY: "-"
+        # Synthesize the test bundle's Info.plist, same as the app target.
+        GENERATE_INFOPLIST_FILE: "YES"
+
+# Explicit shared schemes so the build/test runs are reproducible from the
+# command line (`xcodebuild -scheme LittleTorrent`,
+# `xcodebuild test -scheme LittleTorrentTests`). XcodeGen writes schemes into
+# the project's xcshareddata/xcschemes/ directory — the committed/shared
+# location — and never into xcuserdata/, which is user-specific and gitignored.
 schemes:
   LittleTorrent:
     build:
@@ -108,3 +136,11 @@ schemes:
         LittleTorrent: all
     run:
       config: Debug
+  LittleTorrentTests:
+    build:
+      targets:
+        LittleTorrentTests: all
+    test:
+      config: Debug
+      targets:
+        - LittleTorrentTests

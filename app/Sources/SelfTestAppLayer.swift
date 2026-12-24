@@ -316,6 +316,17 @@ extension SelfTest {
     /// `uistate` (piece 3c): row presentation + start/stop semantics,
     /// verified headlessly against the real LibTorrentEngine with temp dirs.
     ///
+    /// 2026-12-24 (XCTest migration task): the scenario's `formatters`
+    /// check — pure RowPresentation unit checks with NO engine involvement
+    /// — moved to XCTest (`app/Tests/RowPresentationTests.swift`, which
+    /// covers every value it asserted: the three decided progressText
+    /// strings incl. the non-trivial 0.4242 probe, the displayName
+    /// fallback, all nine stateLabels, the row-extension wiring at 0.4242,
+    /// and decision 7's `.queued` enablement). What remains here is
+    /// engine-driven: the fresh-row nil-state enablement and the observed
+    /// progressText bound to a REAL refreshed row, and the start/stop
+    /// semantics through the real engine.
+    ///
     /// Checks:
     ///  1. `progress-text` — the fresh row (state `nil`) has NO enablement
     ///     (startEnabled/stopEnabled both false: nil means "not enabled yet",
@@ -324,17 +335,7 @@ extension SelfTest {
     ///     assertion binds to the observed row, not the fresh one — a
     ///     formatter checked against the initial 0.0 would pass without any
     ///     refresh at all.
-    ///  2. `formatters` — pure unit checks (no engine involved):
-    ///     progressText(0.0 / 0.4242 / 1.0) -> the three decided strings
-    ///     (0.4242 is the non-trivial value: a rounding-blind or
-    ///     scale-blind formatter fails here and only here); displayName
-    ///     fallback (empty -> "Fetching metadata…", non-empty passes
-    ///     through); stateLabel for ALL nine states; the row-extension
-    ///     wiring re-checked at 0.4242 (a wiring mutation that ignores or
-    ///     double-scales progress fails where progress 0.0 cannot tell);
-    ///     and the `.queued` enablement of decision 7 (Start available,
-    ///     Stop not — `.queued` is not active).
-    ///  3. `stop-paused` — baseline first: the observed state must NOT be
+    ///  2. `stop-paused` — baseline first: the observed state must NOT be
     ///     `.paused`, or "stop -> .paused" would be a no-op on an already
     ///     paused torrent (a fresh torrent reads `.queued`: paused &&
     ///     autoManaged — never `.paused`). Then `stop(id)`
@@ -342,19 +343,19 @@ extension SelfTest {
     ///     bounded poll -> state `.paused`, startEnabled true, stopEnabled
     ///     false (BOTH directions asserted, so a hardcoded-enablement
     ///     mutation cannot pass).
-    ///  4. `start-active` — `start(id)` (resume; auto-manage is already
+    ///  3. `start-active` — `start(id)` (resume; auto-manage is already
     ///     cleared by stop, so per 2i the queue manager cannot interfere and
     ///     the resume is deterministic) -> bounded poll -> `state.isActive`
     ///     — asserting isActive, NOT a specific state (the default_flags
     ///     window burned 2f/2i: .downloading/.queued/.checking are all
     ///     acceptable); enablement flips (startEnabled false, stopEnabled
     ///     true — the other direction of both).
-    ///  5. `polling-smoke` — startPolling()/stopPolling() execute and the
+    ///  4. `polling-smoke` — startPolling()/stopPolling() execute and the
     ///     list survives a 1.5 s pump window with the timer running.
     ///     CRASH-SAFETY ONLY: the timer is GUI-only sugar (spec), so its
     ///     timing is deliberately NOT asserted — a mutation that never
     ///     starts the timer cannot fail this check (documented, not hidden).
-    ///  6. `unknown-id-throws` — (piece 3f, folding in 3c's gate)
+    ///  5. `unknown-id-throws` — (piece 3f, folding in 3c's gate)
     ///     `start(id)`/`stop(id)` with a `TorrentID` the session does not
     ///     know must throw `TorrentListError.unknownTorrent` carrying that
     ///     same id. The view model's guard (TorrentListViewModel.swift:161,
@@ -445,70 +446,7 @@ extension SelfTest {
                              + "want 0.0% waitedS=\(seconds(waited))")
                 ok = ok && progressOK
 
-                // ---- (2) formatters ---------------------------------------------
-                // Pure unit checks — no engine, no window. Every asserted value
-                // is printed on PASS (step-2 pass/fail discipline).
-                let p0 = RowPresentation.progressText(0.0)
-                let p4242 = RowPresentation.progressText(0.4242)
-                let p1 = RowPresentation.progressText(1.0)
-                let emptyName = RowPresentation.displayName("")
-                let realName = RowPresentation.displayName("test1")
-                let labelChecks: [(TorrentState, String)] = [
-                    (.paused, "Paused"),
-                    (.checking, "Checking"),
-                    (.checkingResumeData, "Checking resume data"),
-                    (.fetchingMetadata, "Fetching metadata"),
-                    (.queued, "Queued"),
-                    (.downloading, "Downloading"),
-                    (.seeding, "Seeding"),
-                    (.allocating, "Allocating"),
-                    (.moving, "Moving"),
-                ]
-                // Row-extension wiring at the NON-trivial value: progress 0.0
-                // cannot distinguish correct wiring from a mutation that
-                // ignores progress or double-scales.
-                let wiringRow = TorrentRow(id: "wiring-probe", name: "test1",
-                                           progress: 0.4242, state: .downloading)
-                let wiringText = wiringRow.progressText
-                // Decision 7: `.queued` is not active, so a freshly added
-                // torrent shows Start as the available action.
-                let queuedRow = TorrentRow(id: "queued-probe", name: "test1",
-                                           progress: 0.0, state: .queued)
-                let queuedStartEnabled = queuedRow.startEnabled
-                let queuedStopEnabled = queuedRow.stopEnabled
-
-                var fmtProblems: [String] = []
-                if p0 != "0.0%" { fmtProblems.append("progressText(0.0)=[\(p0)] want [0.0%]") }
-                if p4242 != "42.4%" { fmtProblems.append("progressText(0.4242)=[\(p4242)] want [42.4%]") }
-                if p1 != "100.0%" { fmtProblems.append("progressText(1.0)=[\(p1)] want [100.0%]") }
-                if emptyName != "Fetching metadata…" {
-                    fmtProblems.append("displayName(empty)=[\(emptyName)] want [Fetching metadata…]")
-                }
-                if realName != "test1" { fmtProblems.append("displayName(test1)=[\(realName)] want [test1]") }
-                for (state, want) in labelChecks {
-                    let got = RowPresentation.stateLabel(state)
-                    if got != want { fmtProblems.append("stateLabel=\(got) want [\(want)]") }
-                }
-                if wiringText != "42.4%" {
-                    fmtProblems.append("row.progressText(0.4242)=[\(wiringText)] want [42.4%]")
-                }
-                if !queuedStartEnabled { fmtProblems.append("queued.startEnabled=false want true") }
-                if queuedStopEnabled { fmtProblems.append("queued.stopEnabled=true want false") }
-                let formattersOK = fmtProblems.isEmpty
-                let labelText = labelChecks.map { RowPresentation.stateLabel($0.0) }
-                    .joined(separator: "/")
-                let queuedStartText = boolText(queuedStartEnabled)
-                let queuedStopText = boolText(queuedStopEnabled)
-                report(scenario, "formatters", passed: formattersOK,
-                       detail: formattersOK
-                           ? "progressText=\(p0)/\(p4242)/\(p1) "
-                             + "name=[\(emptyName)]/[\(realName)] labels=\(labelText) "
-                             + "wiring(0.4242)=[\(wiringText)] "
-                             + "queuedStart=\(queuedStartText) queuedStop=\(queuedStopText)"
-                           : fmtProblems.joined(separator: "; "))
-                ok = ok && formattersOK
-
-                // ---- (3) stop-paused ---------------------------------------------
+                // ---- (2) stop-paused ---------------------------------------------
                 // Baseline first: the state right before stop must NOT be
                 // `.paused`, or the check below would be vacuous. A fresh
                 // torrent reads `.queued` (paused && autoManaged — default_flags,
@@ -559,7 +497,7 @@ extension SelfTest {
                              + "waitedS=\(seconds(waited2))")
                 ok = ok && stopOK
 
-                // ---- (4) start-active ---------------------------------------------
+                // ---- (3) start-active ---------------------------------------------
                 // After stop, auto-manage is cleared, so resume() is
                 // deterministic (2i: the queue manager only acts on
                 // auto-managed torrents). Assert isActive, NOT a specific
@@ -604,7 +542,7 @@ extension SelfTest {
                              + "waitedS=\(seconds(waited3))")
                 ok = ok && startOK
 
-                // ---- (5) polling-smoke -------------------------------------------
+                // ---- (4) polling-smoke -------------------------------------------
                 // startPolling()/stopPolling() execute; the list survives a
                 // 1.5 s pump window with the timer running. Crash-safety
                 // only — timer timing is GUI-only sugar and is deliberately
@@ -621,7 +559,7 @@ extension SelfTest {
                              + "(crash-safety only; timer timing not asserted per spec)")
                 ok = ok && smokeOK
 
-                // ---- (6) unknown-id-throws -------------------------------------------
+                // ---- (5) unknown-id-throws -------------------------------------------
                 // Piece 3f, folding in 3c's implemented-but-untested gate:
                 // start/stop with a TorrentID the session does not know must
                 // throw TorrentListError.unknownTorrent carrying that same id
