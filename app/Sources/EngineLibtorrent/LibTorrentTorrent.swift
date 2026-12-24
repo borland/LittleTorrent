@@ -22,12 +22,13 @@ import Foundation
 // Piece 2i implements the speed limits (`setDownloadLimit`, `setUploadLimit`,
 // `downloadLimit`, `uploadLimit`) and the queueing members (`pause`,
 // `resume`, `moveQueuePosition`, `setQueuePosition`, `setAutoManage`).
-// `saveResumeData()` remains an honest stub that throws
-// `LibTorrentEngineError.notImplemented(member:)` until 2j lands.
+// Piece 2j implements `saveResumeData()` — the async, alert-correlated
+// fastresume request (see the engine's ResumeRequestRegistry).
 //
 // EVERY mutator 2i added is asynchronous inside libtorrent, so anything that
 // writes and then reads back must poll — see the per-member comments and
-// LTSession.h's TIMING notes.
+// LTSession.h's TIMING notes. `save_resume_data` is the same class of
+// call, except its completion arrives as an ALERT rather than a state read.
 
 final class LibTorrentTorrent: Torrent, @unchecked Sendable {
 
@@ -40,11 +41,17 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
     private let session: LTSession
     // The engine's serial queue — every bridge call is hopped onto it.
     private let queue: DispatchQueue
+    // Piece 2j: the engine's pending-resume-request table. saveResumeData()
+    // registers here; the engine's alert loop drains it when the matching
+    // save_resume_data_alert arrives.
+    private let resumeRegistry: ResumeRequestRegistry
 
-    init(id: TorrentID, session: LTSession, queue: DispatchQueue) {
+    init(id: TorrentID, session: LTSession, queue: DispatchQueue,
+         resumeRegistry: ResumeRequestRegistry) {
         self.id = id
         self.session = session
         self.queue = queue
+        self.resumeRegistry = resumeRegistry
     }
 
     // MARK: Status (piece 2e — pulled forward from 2f; see header comment)
@@ -620,9 +627,55 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: - Members owned by later pieces (honest stubs until 2j lands)
+    // MARK: Fastresume (piece 2j)
 
+    /// Requests fresh fast-resume data for this torrent.
+    ///
+    /// `torrent_handle::save_resume_data()` is ASYNCHRONOUS (verified at
+    /// torrent_handle.cpp @ f842b09): the bridge posts the request and the
+    /// blob arrives later as a `save_resume_data_alert` through the engine's
+    /// alert loop, which correlates it back to THIS call via the shared
+    /// `ResumeRequestRegistry` — the 2b event's `resumeDataSaved(id:)`
+    /// carries no blob, so the pending-request table is the only way the
+    /// completion can deliver the `Data` the protocol promises. The engine
+    /// additionally persists the blob under its resume directory as it
+    /// completes (the protocol's auto-persist promise).
+    ///
+    /// Fails rather than hangs, by construction:
+    ///  - `resumeDataRequestFailed` — the bridge refused (no session, or the
+    ///    torrent was removed);
+    ///  - `resumeDataAlreadyPending` — a request for this torrent is already
+    ///    in flight (libtorrent posts one alert per request, so two
+    ///    concurrent requests could not be correlated);
+    ///  - `resumeDataTimedOut` — no alert answered within the registry's
+    ///    bounded window;
+    ///  - `resumeDataGenerationFailed` — libtorrent answered with
+    ///    `save_resume_data_failed_alert` (its reason is the message);
+    ///  - `resumeDataSessionStopped` — the session stopped mid-flight.
     func saveResumeData() async throws -> Data {
-        throw LibTorrentEngineError.notImplemented(member: "saveResumeData (piece 2j)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Data, Error>) in
+            queue.async {
+                do {
+                    // Register BEFORE the bridge call: the alert loop runs on
+                    // this same serial queue, so no pop can interleave
+                    // between the request and the registration — but
+                    // registering first also makes the timeout clock start at
+                    // the request, not after it.
+                    try self.resumeRegistry.begin(id: self.id, continuation: continuation)
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                guard self.session.saveResumeData(self.id) else {
+                    // Bridge refused (no session / unknown torrent): fail the
+                    // request just registered rather than let it time out.
+                    self.resumeRegistry.fail(
+                        id: self.id,
+                        error: LibTorrentEngineError.resumeDataRequestFailed(id: self.id))
+                    return
+                }
+            }
+        }
     }
 }

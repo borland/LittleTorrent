@@ -280,15 +280,30 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// torrent_status::state_t numeric value for -StateChanged; -1 for every other
 /// kind. The engine maps it (the same mapping LTStatus.stateRaw uses).
 @property (nonatomic, readonly) NSInteger stateRaw;
+/// The serialized fast-resume blob for -SaveResumeData alerts: the bencoded
+/// resume data for the torrent — exactly the bytes libtorrent's own
+/// write_resume_data_buf() produces for the alert's params. NIL for every
+/// other kind. The engine layer persists this under the resume directory and
+/// delivers it as the completion of the pending Torrent.saveResumeData()
+/// request (piece 2j).
+///
+/// ABI note: the ABI-1 `resume_data` member of save_resume_data_alert is
+/// TORRENT_DEPRECATED and is NOT read; at ABI 2 the blob is the alert's
+/// add_torrent_params, serialized here (thin-and-mechanical: the bridge
+/// copies the bytes out, the Swift layer decides what to do with them).
+@property (nonatomic, readonly, copy, nullable) NSData *resumeData;
 
 @end
 
 /// One libtorrent session. Maps ~1:1 onto lt::session:
 ///   -initWithSavePath:dhtEnabled:  stores the session properties
-///   -start                         creates the lt::session
+///   -startWithSessionState:        creates the lt::session, optionally
+///                                  restoring persisted session state
 ///   -stop                          synchronous teardown
+///   -sessionState                  bencoded session-state snapshot (2j)
 ///   -addMagnet / -addTorrentFile   add a torrent, returning its info-hash
 ///   -removeTorrent                 remove a torrent (optionally its files)
+///   -saveResumeData:               async fast-resume request (piece 2j)
 ///   -torrentCount / -hasTorrent    test seams
 ///   -statusForTorrent              raw status facts (LTStatus)
 ///   -filesForTorrent               raw file list (LTFile)
@@ -344,24 +359,74 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// them together and a value <= 0 there means "pause everything". They are
 /// write-only as far as the engine protocol is concerned: the frozen surface
 /// has no getter for session settings, so an engine cannot read them back.
+///
+/// `listenPort` (piece 2j) maps to `settings_pack::listen_interfaces` as
+/// "0.0.0.0:<port>" — the wildcard binds every interface on that port. Pass
+/// **-1 when the caller specified no port**, in which case libtorrent's own
+/// default (an ephemeral port) stays in place; the frozen protocol's
+/// SessionSettings.listenPort documents exactly this ("nil lets the engine
+/// choose an ephemeral port").
 - (instancetype)initWithSavePath:(NSString * _Nonnull)savePath
                       dhtEnabled:(BOOL)dhtEnabled
                 activeDownloads:(NSInteger)activeDownloads
                     activeSeeds:(NSInteger)activeSeeds
-                   activeLimit:(NSInteger)activeLimit;
+                   activeLimit:(NSInteger)activeLimit
+                     listenPort:(NSInteger)listenPort;
 
 /// Creates the underlying lt::session, with the fixed internal alert mask
 /// covering the engine event set (see LTSession.mm).
 ///
+/// When `sessionState` is non-nil it is previously persisted session state
+/// (the bytes -sessionState produces) and is restored through libtorrent's
+/// ABI-2 route — `read_session_params()` applied at construction. NOTE:
+/// torrents are NOT part of that state ("The torrents in a session are not
+/// part of the session_params state, they have to be restored separately",
+/// session_params.hpp @ f842b09) — a restore brings back settings and DHT
+/// state only, never live torrents. The engine's own settings (alert mask,
+/// DHT on/off, queue limits, listen port) are always applied ON TOP of
+/// anything the restored state carried, so a stale settings pack can never
+/// override them. Unreadable state is logged to stderr and ignored — a
+/// corrupt state file starts a fresh session rather than bricking startup.
+///
 /// Returns NO if a session is already running or construction failed; the
-/// failure reason is printed to stderr. Idempotence note: calling -start
-/// twice without -stop returns NO rather than replacing the session.
-- (BOOL)start;
+/// failure reason is printed to stderr. Idempotence note: calling this twice
+/// without -stop returns NO rather than replacing the session.
+- (BOOL)startWithSessionState:(nullable NSData *)sessionState;
 
 /// Synchronous teardown: destroys the lt::session and waits for its internal
 /// threads to finish. No-op when not started. Full quit-hardening is step 4;
 /// with no torrents this is correct and prompt.
 - (void)stop;
+
+// MARK: Session state + fastresume (piece 2j)
+
+/// A snapshot of the current session state as bencoded bytes — the settings
+/// pack, the DHT routing-table state, and plugin state — via the ABI-2 route
+/// `session_state(save_state_flags_t::all())` + `write_session_params_buf()`.
+///
+/// `session_state()` is a synchronous call onto libtorrent's network thread
+/// (session_handle.cpp @ f842b09), so this is safe from the engine's serial
+/// queue. TORRENTS ARE NOT INCLUDED: libtorrent documents that torrents are
+/// not part of the session_params state and must be restored separately.
+/// The bytes are the exact input -startWithSessionState: expects.
+///
+/// Returns nil if the session is not running.
+- (nullable NSData *)sessionState;
+
+/// Requests fast-resume data for a torrent, via
+/// `torrent_handle::save_resume_data()`.
+///
+/// TIMING — ASYNCHRONOUS: this posts the request onto libtorrent's network
+/// thread (torrent_handle.cpp @ f842b09); the blob does NOT come back as a
+/// return value. It arrives later as a `save_resume_data_alert`, which
+/// -popAlerts reports as an LTAlertKindSaveResumeData with its `resumeData`
+/// filled in; a failure arrives as LTAlertKindSaveResumeDataFailed instead
+/// (with `message` carrying libtorrent's reason). The Swift engine layer
+/// correlates the alert back to the pending request and delivers the blob as
+/// the completion of `Torrent.saveResumeData()`.
+///
+/// Returns NO if the session is not running or the info-hash is unknown.
+- (BOOL)saveResumeData:(NSString *)infoHash;
 
 // MARK: Adding & removing torrents (piece 2e)
 

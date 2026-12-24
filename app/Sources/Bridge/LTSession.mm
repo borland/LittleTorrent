@@ -20,6 +20,7 @@
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/version.hpp>
+#include <libtorrent/write_resume_data.hpp>
 
 #include <cstdio>
 #include <memory>
@@ -74,6 +75,11 @@ bool parseInfoHash(NSString* hex, lt::sha1_hash& out)
     return true;
 }
 
+// Forward declaration — hexInfoHash and errorMessage are defined above the
+// full makeString definitions further down and route through the std::string
+// overload, so no bare stringWithUTF8String: can return nil into a nonnull id.
+NSString* makeString(std::string const& value);
+
 // Copies a torrent_handle's v1 info-hash out as the lowercase-hex string the
 // engine layer uses for TorrentID (same encoding as -addWithParams: above).
 //
@@ -90,7 +96,7 @@ NSString* hexInfoHash(lt::torrent_handle const& h)
     lt::sha1_hash ih = h.info_hash();
     std::string hex = lt::aux::to_hex(lt::span<char const>(ih.data(),
                                                            static_cast<std::ptrdiff_t>(ih.size())));
-    return [NSString stringWithUTF8String:hex.c_str()];
+    return makeString(hex);
 }
 
 // error_code -> NSString, or the empty string when no error is set.
@@ -100,23 +106,34 @@ NSString* errorMessage(lt::error_code const& ec)
         return @"";
     }
     std::string message = ec.message();
-    return [NSString stringWithUTF8String:message.c_str()];
+    return makeString(message);
 }
 
 // std::string -> nonnull NSString, degrading invalid UTF-8 to the empty string.
 //
 // stringWithUTF8String: returns nil for bytes that are not valid UTF-8, which
 // would violate this header's nonnull contract. Torrent-derived strings (a
-// .torrent file's paths, libtorrent's own error text) are the only place that
-// can happen here; every existing call site in this file shares the same latent
-// issue (recorded as a 2f follow-up), so the piece-2g queries use the SAME
-// policy rather than inventing a second one. A lossy conversion would be
-// strictly better and belongs in a project-wide follow-up, not smuggled in here
-// behind one new set of call sites.
+// .torrent file's paths and names, libtorrent's own error and log text) are the
+// only place that can happen here. As of the piece-2j UTF-8 follow-up, EVERY
+// std::string / char* -> NSString conversion in this file routes through these
+// two helpers, so no bare stringWithUTF8String: can return nil into a nonnull
+// property any more. A truly lossy conversion (replacing invalid bytes rather
+// than dropping the whole string) would be strictly better and remains a
+// possible future refinement; degrading to the empty string is the single
+// consistent policy now applied everywhere.
 NSString* makeString(std::string const& value)
 {
     NSString* out = [NSString stringWithUTF8String:value.c_str()];
     return out ?: @"";
+}
+
+// char const* convenience overload — a null pointer degrades to the empty
+// string exactly like invalid UTF-8 does, then routes through the std::string
+// version above. Used for libtorrent accessors that return char const*
+// (version(), log_alert::log_message()); it never feeds a null into std::string.
+NSString* makeString(char const* value)
+{
+    return value ? makeString(std::string(value)) : @"";
 }
 
 // Tests one bit of a peer's flag bitfield (piece 2h).
@@ -235,6 +252,7 @@ bool hasPeerFlag(lt::peer_info const& info, Flag flag)
 @property (nonatomic, readwrite, copy) NSString *torrentID;
 @property (nonatomic, readwrite, copy) NSString *message;
 @property (nonatomic, readwrite) NSInteger stateRaw;
+@property (nonatomic, readwrite, copy, nullable) NSData *resumeData;
 @end
 
 @implementation LTAlert
@@ -252,6 +270,9 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     out.torrentID = torrentID;
     out.message = @"";
     out.stateRaw = -1;
+    // Only -SaveResumeData alerts ever carry a blob (piece 2j); every other
+    // kind leaves it nil.
+    out.resumeData = nil;
     return out;
 }
 
@@ -284,11 +305,15 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     NSInteger _activeDownloads;
     NSInteger _activeSeeds;
     NSInteger _activeLimit;
+    // Listen port supplied at init (piece 2j); -1 means "unspecified" —
+    // libtorrent's default (an ephemeral port) stays in place. Explicit
+    // ivar because Obj-C auto-synthesis would need a matching property.
+    NSInteger _listenPort;
 }
 
 + (NSString *)engineVersion
 {
-    return [NSString stringWithUTF8String:libtorrent::version()];
+    return makeString(libtorrent::version());
 }
 
 + (LTCapabilities *)capabilities
@@ -318,6 +343,7 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
                  activeDownloads:(NSInteger)activeDownloads
                      activeSeeds:(NSInteger)activeSeeds
                     activeLimit:(NSInteger)activeLimit
+                      listenPort:(NSInteger)listenPort
 {
     self = [super init];
     if (self) {
@@ -326,22 +352,50 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         _activeDownloads = activeDownloads;
         _activeSeeds = activeSeeds;
         _activeLimit = activeLimit;
+        _listenPort = listenPort;
     }
     return self;
 }
 
-- (BOOL)start
+- (BOOL)startWithSessionState:(nullable NSData *)sessionState
 {
     if (_session) {
         // Already running — refuse rather than silently replacing the session.
         return NO;
     }
-    lt::settings_pack pack;
+    // Piece 2j: the default session_params() constructor carries the same
+    // default plugins (ut_pex, ut_metadata, smart_ban) and DHT storage
+    // constructor as the settings_pack-based constructor used before — and
+    // it is the container read_session_params() restores into, so the
+    // restore path and the fresh path cannot diverge.
+    lt::session_params params;
+    if (sessionState.length > 0) {
+        // ABI-2 restore route: read_session_params() applied at construction
+        // (session_handle's save_state/load_state pair is TORRENT_DEPRECATED
+        // at ABI <= 2 and is deliberately not used). Torrents are NOT part
+        // of the state — libtorrent documents that they must be restored
+        // separately (session_params.hpp @ f842b09) — so this brings back
+        // settings and DHT state only.
+        try {
+            params = lt::read_session_params(
+                lt::span<char const>(static_cast<char const*>(sessionState.bytes),
+                                     static_cast<std::ptrdiff_t>(sessionState.length)),
+                lt::save_state_flags_t::all());
+        } catch (const std::exception& e) {
+            // A corrupt or foreign state file must not brick startup: log
+            // and fall through to a fresh session.
+            fprintf(stderr, "LTSession: session state unreadable, starting fresh: %s\n",
+                    e.what());
+            params = lt::session_params();
+        }
+    }
     // enable_dht is a bool_types setting (settings_pack.hpp @ f842b09).
-    pack.set_bool(lt::settings_pack::enable_dht, _dhtEnabled);
+    // The engine's own settings are applied ON TOP of anything the restored
+    // state carried, so a stale settings pack can never override them.
+    params.settings.set_bool(lt::settings_pack::enable_dht, _dhtEnabled);
     // alert_mask is an int_types setting taking an alert_category_t bitmask;
     // settings_pack's public template overload accepts the flag type directly.
-    pack.set_int(lt::settings_pack::alert_mask, kAlertMask);
+    params.settings.set_int(lt::settings_pack::alert_mask, kAlertMask);
     // Queueing limits (piece 2i). Each is an int_types setting
     // (settings_pack.hpp @ f842b09); a negative value means "the caller
     // specified nothing", so libtorrent's own default stays in place rather
@@ -349,20 +403,29 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // negative limit anyway, so treating negatives as "unset" is the only
     // reading that cannot corrupt the session.
     if (_activeDownloads >= 0) {
-        pack.set_int(lt::settings_pack::active_downloads, static_cast<int>(_activeDownloads));
+        params.settings.set_int(lt::settings_pack::active_downloads,
+                                 static_cast<int>(_activeDownloads));
     }
     if (_activeSeeds >= 0) {
-        pack.set_int(lt::settings_pack::active_seeds, static_cast<int>(_activeSeeds));
+        params.settings.set_int(lt::settings_pack::active_seeds,
+                                 static_cast<int>(_activeSeeds));
     }
     if (_activeLimit >= 0) {
-        pack.set_int(lt::settings_pack::active_limit, static_cast<int>(_activeLimit));
+        params.settings.set_int(lt::settings_pack::active_limit,
+                                 static_cast<int>(_activeLimit));
+    }
+    // Listen port (piece 2j): listen_interfaces is a string_types setting;
+    // the IPv4 wildcard binds every interface on the given port. -1 means
+    // "unspecified" and leaves libtorrent's ephemeral-port default alone.
+    if (_listenPort >= 0) {
+        std::string const interface = "0.0.0.0:" + std::to_string(_listenPort);
+        params.settings.set_str(lt::settings_pack::listen_interfaces, interface);
     }
     try {
         // session_params is the non-deprecated route at TORRENT_ABI_VERSION=2:
         // the settings_pack-based session constructors are TORRENT_DEPRECATED
         // there (session.hpp @ f842b09), and the app's translation units see
         // the same ABI version (export.hpp default matches the library build).
-        lt::session_params params(std::move(pack));
         _session = std::make_unique<lt::session>(std::move(params));
     } catch (const std::exception& e) {
         fprintf(stderr, "LTSession: failed to start session: %s\n", e.what());
@@ -377,6 +440,40 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // threads have finished. No torrents are involved at this point, so this
     // is prompt; full quit-hardening is step 4.
     _session.reset();
+}
+
+// MARK: Session state + fastresume (piece 2j)
+
+- (NSData *)sessionState
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: sessionState called without a running session\n");
+        return nil;
+    }
+    // ABI-2 route: session_state() is a sync_call onto the network thread
+    // (session_handle.cpp @ f842b09), so it is safe from the engine's serial
+    // queue. The ABI-1 save_state()/load_state() pair is TORRENT_DEPRECATED
+    // at ABI <= 2 and is deliberately not used. Torrents are NOT part of the
+    // state — libtorrent documents that they must be restored separately
+    // (session_params.hpp @ f842b09) — so this is settings + DHT state only.
+    lt::session_params sp = _session->session_state(lt::save_state_flags_t::all());
+    std::vector<char> buf = lt::write_session_params_buf(sp);
+    return [NSData dataWithBytes:buf.data() length:buf.size()];
+}
+
+- (BOOL)saveResumeData:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    // torrent_handle::save_resume_data() is an async_call (torrent_handle.cpp
+    // @ f842b09): the blob arrives later as a save_resume_data_alert through
+    // -popAlerts, never as a return value. The default flag set is an
+    // unconditional save (no only_if_modified condition), so a request always
+    // produces exactly one alert — success or failure.
+    h.save_resume_data();
+    return YES;
 }
 
 // MARK: Adding & removing torrents (piece 2e)
@@ -501,7 +598,7 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         lt::sha1_hash ih = h.info_hash();
         std::string hex = lt::aux::to_hex(lt::span<char const>(ih.data(),
                                                                static_cast<std::ptrdiff_t>(ih.size())));
-        return [NSString stringWithUTF8String:hex.c_str()];
+        return makeString(hex);
     } catch (const std::exception& e) {
         fprintf(stderr, "LTSession: add_torrent failed: %s\n", e.what());
         return nil;
@@ -586,8 +683,8 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // "use status() instead"); torrent_status::name carries it — empty for
     // magnets that have not fetched metadata yet (torrent_status.hpp @
     // f842b09:157).
-    s.name = [NSString stringWithUTF8String:st.name.c_str()];
-    s.savePath = [NSString stringWithUTF8String:st.save_path.c_str()];
+    s.name = makeString(st.name);
+    s.savePath = makeString(st.save_path);
     s.totalSize = static_cast<long long>(st.total);
     s.wantedSize = static_cast<long long>(st.total_wanted);
     s.wantedDone = static_cast<long long>(st.total_wanted_done);
@@ -1128,7 +1225,16 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         return makeAlert(LTAlertKindTorrentResumed, hexInfoHash(a->handle));
     }
     if (lt::save_resume_data_alert* a = lt::alert_cast<lt::save_resume_data_alert>(alert)) {
-        return makeAlert(LTAlertKindSaveResumeData, hexInfoHash(a->handle));
+        LTAlert* out = makeAlert(LTAlertKindSaveResumeData, hexInfoHash(a->handle));
+        // ABI 2: the blob is the alert's add_torrent_params, serialized with
+        // write_resume_data_buf() — the exact bytes libtorrent's own shutdown
+        // example writes to disk (torrent_handle.hpp @ f842b09). The ABI-1
+        // resume_data member is TORRENT_DEPRECATED and is not read. These
+        // are the raw bytes; persisting them and correlating them to the
+        // pending request is the Swift engine layer's job (piece 2j).
+        std::vector<char> buf = lt::write_resume_data_buf(a->params);
+        out.resumeData = [NSData dataWithBytes:buf.data() length:buf.size()];
+        return out;
     }
     if (lt::save_resume_data_failed_alert* a =
             lt::alert_cast<lt::save_resume_data_failed_alert>(alert)) {
@@ -1139,7 +1245,7 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     if (lt::log_alert* a = lt::alert_cast<lt::log_alert>(alert)) {
         LTAlert* out = makeAlert(LTAlertKindLog, @"");
         // log_alert::log_message() -> char const* (the ABI-1 msg() is gone).
-        out.message = [NSString stringWithUTF8String:a->log_message()];
+        out.message = makeString(a->log_message());
         return out;
     }
     if (lt::session_error_alert* a = lt::alert_cast<lt::session_error_alert>(alert)) {
@@ -1147,7 +1253,7 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         // The diagnostic string is private to the alert; message() is its
         // documented accessor and carries more than `error` alone.
         std::string message = a->message();
-        out.message = [NSString stringWithUTF8String:message.c_str()];
+        out.message = makeString(message);
         return out;
     }
     // Outside the piece-2b event set — dropped by -popAlerts.

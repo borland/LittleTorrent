@@ -44,6 +44,7 @@ enum SelfTest {
         "files": filesScenario,
         "peers": peersScenario,
         "limits": limitsScenario,
+        "resume": resumeScenario,
     ]
 
     // MARK: - Scenarios
@@ -1212,6 +1213,326 @@ enum SelfTest {
                 }
 
                 await engine.stop()
+            } catch {
+                report(scenario, "execution", passed: false, detail: "error: \(error)")
+                ok = false
+            }
+            outcome.value = ok
+        }
+        semaphore.wait()
+        return outcome.value
+    }
+
+    /// `resume` (piece 2j): fastresume data round-trips through the alert
+    /// loop, a re-add genuinely CONSUMES the blob, and session state
+    /// persists across an engine restart.
+    ///
+    /// ## Four checks
+    ///  1. `blob-nonempty` — request resume data for the fixture (a
+    ///     multi-file torrent: name `test1`, 4 files) and require the
+    ///     delivered blob to be non-empty, to contain the fixture's
+    ///     bencoded name (`4:name5:test1`), and to contain the
+    ///     `file_priority` key. The priority key is SEEDED by deselecting
+    ///     the torrent's first file beforehand: libtorrent emits
+    ///     `file_priority` exactly when the torrent has non-default file
+    ///     priorities (write_resume_data.cpp @ f842b09), so its presence is
+    ///     a deterministic fact about what this scenario set — and it proves
+    ///     the blob carries resume STATE, not just metadata. A non-empty
+    ///     blob lacking it would pass a mere non-empty check. (The fixture
+    ///     is MULTI-file — name `test1`, files a/bee/cee/dee — so the
+    ///     baseline guard is "non-empty and all .normal", and the
+    ///     discriminator compares the whole priority vector.)
+    ///  2. `readd-with-blob` — remove the torrent, re-add from the original
+    ///     `.torrent` Data WITH the blob. The fixture already carries
+    ///     metadata, so "metadata present" alone could pass with the blob
+    ///     ignored — the blob-consumption discriminator is the file
+    ///     priority: with the blob the re-added torrent comes back with
+    ///     file 0 deselected; without the blob everything reads default
+    ///     priority. Also asserts id equality and piece count > 0 (spec:
+    ///     metadata present, no network wait).
+    ///  3. `session-state-written` — after stop(), the resume directory
+    ///     holds the session-state file the implementation wrote (name from
+    ///     `LibTorrentEngine.sessionStateFileName` — the single source of
+    ///     truth, not a duplicated literal), size > 0, a bencoded dict
+    ///     carrying the `settings` and `dht state` keys — so an unrelated
+    ///     file cannot satisfy it — plus the per-torrent blob file the
+    ///     engine auto-persisted when the request completed.
+    ///  4. `reload` — a fresh engine on the same directory starts cleanly.
+    ///     The asserted promise is exactly what the implementation promises:
+    ///     session state (settings + DHT) is restored, but torrents are NOT
+    ///     — libtorrent documents that torrents are not part of the
+    ///     session_params state ("The torrents in a session are not part of
+    ///     the session_params state, they have to be restored separately",
+    ///     session_params.hpp @ f842b09). So `torrents().count == 0` after
+    ///     reload, and the count is printed. Re-adding is the caller's job,
+    ///     using the per-torrent blobs check (3) persisted — which check (2)
+    ///     already proved works.
+    ///
+    /// The saveResumeData() completion arrives through the same ~100 ms
+    /// alert-popping loop as 2f's events, on the engine's serial queue —
+    /// never on the caller's thread. No @MainActor delivery is asserted
+    /// here, so the DispatchSemaphore bridge is used, as in
+    /// session/addremove/status/files/peers/limits.
+    private static func resumeScenario(_ scenario: String) -> Bool {
+        let expectedName = "test1"
+        // The bencode fragment the blob must carry for the fixture's name:
+        // <len>:name<len>:test1. write_resume_data emits "name" whenever the
+        // torrent has metadata (torrent::write_resume_data: `if
+        // (valid_metadata()) ret.name = m_torrent_file->name()` @ f842b09),
+        // so this is deterministic. "test1" is 5 bytes, so the fragment is
+        // 4:name5:test1.
+        let nameFragment = "4:name5:test1"
+        // The resume-state marker: "file_priority" is emitted exactly when
+        // the torrent has non-default file priorities — which this scenario
+        // seeds by deselecting file 0 before the request.
+        let priorityKeyFragment = "file_priority"
+
+        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
+            report(scenario, "fixture-dir", passed: false,
+                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
+            return false
+        }
+        let fixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("test1.torrent")
+
+        let engine = LibTorrentEngine()
+        // Save path and resume directory are SEPARATE temp dirs: the resume
+        // directory must contain only what the implementation wrote, so an
+        // unrelated file cannot satisfy check (3).
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-resume-save-\(UUID().uuidString)", isDirectory: true)
+        let resumeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-resume-state-\(UUID().uuidString)", isDirectory: true)
+
+        let outcome = SyncFlag()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            defer { semaphore.signal() }
+            var ok = true
+            var blob = Data()
+            var torrentID = ""
+            // The expected priority vector after deselecting file 0 — set in
+            // check (1) from the live baseline, compared in check (2) as the
+            // blob-consumption discriminator.
+            var deselectedPriorities: [FilePriority] = []
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let settings = SessionSettings(savePath: tempDir, resumeDirectory: resumeDir)
+                try await engine.start(settings: settings)
+                let torrentData = try Data(contentsOf: fixtureURL)
+                torrentID = try await engine.addTorrent(
+                    data: torrentData, options: TorrentAddOptions(savePath: tempDir))
+                guard let torrent = await engine.torrent(id: torrentID) else {
+                    report(scenario, "execution", passed: false, detail: "torrent not visible")
+                    ok = false
+                    await engine.stop()
+                    outcome.value = ok
+                    return
+                }
+
+                // ---- (1) blob-nonempty -------------------------------------------
+                do {
+                    // Wait for the metadata-derived status fields. The add
+                    // carries the .torrent, so this is immediate; the poll
+                    // costs nothing and cannot mask a slow add.
+                    var waited = 0.0
+                    while waited < 5 {
+                        let status = try await torrent.status()
+                        if status.name == expectedName, status.totalSize > 0 { break }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        waited += 0.1
+                    }
+
+                    // Seed the resume state: deselect the torrent's first
+                    // file. The baseline read first proves the write below
+                    // changed something (the files scenario's pattern); the
+                    // fixture is multi-file, so the guard is "non-empty and
+                    // all .normal" rather than a specific count.
+                    let baseline = try await torrent.filePriorities()
+                    guard !baseline.isEmpty, baseline.allSatisfy({ $0 == .normal }) else {
+                        let baselineText = baseline
+                            .map { $0 == .notDownloaded ? "notDownloaded" : "normal" }
+                            .joined(separator: ",")
+                        report(scenario, "blob-nonempty", passed: false,
+                               detail: "id=\(torrentID) baseline priorities unexpected: [\(baselineText)]")
+                        ok = false
+                        await engine.stop()
+                        outcome.value = ok
+                        return
+                    }
+                    try await torrent.setFileSelection(indices: [0], enabled: false)
+                    var deselected = baseline
+                    deselected[0] = .notDownloaded
+                    deselectedPriorities = deselected
+                    var waited2 = 0.0
+                    while waited2 < 4 {
+                        if let now = try? await torrent.filePriorities(), now == deselected {
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        waited2 += 0.1
+                    }
+
+                    // Request the blob. The completion arrives via the alert
+                    // loop; the registry's bounded timeout fails the call
+                    // rather than letting it hang if no alert ever answers.
+                    blob = try await torrent.saveResumeData()
+                    let text = String(decoding: blob, as: UTF8.self)
+                    let hasName = text.contains(nameFragment)
+                    let hasPriority = text.contains(priorityKeyFragment)
+                    let blobOK = !blob.isEmpty && hasName && hasPriority
+                    let waitText = seconds(waited) + "+" + seconds(waited2)
+                    report(scenario, "blob-nonempty", passed: blobOK,
+                           detail: "id=\(torrentID) bytes=\(blob.count) "
+                                 + "nameFragment(\(nameFragment))=\(hasName) "
+                                 + "priorityFragment(\(priorityKeyFragment))=\(hasPriority) "
+                                 + "waitedS=\(waitText)")
+                    ok = ok && blobOK
+                } catch {
+                    report(scenario, "blob-nonempty", passed: false,
+                           detail: "id=\(torrentID) threw: \(error)")
+                    ok = false
+                }
+
+                // ---- (2) readd-with-blob ------------------------------------------
+                do {
+                    try await engine.removeTorrent(id: torrentID, deleteFiles: false)
+                    let readdID = try await engine.addTorrent(
+                        data: torrentData,
+                        options: TorrentAddOptions(savePath: tempDir, resumeData: blob))
+                    let idOK = readdID.lowercased() == torrentID.lowercased()
+
+                    // Metadata present without waiting for the network.
+                    var status: TorrentStatus?
+                    var waited = 0.0
+                    while waited < 5 {
+                        if let s = try? await engine.torrent(id: readdID)?.status(),
+                           s.name == expectedName, s.hasMetadata {
+                            status = s
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        waited += 0.1
+                    }
+                    let metadataOK = status != nil
+
+                    // Piece count > 0 (spec: metadata present).
+                    var pieceCount = 0
+                    var waited2 = 0.0
+                    if let readded = await engine.torrent(id: readdID) {
+                        while waited2 < 4 {
+                            if let pieces = try? await readded.pieceStatus(),
+                               pieces.pieceCount > 0 {
+                                pieceCount = pieces.pieceCount
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                            waited2 += 0.1
+                        }
+                    }
+                    let pieceOK = pieceCount > 0
+
+                    // BLOB-CONSUMPTION DISCRIMINATOR: with the blob, file 0
+                    // comes back deselected (the whole vector from check (1)
+                    // must match). A re-add that ignored the blob (or one
+                    // made without it) reads all-default priority here —
+                    // the metadata checks above cannot tell the two apart,
+                    // because the fixture carries its own metadata.
+                    var priorities: [FilePriority] = []
+                    var waited3 = 0.0
+                    if let readded = await engine.torrent(id: readdID) {
+                        while waited3 < 4 {
+                            if let now = try? await readded.filePriorities(),
+                               !deselectedPriorities.isEmpty, now == deselectedPriorities {
+                                priorities = now
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                            waited3 += 0.1
+                        }
+                        if priorities.isEmpty {
+                            // Report what was actually seen, not just "no".
+                            priorities = (try? await readded.filePriorities()) ?? []
+                        }
+                    }
+                    let consumedOK = !deselectedPriorities.isEmpty
+                        && priorities == deselectedPriorities
+
+                    let passed = idOK && metadataOK && pieceOK && consumedOK
+                    // Built outside the interpolation: Swift cannot nest one
+                    // interpolation inside another (the 2g lesson).
+                    let priorityText = priorities
+                        .map { $0 == .notDownloaded ? "notDownloaded" : "normal" }
+                        .joined(separator: ",")
+                    let expectedText = deselectedPriorities
+                        .map { $0 == .notDownloaded ? "notDownloaded" : "normal" }
+                        .joined(separator: ",")
+                    let waitText = seconds(waited) + "+" + seconds(waited2)
+                        + "+" + seconds(waited3)
+                    report(scenario, "readd-with-blob", passed: passed,
+                           detail: "id=\(readdID) idMatchesOriginal=\(idOK) "
+                                 + "name=\(status?.name ?? "<none>") "
+                                 + "hasMetadata=\(status?.hasMetadata ?? false) "
+                                 + "pieceCount=\(pieceCount) blobBytes=\(blob.count) "
+                                 + "priorities=[\(priorityText)] expected=[\(expectedText)] "
+                                 + "waitedS=\(waitText)")
+                    ok = ok && passed
+                } catch {
+                    report(scenario, "readd-with-blob", passed: false,
+                           detail: "id=\(torrentID) threw: \(error) blobBytes=\(blob.count)")
+                    ok = false
+                }
+
+                // ---- (3) session-state-written ------------------------------------
+                // stop() persists the session state (protocol promise) and the
+                // per-torrent blob was auto-persisted when the request
+                // completed. Names come from the engine's own constants.
+                await engine.stop()
+                let stateURL = resumeDir.appendingPathComponent(
+                    LibTorrentEngine.sessionStateFileName)
+                let blobFileName = LibTorrentEngine.resumeBlobFileName(id: torrentID)
+                let blobURL = resumeDir.appendingPathComponent(blobFileName)
+                let stateData = (try? Data(contentsOf: stateURL)) ?? Data()
+                let blobFileData = (try? Data(contentsOf: blobURL)) ?? Data()
+                let stateText = String(decoding: stateData, as: UTF8.self)
+                // Content check: a bencoded dictionary ("d") carrying the
+                // settings pack and the DHT state — proves this is the file
+                // the implementation wrote, not an unrelated file that
+                // happens to sit in the directory.
+                let isBencodeDict = stateText.hasPrefix("d")
+                let hasSettings = stateText.contains("settings")
+                let hasDHTState = stateText.contains("dht state")
+                let stateOK = stateData.count > 0 && isBencodeDict
+                    && hasSettings && hasDHTState
+                let blobFileOK = blobFileData.count > 0
+                let passed = stateOK && blobFileOK
+                report(scenario, "session-state-written", passed: passed,
+                       detail: "state=\(LibTorrentEngine.sessionStateFileName) "
+                             + "bytes=\(stateData.count) bencodeDict=\(isBencodeDict) "
+                             + "hasSettings=\(hasSettings) hasDHTState=\(hasDHTState) "
+                             + "blob=\(blobFileName) bytes=\(blobFileData.count)")
+                ok = ok && passed
+
+                // ---- (4) reload ---------------------------------------------------
+                // Asserts exactly what the implementation promises (doc
+                // comment): session state restored, torrents NOT auto-added.
+                let engine2 = LibTorrentEngine()
+                do {
+                    try await engine2.start(settings: settings)
+                    let count = await engine2.torrents().count
+                    let reloadOK = count == 0
+                    report(scenario, "reload", passed: reloadOK,
+                           detail: "torrentCount=\(count) expected=0 "
+                                 + "promise=session state restored, torrents NOT auto-re-added "
+                                 + "(libtorrent: torrents are not part of the session_params "
+                                 + "state); re-add input persisted as \(blobFileName)")
+                    ok = ok && reloadOK
+                    await engine2.stop()
+                } catch {
+                    report(scenario, "reload", passed: false,
+                           detail: "fresh engine start threw: \(error)")
+                    ok = false
+                }
             } catch {
                 report(scenario, "execution", passed: false, detail: "error: \(error)")
                 ok = false

@@ -12,10 +12,11 @@ import Foundation
 // (handle objects live in LibTorrentTorrent.swift); piece 2f implements the
 // alert loop that turns bridge alerts into `EngineEvent` deliveries; piece 2i
 // implements the four session-wide speed-limit members and applies the frozen
-// SessionSettings' queuing limits at start. Members owned by later pieces
-// (2j) are honest stubs — they throw or return empty — until those pieces
-// land. The protocol surface itself is never changed from here (frozen at
-// 2b's commit).
+// SessionSettings' queuing limits at start; piece 2j implements session-state
+// persistence (start loads / stop saves under SessionSettings.resumeDirectory,
+// saveSessionState()), the resume-data request correlation in the alert loop,
+// and consumes SessionSettings.listenPort. The protocol surface itself is
+// never changed from here (frozen at 2b's commit).
 //
 // Decision 2a-Q3(b): ONE serial DispatchQueue owns all libtorrent/bridge
 // session access; the public API is `async`; events are delivered to
@@ -87,6 +88,146 @@ enum LibTorrentEngineError: Error {
     /// `setQueuePosition(_:)` was given a negative position — the protocol's
     /// "throws if the position is invalid".
     case invalidQueuePosition(id: TorrentID, position: Int)
+    /// The bridge refused a resume-data request (no session, or the torrent
+    /// is unknown/already removed) — piece 2j.
+    case resumeDataRequestFailed(id: TorrentID)
+    /// A resume-data request was made while one was already pending for the
+    /// same torrent — piece 2j. libtorrent posts one alert per request, so
+    /// correlating two concurrent alerts by torrent id would be ambiguous.
+    case resumeDataAlreadyPending(id: TorrentID)
+    /// A resume-data request received no alert within the bounded window —
+    /// piece 2j. A request that silently never resolves is worse than one
+    /// that errors, so the registry's per-request timer fails it rather than
+    /// letting the caller hang forever.
+    case resumeDataTimedOut(id: TorrentID)
+    /// libtorrent answered a resume-data request with a
+    /// `save_resume_data_failed_alert`; `message` is libtorrent's reason —
+    /// piece 2j. The same reason is also surfaced as
+    /// `EngineEvent.resumeDataFailed`.
+    case resumeDataGenerationFailed(id: TorrentID, message: String)
+    /// The session was stopped while a resume-data request was still
+    /// pending — piece 2j. No further alert can arrive after teardown, so
+    /// the request is failed rather than hung.
+    case resumeDataSessionStopped(id: TorrentID)
+    /// Session state could not be written to the resume directory — piece
+    /// 2j. `stop()` is non-throwing in the frozen protocol, so its own write
+    /// failure is logged to stderr instead of surfaced; this case is what
+    /// the explicit `saveSessionState()` throws.
+    case sessionStateWriteFailed
+}
+
+// MARK: - Pending resume-data requests (piece 2j)
+
+/// Correlates in-flight `save_resume_data` requests with the alerts that
+/// answer them.
+///
+/// Why this exists: `torrent_handle::save_resume_data()` is ASYNCHRONOUS —
+/// the blob arrives later as a `save_resume_data_alert` through the engine's
+/// alert loop, while the frozen protocol delivers it as the completion of
+/// `Torrent.saveResumeData()`. The 2b event set's `resumeDataSaved(id:)`
+/// carries no blob, so the engine must map the incoming alert back to the
+/// request that produced it: this table keys pending continuations by
+/// TorrentID and is drained from inside `drainAlerts`.
+///
+/// No request hangs forever: every registration schedules a bounded timer
+/// on the engine's serial queue that fails the request with
+/// `resumeDataTimedOut` if no alert has completed it by then (a resume-data
+/// request that silently never resolves is worse than one that errors). The
+/// per-request token guards against a stale timer cancelling a NEWER request
+/// that replaced this one after a timeout fired.
+///
+/// Thread-safety: in practice every call happens on the engine's serial
+/// queue (request registration, alert drain, and stop all run there); the
+/// lock is belt-and-braces (the same pattern as SelfTest's SyncFlag) so the
+/// class is safe by construction rather than by call-site discipline alone.
+final class ResumeRequestRegistry: @unchecked Sendable {
+
+    private struct Pending {
+        let continuation: CheckedContinuation<Data, Error>
+        let token: UUID
+    }
+
+    /// The engine's serial queue — expiry timers fire on it.
+    private let queue: DispatchQueue
+    /// Bounded window for one request, in seconds. libtorrent answers a
+    /// well-formed request in well under a second (the alert loop pops every
+    /// ~100 ms); the bound exists so a missing or misattributed alert fails
+    /// the request instead of hanging the caller.
+    private let timeout: TimeInterval
+
+    private let lock = NSLock()
+    private var pending: [TorrentID: Pending] = [:]
+
+    init(queue: DispatchQueue, timeout: TimeInterval = 10) {
+        self.queue = queue
+        self.timeout = timeout
+    }
+
+    /// Registers a pending request. Throws `resumeDataAlreadyPending` when
+    /// one is already in flight for `id` — libtorrent posts one alert per
+    /// request, so two concurrent requests for the same torrent could not be
+    /// correlated unambiguously.
+    func begin(id: TorrentID,
+               continuation: CheckedContinuation<Data, Error>) throws {
+        lock.lock()
+        if pending[id] != nil {
+            lock.unlock()
+            throw LibTorrentEngineError.resumeDataAlreadyPending(id: id)
+        }
+        let token = UUID()
+        pending[id] = Pending(continuation: continuation, token: token)
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.expire(id: id, token: token)
+        }
+    }
+
+    /// Completes the pending request for `id` with `data`, if any. A no-op
+    /// when no request is pending — auto-persisted saves (alerts with no
+    /// explicit waiter) still get their blob persisted and their event
+    /// emitted by the caller.
+    func complete(id: TorrentID, data: Data) {
+        lock.lock()
+        let entry = pending.removeValue(forKey: id)
+        lock.unlock()
+        entry?.continuation.resume(returning: data)
+    }
+
+    /// Fails the pending request for `id` with `error`, if any.
+    func fail(id: TorrentID, error: Error) {
+        lock.lock()
+        let entry = pending.removeValue(forKey: id)
+        lock.unlock()
+        entry?.continuation.resume(throwing: error)
+    }
+
+    /// Fails every pending request. Called from `stop()`, where the session
+    /// is about to be torn down and no further alert can arrive — a request
+    /// left pending there could never be answered.
+    func cancelAll(_ errorFor: (TorrentID) -> Error) {
+        lock.lock()
+        let entries = pending
+        pending = [:]
+        lock.unlock()
+        for (id, entry) in entries {
+            entry.continuation.resume(throwing: errorFor(id))
+        }
+    }
+
+    /// The bounded failure path: fails the request only if THIS request is
+    /// still the one pending for `id` (the token check) — an already
+    /// completed, failed, or replaced request must not be touched.
+    private func expire(id: TorrentID, token: UUID) {
+        lock.lock()
+        guard let entry = pending[id], entry.token == token else {
+            lock.unlock()
+            return
+        }
+        pending[id] = nil
+        lock.unlock()
+        entry.continuation.resume(
+            throwing: LibTorrentEngineError.resumeDataTimedOut(id: id))
+    }
 }
 
 // MARK: - Engine
@@ -109,6 +250,22 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     // cancelled in stop(); queue-confined like everything above.
     private var alertTimer: DispatchSourceTimer?
 
+    // Piece 2j: correlates save_resume_data alerts with the pending
+    // saveResumeData() requests they answer (see ResumeRequestRegistry).
+    // Shared with every LibTorrentTorrent handle this engine creates.
+    private let resumeRegistry: ResumeRequestRegistry
+
+    // Piece 2j persistence layout, under SessionSettings.resumeDirectory.
+    // The `resume` selftest asserts on these names, so they are the single
+    // source of truth rather than a duplicated literal.
+    /// File name of the persisted session state (settings + DHT state).
+    static let sessionStateFileName = "session-state.dat"
+    /// File name of a torrent's persisted fast-resume blob: the lowercase-hex
+    /// TorrentID plus ".resume".
+    static func resumeBlobFileName(id: TorrentID) -> String {
+        id.lowercased() + ".resume"
+    }
+
     // Immutable, stateless bridge facts resolved once at init.
     private let engineInfoValue: EngineInfo
     private let capabilitiesValue: EngineCapabilities
@@ -128,6 +285,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         if bridgeCaps.peerEncryptionMSEPE { caps.insert(.peerEncryptionMSEPE) }
         if bridgeCaps.httpsTrackers { caps.insert(.httpsTrackers) }
         capabilitiesValue = caps
+        // Piece 2j: expiry timers fire on the same serial queue that owns
+        // every other bridge access (decision 2a-Q3(b)).
+        resumeRegistry = ResumeRequestRegistry(queue: queue)
     }
 
     // MARK: Identity & capabilities
@@ -146,24 +306,50 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.alreadyRunning)
                     return
                 }
+                // Piece 2j: the resume directory is the engine's persistence
+                // home. The protocol says the engine creates it when absent,
+                // and start() throws on an unusable path — a directory that
+                // cannot be created is exactly that.
+                do {
+                    try FileManager.default.createDirectory(
+                        at: settings.resumeDirectory, withIntermediateDirectories: true)
+                } catch {
+                    Self.logPersistenceFailure(
+                        "resume directory \(settings.resumeDirectory.path) "
+                            + "could not be created: \(error)")
+                    continuation.resume(throwing: LibTorrentEngineError.sessionStartFailed)
+                    return
+                }
+                // Piece 2j: load persisted session state when present (the
+                // protocol: start "loads persisted session state from
+                // settings.resumeDirectory when present"). Torrents are NOT
+                // part of session state — libtorrent documents that they must
+                // be restored separately — so a reload starts with zero live
+                // torrents; the per-torrent blobs in the same directory are
+                // the inputs for re-adding them.
+                let stateURL = settings.resumeDirectory
+                    .appendingPathComponent(LibTorrentEngine.sessionStateFileName)
+                let stateData = try? Data(contentsOf: stateURL)
                 // Piece 2i: the frozen SessionSettings DOES carry the three
                 // queuing limits, so they are applied here rather than left
                 // unconsumed. `nil` becomes -1, the bridge's "not specified"
                 // sentinel, which leaves libtorrent's own default in place.
+                // Piece 2j consumes listenPort the same way (the frozen
+                // surface defines it: "nil lets the engine choose an
+                // ephemeral port").
                 let bridge = LTSession(
                     savePath: settings.savePath.path,
                     dhtEnabled: settings.dhtEnabled,
                     activeDownloads: settings.maxActiveDownloads ?? -1,
                     activeSeeds: settings.maxActiveSeeds ?? -1,
-                    activeLimit: settings.maxActiveTorrents ?? -1
+                    activeLimit: settings.maxActiveTorrents ?? -1,
+                    listenPort: settings.listenPort ?? -1
                 )
-                guard bridge.start() else {
+                guard bridge.start(withSessionState: stateData) else {
                     continuation.resume(throwing: LibTorrentEngineError.sessionStartFailed)
                     return
                 }
                 self.session = bridge
-                // resumeDirectory / listenPort are still consumed by 2j
-                // (session-state persistence).
                 self.settings = settings
                 // Piece 2f: the alert loop starts with the session.
                 self.armAlertTimer()
@@ -175,6 +361,22 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     func stop() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
+                // Piece 2j: persist session state BEFORE teardown (the
+                // protocol: stop "persists session state to the resume
+                // directory before returning"). stop() is non-throwing, so a
+                // write failure is logged to stderr rather than dropped.
+                if let session = self.session, let dir = self.settings?.resumeDirectory {
+                    if !self.writeSessionState(session, to: dir) {
+                        Self.logPersistenceFailure(
+                            "session state could not be written to \(dir.path)")
+                    }
+                }
+                // Piece 2j: any resume-data request still in flight can never
+                // be answered — the session is going away and the alert loop
+                // is stopping. Fail them rather than hang the callers.
+                self.resumeRegistry.cancelAll { id in
+                    LibTorrentEngineError.resumeDataSessionStopped(id: id)
+                }
                 // Cancel the alert loop BEFORE tearing the session down, so no
                 // pop can race the teardown.
                 self.stopAlertTimer()
@@ -184,9 +386,11 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 self.session = nil
                 self.settings = nil
                 // The session is destroyed, so every handle object is dead.
-                // (2j restores torrents from persisted session state on the
-                // next start — the protocol's "torrents are not removed"
-                // refers to on-disk data and resume state, not live handles.)
+                // Torrents are NOT restored from session state on the next
+                // start (libtorrent: they are not part of it); the protocol's
+                // "torrents are not removed" refers to on-disk data and the
+                // per-torrent resume blobs persisted in the resume directory,
+                // which the next session can be re-added from.
                 self.torrents = [:]
                 continuation.resume()
             }
@@ -231,7 +435,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.addFailed)
                     return
                 }
-                self.torrents[id] = LibTorrentTorrent(id: id, session: session, queue: self.queue)
+                self.torrents[id] = LibTorrentTorrent(
+                    id: id, session: session, queue: self.queue,
+                    resumeRegistry: self.resumeRegistry)
                 continuation.resume(returning: id)
             }
         }
@@ -256,7 +462,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.addFailed)
                     return
                 }
-                self.torrents[id] = LibTorrentTorrent(id: id, session: session, queue: self.queue)
+                self.torrents[id] = LibTorrentTorrent(
+                    id: id, session: session, queue: self.queue,
+                    resumeRegistry: self.resumeRegistry)
                 continuation.resume(returning: id)
             }
         }
@@ -351,8 +559,23 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         var events: [EngineEvent] = []
         events.reserveCapacity(alerts.count)
         for alert in alerts {
-            if let event = Self.mapAlert(alert) {
-                events.append(event)
+            // Piece 2j: the two resume-data kinds are handled here rather
+            // than by mapAlert — the blob must be correlated to its pending
+            // request and persisted BEFORE the event is emitted, because
+            // EngineEvent.resumeDataSaved means "generated AND persisted".
+            switch alert.kind {
+            case .saveResumeData:
+                if let event = handleResumeDataSaved(alert) {
+                    events.append(event)
+                }
+            case .saveResumeDataFailed:
+                if let event = handleResumeDataFailed(alert) {
+                    events.append(event)
+                }
+            default:
+                if let event = Self.mapAlert(alert) {
+                    events.append(event)
+                }
             }
         }
         guard !events.isEmpty, let handler = eventHandler else { return }
@@ -405,12 +628,14 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             // arrive via state_changed_alert, and state/progress is polled
             // through Torrent.status() anyway (progress is never evented).
             return nil
-        case .saveResumeData:
-            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
-            return .resumeDataSaved(id: torrentID)
-        case .saveResumeDataFailed:
-            guard let torrentID = Self.alertTorrentID(alert) else { return nil }
-            return .resumeDataFailed(id: torrentID, message: alert.message)
+        case .saveResumeData, .saveResumeDataFailed:
+            // Piece 2j: deliberately NOT mapped here. These two kinds need
+            // the pending-request correlation and blob persistence that
+            // drainAlerts performs via handleResumeDataSaved /
+            // handleResumeDataFailed before the event can be honest —
+            // EngineEvent.resumeDataSaved means "generated AND persisted",
+            // which mapAlert alone cannot express.
+            return nil
         case .log:
             return .sessionLog(message: alert.message)
         case .sessionError:
@@ -432,6 +657,81 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// dropping such an alert beats attributing it to a guessed torrent.
     private static func alertTorrentID(_ alert: LTAlert) -> TorrentID? {
         alert.torrentID.isEmpty ? nil : alert.torrentID
+    }
+
+    // MARK: - Resume-data alert correlation + auto-persist (piece 2j)
+
+    /// Handles a `save_resume_data_alert`: persists the blob under the resume
+    /// directory (the protocol's auto-persist promise: "per-torrent resume
+    /// blobs are written as they complete"), completes the matching pending
+    /// `saveResumeData()` request if there is one, and returns the event to
+    /// emit.
+    ///
+    /// Returns nil — dropping the alert — when it carries no attributable
+    /// torrent id or no blob: such an alert cannot be correlated or
+    /// persisted, and any pending request fails via its bounded timeout
+    /// rather than hanging (the same "never attribute to a guess" policy 2f
+    /// established for id-less torrent alerts).
+    ///
+    /// Runs on the engine's serial queue (from drainAlerts).
+    private func handleResumeDataSaved(_ alert: LTAlert) -> EngineEvent? {
+        guard let id = Self.alertTorrentID(alert) else {
+            Self.logPersistenceFailure(
+                "save_resume_data_alert with no torrent id dropped")
+            return nil
+        }
+        guard let blob = alert.resumeData, !blob.isEmpty else {
+            // The bridge fills resumeData for every save_resume_data alert;
+            // its absence here is a bridge defect, not a normal state.
+            Self.logPersistenceFailure(
+                "save_resume_data_alert for \(id) carried no blob")
+            return nil
+        }
+        // Auto-persist: the blob becomes <id>.resume under the resume
+        // directory, the re-add input for the next session's caller.
+        var persisted = true
+        if let dir = settings?.resumeDirectory {
+            let url = dir.appendingPathComponent(
+                LibTorrentEngine.resumeBlobFileName(id: id))
+            do {
+                try blob.write(to: url)
+            } catch {
+                persisted = false
+                Self.logPersistenceFailure(
+                    "resume blob for \(id) could not be written to \(url.path): \(error)")
+            }
+        } else {
+            // No settings while the alert loop is armed — unreachable in
+            // practice; treated as a persistence failure rather than a guess.
+            persisted = false
+        }
+        // Hand the blob to the caller waiting on it, if any. Auto-persisted
+        // saves (no explicit waiter) are a no-op here.
+        resumeRegistry.complete(id: id, data: blob)
+        if persisted {
+            return .resumeDataSaved(id: id)
+        }
+        // The blob was generated but could not be persisted. The frozen
+        // event set has no "saved but not persisted" case, so the honest
+        // event is the failure one; the explicit caller still gets its blob.
+        return .resumeDataFailed(
+            id: id, message: "resume blob could not be written to the resume directory")
+    }
+
+    /// Handles a `save_resume_data_failed_alert`: fails the matching pending
+    /// request with libtorrent's reason and emits `resumeDataFailed`. Runs on
+    /// the engine's serial queue (from drainAlerts).
+    private func handleResumeDataFailed(_ alert: LTAlert) -> EngineEvent? {
+        guard let id = Self.alertTorrentID(alert) else {
+            Self.logPersistenceFailure(
+                "save_resume_data_failed_alert with no torrent id dropped")
+            return nil
+        }
+        resumeRegistry.fail(
+            id: id,
+            error: LibTorrentEngineError.resumeDataGenerationFailed(
+                id: id, message: alert.message))
+        return .resumeDataFailed(id: id, message: alert.message)
     }
 
     // MARK: Global speed limits (piece 2i)
@@ -525,9 +825,54 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             Data("LibTorrentEngine: global \(kind) limit not applied: \(reason)\n".utf8))
     }
 
-    // MARK: - Members owned by later pieces (honest stubs until 2j lands)
+    // MARK: Session-state persistence (piece 2j)
 
+    /// Force an immediate write of session state into the resume directory.
+    ///
+    /// The write is the same one `stop()` performs automatically: the bridge's
+    /// synchronous `sessionState()` snapshot (settings + DHT state — torrents
+    /// are not part of it) bencoded to `session-state.dat`.
     func saveSessionState() async throws {
-        throw LibTorrentEngineError.notImplemented(member: "saveSessionState (piece 2j)")
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard let session = self.session,
+                      let dir = self.settings?.resumeDirectory else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.sessionNotRunning)
+                    return
+                }
+                guard self.writeSessionState(session, to: dir) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.sessionStateWriteFailed)
+                    return
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Writes the session-state snapshot to `directory`. Returns false when
+    /// the bridge could not produce the snapshot or the file could not be
+    /// written; the reason is reported on stderr by the callers.
+    private func writeSessionState(_ session: LTSession, to directory: URL) -> Bool {
+        guard let state = session.sessionState() else { return false }
+        let url = directory.appendingPathComponent(LibTorrentEngine.sessionStateFileName)
+        do {
+            try state.write(to: url)
+            return true
+        } catch {
+            Self.logPersistenceFailure(
+                "session state could not be written to \(url.path): \(error)")
+            return false
+        }
+    }
+
+    /// Reports a persistence failure without a throwing channel (the
+    /// protocol's `stop()` and the auto-persist paths are non-throwing).
+    /// Silence would be worse than a line on stderr.
+    private static func logPersistenceFailure(_ message: String) {
+        FileHandle.standardError.write(
+            Data("LibTorrentEngine: \(message)\n".utf8))
     }
 }
