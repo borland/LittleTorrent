@@ -102,6 +102,8 @@ All 6 pieces (3a–3f) done; every piece committed. Verified end to end in the 2
 
    Also verify during this step whether linuxtracker's announce URLs are `http://` (compatible with built-in crypto) or `https://` (would not work — see the crypto limitation above).
 
+**Queued maintenance task (user directive, 2026-12-24):** when **step 4 finishes** (after piece 4e), immediately launch a subagent to split `app/Sources/SelfTest.swift` into sub-files organized by **tested functionality** — the file has grown to 12+ scenarios in a single file ("ridiculous in size", user). That subagent also adds a header comment directing future scenario additions into those functional sub-files rather than bloating the core. The refactor is **behavior-preserving**: all scenarios must still pass (the regression sweep is the proof), `Engine/` stays frozen at `c66f74f`, boundary audits stay clean, and `generate-app-project.sh` is re-run. Then continue with the plan (decompose step 5).
+
 ## Open questions / blockers
 
 - None blocking. Architecture direction is decided (`TorrentEngine` abstraction, see `decisions.md`); the protocol surface was designed in 2a/2b, **frozen at `c66f74f`, and held byte-identical through 2j** — step 3 builds against it as-is. Any new key step 3 needs comes back through the orchestrator as an approved protocol change, not a bridge-side ad-hoc.
