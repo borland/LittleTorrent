@@ -34,11 +34,11 @@
   (event class 'LTor' + 4CC id): that is what NSAppleEventManager
   registers and what an Apple event carries on the wire. Whether the
   compiler's wire event splits the 8-character code back into exactly that
-  pair is the design's assumption — it was NOT verifiable in 4d (the first
-  custom-command AE was TCC-blocked with a -1712 timeout and never
-  delivered to the app). Confirm it on the first successful cross-process
-  call; a "command not understood" reply would mean the split assumption
-  is wrong.
+  pair is the design's assumption. It was NOT verifiable during 4d's first
+  (TCC-blocked) attempt — the custom-command AE was gated with a -1712
+  timeout and never delivered. CONFIRMED in 4d's post-grant re-run:
+  `count torrents` returned 0 in ~0.1 s, proving the compiler split the
+  8-character code into exactly (class 'LTor', id 'cntt') as registered.
 
   Reply shape: the platform SDK exposes no standard Apple-event error
   attributes, so the suite carries its own self-describing envelope (4b's
