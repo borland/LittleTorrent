@@ -35,7 +35,7 @@ Non-vacuity was proven by mutation in five pieces — **24 mutations total** (2f
 |---|---|---|---|
 | 1 | Scaffolding | `breakdown-1.md` | ✅ Complete 2026-12-24 (1a–1k; 1g skipped) |
 | 2 | TorrentEngine protocol layer + libtorrent engine | `breakdown-2.md` | ✅ Complete 2026-12-24 (2a–2k; verified from clean tree, 8/8 scenarios) |
-| 3 | Basic UI *(first half of old step 3)* | `breakdown-3.md` | In progress — 3a–3c ✅; next 3d; 3e–3f ⬜ |
+| 3 | Basic UI *(first half of old step 3)* | `breakdown-3.md` | In progress — 3a–3d ✅; next 3e; 3f ⬜ |
 | 4 | AppleScript support *(new)* | `breakdown-4.md` | Requirements recorded 2026-12-24 — awaiting decomposition |
 | 5 | Advanced UI *(second half of old step 3)* | `breakdown-5.md` | Requirements recorded 2026-12-24 — awaiting decomposition |
 | 6 | Fast, clean shutdown *(was step 4)* | `breakdown-6.md` | Awaiting decomposition |
