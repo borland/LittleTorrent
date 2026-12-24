@@ -50,6 +50,7 @@ enum SelfTest {
         "uistate": uistateScenario,
         "deletefiles": deletefilesScenario,
         "scripting": scriptingScenario,
+        "scriptingeA": scriptingeAScenario,
     ]
 
     // New scenarios do NOT go in this file. Put each new scenario in the
