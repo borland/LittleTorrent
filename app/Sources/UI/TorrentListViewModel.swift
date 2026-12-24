@@ -22,9 +22,33 @@
 //    membership check drops vanished rows, and a status throw on a torrent
 //    still present in the session snapshot leaves the row unchanged so a
 //    later pass can re-read it.
+//
+// Piece 3c adds the presentation-adjacent behavior that lives on the model:
+//  - `start(id)` = engine `resume()`.
+//  - `stop(id)` = `setAutoManage(false)` THEN `pause()` — the 2i-established
+//    pattern. A bare `pause()` on an auto-managed torrent reads `.queued`
+//    (paused && autoManaged) and libtorrent's auto-manager is entitled to
+//    un-pause it, so the user's stop intent is not observably honored. The
+//    ORDER is load-bearing (2i mutation M6). Do not "simplify" this.
+//  - `startPolling()`/`stopPolling()` — a ~1 s main-actor timer calling
+//    `refreshStatuses()`. The timer is GUI-only sugar: tests call
+//    `refreshStatuses()` directly and assert on bounded polls, never on
+//    timer timing.
+//  - Row enablement (start/stop availability) is presentation and lives in
+//    RowPresentation.swift, derived from `TorrentState.isActive`.
 
 import Combine
 import Foundation
+
+// MARK: - Errors
+
+/// Errors surfaced by view-model actions. The view model never names an
+/// engine-implementation error type (boundary discipline) — its own failures
+/// are typed here.
+enum TorrentListError: Error {
+    /// `start`/`stop` addressed a torrent the session does not know.
+    case unknownTorrent(TorrentID)
+}
 
 // MARK: - Row
 
@@ -125,6 +149,69 @@ final class TorrentListViewModel: ObservableObject {
     func remove(id: TorrentID, deleteFiles: Bool) async throws {
         try await engine.removeTorrent(id: id, deleteFiles: deleteFiles)
         rows.removeAll { $0.id == id }
+    }
+
+    // MARK: Start / stop (piece 3c)
+
+    /// Starts a torrent: the engine's `resume()`.
+    ///
+    /// - Throws: `TorrentListError.unknownTorrent` if the session does not
+    ///   know the id, or whatever the engine's `resume()` throws.
+    func start(id: TorrentID) async throws {
+        guard let torrent = await engine.torrent(id: id) else {
+            throw TorrentListError.unknownTorrent(id)
+        }
+        try await torrent.resume()
+    }
+
+    /// Stops a torrent: `setAutoManage(false)` THEN `pause()` — in that
+    /// order, the 2i-established pattern.
+    ///
+    /// Why not a bare `pause()`: `pause()` sets the paused flag but leaves
+    /// `auto_managed` alone, so on a freshly added (auto-managed) torrent the
+    /// state still reads `.queued` (paused && autoManaged), and libtorrent's
+    /// queue manager is entitled to un-pause auto-managed torrents — the
+    /// user's stop intent would not be observably honored. Clearing
+    /// auto-manage first (which also removes the torrent from the queue
+    /// manager's lists) makes the subsequent pause stick and read `.paused`.
+    /// 2i's mutation M6 proved the ordering load-bearing. Do NOT "simplify"
+    /// this to a bare `pause()`.
+    ///
+    /// - Throws: `TorrentListError.unknownTorrent` if the session does not
+    ///   know the id, or whatever the engine throws.
+    func stop(id: TorrentID) async throws {
+        guard let torrent = await engine.torrent(id: id) else {
+            throw TorrentListError.unknownTorrent(id)
+        }
+        try await torrent.setAutoManage(false)
+        try await torrent.pause()
+    }
+
+    // MARK: Polling (piece 3c)
+
+    /// The ~1 s refresh timer, or `nil` when not polling. Main-actor only.
+    private var pollTimer: Timer?
+
+    /// Starts the GUI refresh timer: every ~1 s it calls `refreshStatuses()`
+    /// on the main actor. Idempotent — calling it while already polling
+    /// replaces the existing timer.
+    ///
+    /// The timer is GUI-only sugar: the selftests call `refreshStatuses()`
+    /// directly and assert on bounded polls, never on timer timing.
+    func startPolling() {
+        stopPolling()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) {
+            [weak self] _ in
+            // The timer fires on the main run loop; hop the async refresh
+            // back onto the main actor (the view model's isolation).
+            Task { await self?.refreshStatuses() }
+        }
+    }
+
+    /// Stops the refresh timer, if running. Safe to call when not polling.
+    func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     // MARK: Refresh

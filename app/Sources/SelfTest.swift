@@ -47,6 +47,7 @@ enum SelfTest {
         "resume": resumeScenario,
         "appenv": appenvScenario,
         "viewmodel": viewmodelScenario,
+        "uistate": uistateScenario,
     ]
 
     // MARK: - Scenarios
@@ -1854,6 +1855,327 @@ enum SelfTest {
         return outcome.value
     }
 
+    /// `uistate` (piece 3c): row presentation + start/stop semantics,
+    /// verified headlessly against the real LibTorrentEngine with temp dirs.
+    ///
+    /// Checks:
+    ///  1. `progress-text` — the fresh row (state `nil`) has NO enablement
+    ///     (startEnabled/stopEnabled both false: nil means "not enabled yet",
+    ///     NOT "paused" — 3b's raw-fact note). After a bounded-poll refresh
+    ///     OBSERVES a state, the row's progressText == "0.0%" (printed). The
+    ///     assertion binds to the observed row, not the fresh one — a
+    ///     formatter checked against the initial 0.0 would pass without any
+    ///     refresh at all.
+    ///  2. `formatters` — pure unit checks (no engine involved):
+    ///     progressText(0.0 / 0.4242 / 1.0) -> the three decided strings
+    ///     (0.4242 is the non-trivial value: a rounding-blind or
+    ///     scale-blind formatter fails here and only here); displayName
+    ///     fallback (empty -> "Fetching metadata…", non-empty passes
+    ///     through); stateLabel for ALL nine states; the row-extension
+    ///     wiring re-checked at 0.4242 (a wiring mutation that ignores or
+    ///     double-scales progress fails where progress 0.0 cannot tell);
+    ///     and the `.queued` enablement of decision 7 (Start available,
+    ///     Stop not — `.queued` is not active).
+    ///  3. `stop-paused` — baseline first: the observed state must NOT be
+    ///     `.paused`, or "stop -> .paused" would be a no-op on an already
+    ///     paused torrent (a fresh torrent reads `.queued`: paused &&
+    ///     autoManaged — never `.paused`). Then `stop(id)`
+    ///     (setAutoManage(false)+pause, in that order — the 2i pattern) ->
+    ///     bounded poll -> state `.paused`, startEnabled true, stopEnabled
+    ///     false (BOTH directions asserted, so a hardcoded-enablement
+    ///     mutation cannot pass).
+    ///  4. `start-active` — `start(id)` (resume; auto-manage is already
+    ///     cleared by stop, so per 2i the queue manager cannot interfere and
+    ///     the resume is deterministic) -> bounded poll -> `state.isActive`
+    ///     — asserting isActive, NOT a specific state (the default_flags
+    ///     window burned 2f/2i: .downloading/.queued/.checking are all
+    ///     acceptable); enablement flips (startEnabled false, stopEnabled
+    ///     true — the other direction of both).
+    ///  5. `polling-smoke` — startPolling()/stopPolling() execute and the
+    ///     list survives a 1.5 s pump window with the timer running.
+    ///     CRASH-SAFETY ONLY: the timer is GUI-only sugar (spec), so its
+    ///     timing is deliberately NOT asserted — a mutation that never
+    ///     starts the timer cannot fail this check (documented, not hidden).
+    ///
+    /// Threading: the `waitForMainActorFlag` pattern (2f) — the driving Task
+    /// runs on the cooperative pool while the main thread pumps the run
+    /// loop, so @MainActor view-model work and engine event delivery both
+    /// run. Timing budget, RE-CHECKED per 3b's margin warning (its 5+10 s
+    /// was tight against the 15 s bound): bounded polls 3+3+3 s + 1.5 s
+    /// smoke = 10.5 s worst case, plus engine start/stop — under the 15 s
+    /// scenario timeout and the 20 s watchdog.
+    private static func uistateScenario(_ scenario: String) -> Bool {
+        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
+            report(scenario, "fixture-dir", passed: false,
+                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
+            return false
+        }
+        let fileFixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("test1.torrent")
+
+        let engine = LibTorrentEngine()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-uistate-\(UUID().uuidString)", isDirectory: true)
+
+        let scenarioFinished = SyncFlag()
+        let outcome = SyncFlag()
+
+        Task {
+            defer { scenarioFinished.value = true }
+            var ok = true
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
+                try await engine.start(settings: settings)
+
+                // The driving Task is NOT main-actor isolated (it runs on the
+                // cooperative pool while the main thread pumps the run loop),
+                // so every view-model access — including the isolated init —
+                // is awaited across the main-actor boundary.
+                let vm = await TorrentListViewModel(engine: engine, savePath: tempDir)
+                await vm.attach()
+
+                // ---- (1) add fixture + progress-text ----------------------------
+                let torrentData = try Data(contentsOf: fileFixtureURL)
+                let id = try await vm.add(torrentData: torrentData)
+
+                // Fresh row: state nil -> NO enablement yet. The nil-as-paused
+                // misreading would wrongly enable Start here; the assertion
+                // pins "not paused, not active" -> both false.
+                let rowsAtAdd = await vm.rows
+                let freshRow = rowsAtAdd.first(where: { $0.id == id })
+                let freshStateNil = freshRow?.state == nil
+                let freshStartEnabled = freshRow?.startEnabled ?? true
+                let freshStopEnabled = freshRow?.stopEnabled ?? true
+                let freshNotEnabled = !freshStartEnabled && !freshStopEnabled
+
+                // Bounded poll until the refresh pass OBSERVES a state (the
+                // row starts nil). Name/progress fill in the same pass.
+                var observedRow: TorrentRow?
+                var waited = 0.0
+                while waited < 3 {
+                    await vm.refreshStatuses()
+                    let rowsNow = await vm.rows
+                    if let row = rowsNow.first(where: { $0.id == id }), row.state != nil {
+                        observedRow = row
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited += 0.1
+                }
+                let observedProgressOK = observedRow?.progress == 0.0
+                let observedTextOK = observedRow?.progressText == "0.0%"
+                let progressOK = freshStateNil && freshNotEnabled
+                    && observedRow != nil && observedProgressOK && observedTextOK
+                let observedStateName = observedRow?.state.map(stateName) ?? "nil"
+                let observedProgressText = observedRow?.progressText ?? "<none>"
+                let observedName = observedRow?.name ?? "<none>"
+                let observedProgress = observedRow.map { String($0.progress) } ?? "<none>"
+                report(scenario, "progress-text", passed: progressOK,
+                       detail: "id=\(id) fresh: stateNil=\(freshStateNil) "
+                             + "startEnabled=\(freshStartEnabled) stopEnabled=\(freshStopEnabled) "
+                             + "want false/false | observed: state=\(observedStateName) "
+                             + "name=[\(observedName)] progress=\(observedProgress) "
+                             + "progressText=[\(observedTextOK ? "0.0%" : observedProgressText)] "
+                             + "want 0.0% waitedS=\(seconds(waited))")
+                ok = ok && progressOK
+
+                // ---- (2) formatters ---------------------------------------------
+                // Pure unit checks — no engine, no window. Every asserted value
+                // is printed on PASS (step-2 pass/fail discipline).
+                let p0 = RowPresentation.progressText(0.0)
+                let p4242 = RowPresentation.progressText(0.4242)
+                let p1 = RowPresentation.progressText(1.0)
+                let emptyName = RowPresentation.displayName("")
+                let realName = RowPresentation.displayName("test1")
+                let labelChecks: [(TorrentState, String)] = [
+                    (.paused, "Paused"),
+                    (.checking, "Checking"),
+                    (.checkingResumeData, "Checking resume data"),
+                    (.fetchingMetadata, "Fetching metadata"),
+                    (.queued, "Queued"),
+                    (.downloading, "Downloading"),
+                    (.seeding, "Seeding"),
+                    (.allocating, "Allocating"),
+                    (.moving, "Moving"),
+                ]
+                // Row-extension wiring at the NON-trivial value: progress 0.0
+                // cannot distinguish correct wiring from a mutation that
+                // ignores progress or double-scales.
+                let wiringRow = TorrentRow(id: "wiring-probe", name: "test1",
+                                           progress: 0.4242, state: .downloading)
+                let wiringText = wiringRow.progressText
+                // Decision 7: `.queued` is not active, so a freshly added
+                // torrent shows Start as the available action.
+                let queuedRow = TorrentRow(id: "queued-probe", name: "test1",
+                                           progress: 0.0, state: .queued)
+                let queuedStartEnabled = queuedRow.startEnabled
+                let queuedStopEnabled = queuedRow.stopEnabled
+
+                var fmtProblems: [String] = []
+                if p0 != "0.0%" { fmtProblems.append("progressText(0.0)=[\(p0)] want [0.0%]") }
+                if p4242 != "42.4%" { fmtProblems.append("progressText(0.4242)=[\(p4242)] want [42.4%]") }
+                if p1 != "100.0%" { fmtProblems.append("progressText(1.0)=[\(p1)] want [100.0%]") }
+                if emptyName != "Fetching metadata…" {
+                    fmtProblems.append("displayName(empty)=[\(emptyName)] want [Fetching metadata…]")
+                }
+                if realName != "test1" { fmtProblems.append("displayName(test1)=[\(realName)] want [test1]") }
+                for (state, want) in labelChecks {
+                    let got = RowPresentation.stateLabel(state)
+                    if got != want { fmtProblems.append("stateLabel=\(got) want [\(want)]") }
+                }
+                if wiringText != "42.4%" {
+                    fmtProblems.append("row.progressText(0.4242)=[\(wiringText)] want [42.4%]")
+                }
+                if !queuedStartEnabled { fmtProblems.append("queued.startEnabled=false want true") }
+                if queuedStopEnabled { fmtProblems.append("queued.stopEnabled=true want false") }
+                let formattersOK = fmtProblems.isEmpty
+                let labelText = labelChecks.map { RowPresentation.stateLabel($0.0) }
+                    .joined(separator: "/")
+                let queuedStartText = boolText(queuedStartEnabled)
+                let queuedStopText = boolText(queuedStopEnabled)
+                report(scenario, "formatters", passed: formattersOK,
+                       detail: formattersOK
+                           ? "progressText=\(p0)/\(p4242)/\(p1) "
+                             + "name=[\(emptyName)]/[\(realName)] labels=\(labelText) "
+                             + "wiring(0.4242)=[\(wiringText)] "
+                             + "queuedStart=\(queuedStartText) queuedStop=\(queuedStopText)"
+                           : fmtProblems.joined(separator: "; "))
+                ok = ok && formattersOK
+
+                // ---- (3) stop-paused ---------------------------------------------
+                // Baseline first: the state right before stop must NOT be
+                // `.paused`, or the check below would be vacuous. A fresh
+                // torrent reads `.queued` (paused && autoManaged — default_flags,
+                // 2f) and can never read `.paused` while auto-managed, so this
+                // baseline is deterministic.
+                let rowsBeforeStop = await vm.rows
+                let preStopState = rowsBeforeStop.first(where: { $0.id == id })
+                    .flatMap { $0.state }
+                let baselineNotPaused = preStopState != nil && preStopState != .paused
+                let baselineName = preStopState.map(stateName) ?? "nil"
+
+                try await vm.stop(id: id)
+                var stoppedRow: TorrentRow?
+                var stoppedStartEnabled: Bool?
+                var stoppedStopEnabled: Bool?
+                // Last row observed while polling, regardless of the
+                // predicate — so a FAIL line shows what was ACTUALLY seen
+                // (2i's pollStatus principle) rather than just "no".
+                var lastStoppedObserved: TorrentRow?
+                var waited2 = 0.0
+                while waited2 < 3 {
+                    await vm.refreshStatuses()
+                    let rowsNow = await vm.rows
+                    if let row = rowsNow.first(where: { $0.id == id }) {
+                        lastStoppedObserved = row
+                        if row.state == .paused {
+                            stoppedRow = row
+                            stoppedStartEnabled = row.startEnabled
+                            stoppedStopEnabled = row.stopEnabled
+                            break
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited2 += 0.1
+                }
+                let stoppedStateOK = stoppedRow?.state == .paused
+                let stopOK = baselineNotPaused && stoppedStateOK
+                    && stoppedStartEnabled == true && stoppedStopEnabled == false
+                let stoppedShown = stoppedRow ?? lastStoppedObserved
+                let stoppedStateName = stoppedShown?.state.map(stateName) ?? "nil"
+                let stoppedStartText = boolText(stoppedStartEnabled)
+                let stoppedStopText = boolText(stoppedStopEnabled)
+                report(scenario, "stop-paused", passed: stopOK,
+                       detail: "id=\(id) baselineState=\(baselineName) (must not be paused) "
+                             + "afterStop: state=\(stoppedStateName) want paused "
+                             + "startEnabled=\(stoppedStartText) want true "
+                             + "stopEnabled=\(stoppedStopText) want false "
+                             + "waitedS=\(seconds(waited2))")
+                ok = ok && stopOK
+
+                // ---- (4) start-active ---------------------------------------------
+                // After stop, auto-manage is cleared, so resume() is
+                // deterministic (2i: the queue manager only acts on
+                // auto-managed torrents). Assert isActive, NOT a specific
+                // state — the default_flags window burned 2f/2i.
+                try await vm.start(id: id)
+                var activeRow: TorrentRow?
+                var activeStartEnabled: Bool?
+                var activeStopEnabled: Bool?
+                // Last row observed while polling, regardless of the
+                // predicate — so a FAIL line shows what was ACTUALLY seen
+                // (2i's pollStatus principle) rather than just "no".
+                var lastActiveObserved: TorrentRow?
+                var waited3 = 0.0
+                while waited3 < 3 {
+                    await vm.refreshStatuses()
+                    let rowsNow = await vm.rows
+                    if let row = rowsNow.first(where: { $0.id == id }) {
+                        lastActiveObserved = row
+                        if row.state?.isActive == true {
+                            activeRow = row
+                            activeStartEnabled = row.startEnabled
+                            activeStopEnabled = row.stopEnabled
+                            break
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited3 += 0.1
+                }
+                let activeShown = activeRow ?? lastActiveObserved
+                let activeState = activeShown.flatMap { $0.state }
+                let startOK = activeState?.isActive == true
+                    && activeStartEnabled == false && activeStopEnabled == true
+                let activeStateName = activeState.map(stateName) ?? "nil"
+                let activeStartText = boolText(activeStartEnabled)
+                let activeStopText = boolText(activeStopEnabled)
+                let activeIsActiveText = boolText(activeState?.isActive)
+                report(scenario, "start-active", passed: startOK,
+                       detail: "id=\(id) afterStart: state=\(activeStateName) "
+                             + "isActive=\(activeIsActiveText) want true "
+                             + "startEnabled=\(activeStartText) want false "
+                             + "stopEnabled=\(activeStopText) want true "
+                             + "waitedS=\(seconds(waited3))")
+                ok = ok && startOK
+
+                // ---- (5) polling-smoke -------------------------------------------
+                // startPolling()/stopPolling() execute; the list survives a
+                // 1.5 s pump window with the timer running. Crash-safety
+                // only — timer timing is GUI-only sugar and is deliberately
+                // not asserted (spec).
+                await vm.startPolling()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await vm.stopPolling()
+                let rowsAfterSmoke = await vm.rows
+                let smokePresent = rowsAfterSmoke.contains { $0.id == id }
+                let smokeOK = rowsAfterSmoke.count == 1 && smokePresent
+                report(scenario, "polling-smoke", passed: smokeOK,
+                       detail: "rowsAfterSmoke=\(rowsAfterSmoke.count) expected=1 "
+                             + "idPresent=\(smokePresent) expected=true "
+                             + "(crash-safety only; timer timing not asserted per spec)")
+                ok = ok && smokeOK
+
+                // Cleanup: drop the row through the view model, stop the engine.
+                try await vm.remove(id: id, deleteFiles: false)
+                await engine.stop()
+            } catch {
+                report(scenario, "execution", passed: false, detail: "error: \(error)")
+                ok = false
+            }
+            outcome.value = ok
+        }
+
+        // Main thread: pump the run loop so @MainActor work (the view model
+        // and the engine's event delivery) can run, until the driving Task
+        // finishes.
+        if !waitForMainActorFlag(scenarioFinished, timeout: 15) {
+            report(scenario, "execution", passed: false,
+                   detail: "scenario did not finish within 15s")
+        }
+        return outcome.value
+    }
+
     // MARK: - Piece 2i scenario helpers
 
     /// Result of one queue-move verification.
@@ -1972,6 +2294,14 @@ enum SelfTest {
     /// interpolation: Swift cannot nest one interpolation inside another.
     private static func text(_ value: Int?) -> String {
         value.map(String.init) ?? "nil"
+    }
+
+    /// Renders an optional Bool for a PASS line. Deliberately does NOT use
+    /// `String.init(Bool)` / `.map(String.init)`: that overload resolution
+    /// times out the type-checker when written inside an interpolation
+    /// (observed in piece 3c's first build).
+    private static func boolText(_ value: Bool?) -> String {
+        value.map { $0 ? "true" : "false" } ?? "nil"
     }
 
     private static func seconds(_ value: Double) -> String {
