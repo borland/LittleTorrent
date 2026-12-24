@@ -46,6 +46,7 @@ enum SelfTest {
         "limits": limitsScenario,
         "resume": resumeScenario,
         "appenv": appenvScenario,
+        "viewmodel": viewmodelScenario,
     ]
 
     // MARK: - Scenarios
@@ -1641,6 +1642,216 @@ enum SelfTest {
         }
 
         return downloadsOK && resumeOK && lifecycleOK.value
+    }
+
+    /// `viewmodel` (piece 3b): the torrent-list view model drives add,
+    /// remove, and the refresh pass through the REAL engine
+    /// (LibTorrentEngine, temp save/resume dirs — nothing touches the real
+    /// Downloads or Application Support directories).
+    ///
+    /// Checks:
+    ///  1. `add-failure-no-row` — garbage data must throw and create NO row
+    ///     (guards the vacuity where a row is created before the add
+    ///     succeeds).
+    ///  2. `file-add-row` — test1.torrent added via the view model: the row
+    ///     exists immediately, and a bounded-poll `refreshStatuses()` fills
+    ///     the raw facts — name "test1" (proving the refresh actually
+    ///     fetched something; a refresh that swallows everything can never
+    ///     populate the name), progress exactly 0.0.
+    ///  3. `remove-row` — the row is asserted to EXIST before the remove
+    ///     ("row gone" is vacuous if the row was never there); after
+    ///     `remove(id:, deleteFiles: false)` the row is gone and the
+    ///     session's `torrents()` is empty.
+    ///  4. `event-wakeup` — multifile.torrent ("identical") is added with NO
+    ///     manual refresh: the engine's `torrentAdded` event (always posted,
+    ///     2f) must wake the view model into a refresh that populates the
+    ///     row. Proves the event wiring, not just the actions.
+    ///  5. `magnet-row` — alpine magnet add-only smoke per the real-torrent
+    ///     caveat: the row exists immediately with an empty name (the
+    ///     metadata-less case is handled — a refresh pass over it neither
+    ///     crashes nor drops the row), and the remove works. NOTHING is
+    ///     asserted about peers, metadata arrival, or progress.
+    ///
+    /// Threading: this scenario drives @MainActor view-model code AND
+    /// asserts @MainActor event delivery, so the main thread must stay
+    /// pumpable — the `waitForMainActorFlag` pattern (2f), NOT
+    /// DispatchSemaphore. The 15 s bound stays under the 20 s watchdog.
+    private static func viewmodelScenario(_ scenario: String) -> Bool {
+        let expectedMagnetID = "f6a86eee64d65f3f970f22f64e584dfbf3a76d84"
+        let alpineMagnet = "magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso"
+
+        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
+            report(scenario, "fixture-dir", passed: false,
+                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
+            return false
+        }
+        let fileFixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("test1.torrent")
+        let multiFixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("multifile.torrent")
+
+        let engine = LibTorrentEngine()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-viewmodel-\(UUID().uuidString)", isDirectory: true)
+
+        let scenarioFinished = SyncFlag()
+        let outcome = SyncFlag()
+
+        Task {
+            defer { scenarioFinished.value = true }
+            var ok = true
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
+                try await engine.start(settings: settings)
+
+                // The driving Task is NOT main-actor isolated (it runs on the
+                // cooperative pool while the main thread pumps the run loop),
+                // so every view-model access — including the isolated init —
+                // is awaited across the main-actor boundary.
+                let vm = await TorrentListViewModel(engine: engine, savePath: tempDir)
+                await vm.attach()
+
+                // ---- (1) add-failure-no-row --------------------------------------
+                do {
+                    _ = try await vm.add(torrentData: Data("definitely-not-a-torrent-file".utf8))
+                    let rowsAfterBadAdd = await vm.rows
+                    report(scenario, "add-failure-no-row", passed: false,
+                           detail: "invalid add did NOT throw; rows=\(rowsAfterBadAdd.count)")
+                    ok = false
+                } catch {
+                    let rowsAfter = await vm.rows
+                    let noRowOK = rowsAfter.isEmpty
+                    report(scenario, "add-failure-no-row", passed: noRowOK,
+                           detail: "threw=\(type(of: error)) "
+                                 + "rowsAfterFailedAdd=\(rowsAfter.count) expected=0")
+                    ok = ok && noRowOK
+                }
+
+                // ---- (2) file-add-row ---------------------------------------------
+                let torrentData = try Data(contentsOf: fileFixtureURL)
+                let fileID = try await vm.add(torrentData: torrentData)
+                let rowsAtAdd = await vm.rows
+                let rowExists = rowsAtAdd.contains { $0.id == fileID }
+
+                // Bounded-poll the MANUAL refresh pass: the raw facts must come
+                // from the refresh, so a refresh that swallows every error or
+                // never reads status can never populate the name.
+                var nameOK = false
+                var progressOK = false
+                var lastRow: TorrentRow?
+                var waited = 0.0
+                while waited < 5 {
+                    await vm.refreshStatuses()
+                    let rowsNow = await vm.rows
+                    if let row = rowsNow.first(where: { $0.id == fileID }) {
+                        lastRow = row
+                        nameOK = row.name == "test1"
+                        progressOK = row.progress == 0.0
+                        if nameOK && progressOK { break }
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited += 0.1
+                }
+                let fileOK = rowExists && nameOK && progressOK
+                let rowState = lastRow?.state.map(stateName) ?? "nil"
+                let rowProgress = lastRow.map { String($0.progress) } ?? "<none>"
+                report(scenario, "file-add-row", passed: fileOK,
+                       detail: "id=\(fileID) rowExists=\(rowExists) "
+                             + "name=\(lastRow?.name ?? "<none>") expected=test1 "
+                             + "progress=\(rowProgress) expected=0.0 state=\(rowState) "
+                             + "waitedS=\(seconds(waited))")
+                ok = ok && fileOK
+
+                // ---- (3) remove-row ------------------------------------------------
+                // The row must exist BEFORE the remove, or "row gone" proves
+                // nothing.
+                let rowsBefore = await vm.rows
+                let rowBeforeRemove = rowsBefore.contains { $0.id == fileID }
+                try await vm.remove(id: fileID, deleteFiles: false)
+                let rowsAfter = await vm.rows
+                let rowAfterRemove = rowsAfter.contains { $0.id == fileID }
+                let sessionCount = await engine.torrents().count
+                let removeOK = rowBeforeRemove && !rowAfterRemove && sessionCount == 0
+                report(scenario, "remove-row", passed: removeOK,
+                       detail: "id=\(fileID) rowBefore=\(rowBeforeRemove) expected=true "
+                             + "rowAfter=\(rowAfterRemove) expected=false "
+                             + "sessionTorrents=\(sessionCount) expected=0 "
+                             + "rowsLeft=\(rowsAfter.count)")
+                ok = ok && removeOK
+
+                // ---- (4) event-wakeup ----------------------------------------------
+                // NO manual refresh after this add: the torrentAdded event
+                // (always posted at add time, 2f) must wake the view model
+                // into a refresh that populates the row from real status.
+                let multiData = try Data(contentsOf: multiFixtureURL)
+                let multiID = try await vm.add(torrentData: multiData)
+                var wakeupName = ""
+                var wakeupOK = false
+                var waited2 = 0.0
+                while waited2 < 10 {
+                    let rowsNow = await vm.rows
+                    if let row = rowsNow.first(where: { $0.id == multiID }), !row.name.isEmpty {
+                        wakeupName = row.name
+                        wakeupOK = row.name == "identical"
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited2 += 0.1
+                }
+                // Cleanup through the view model.
+                try await vm.remove(id: multiID, deleteFiles: false)
+                report(scenario, "event-wakeup", passed: wakeupOK,
+                       detail: "id=\(multiID) name=\(wakeupName.isEmpty ? "<empty>" : wakeupName) "
+                             + "expected=identical (populated by event wake-up, no manual "
+                             + "refresh) waitedS=\(seconds(waited2))")
+                ok = ok && wakeupOK
+
+                // ---- (5) magnet-row --------------------------------------------------
+                // Add-only smoke per the real-torrent caveat: assert the row
+                // exists immediately with an empty name, that a refresh pass
+                // over the metadata-less torrent neither crashes nor drops
+                // the row, and that the remove works. Assert NOTHING about
+                // peers, metadata arrival, or progress (nameAfterRefresh is
+                // printed as evidence, not asserted).
+                let magnetID = try await vm.addMagnet(link: alpineMagnet)
+                let rowsAtMagnetAdd = await vm.rows
+                let magnetRowExists = rowsAtMagnetAdd.contains { $0.id == magnetID }
+                let magnetNameEmpty = rowsAtMagnetAdd.first(where: { $0.id == magnetID })?.name.isEmpty ?? false
+                await vm.refreshStatuses()
+                let rowsAfterMagnetRefresh = await vm.rows
+                let magnetRowSurvives = rowsAfterMagnetRefresh.contains { $0.id == magnetID }
+                let magnetNameAfter = rowsAfterMagnetRefresh.first(where: { $0.id == magnetID })?.name ?? "<gone>"
+                try await vm.remove(id: magnetID, deleteFiles: false)
+                let rowsFinal = await vm.rows
+                let magnetGone = !rowsFinal.contains { $0.id == magnetID }
+                let magnetOK = magnetRowExists && magnetNameEmpty
+                    && magnetRowSurvives && magnetGone
+                report(scenario, "magnet-row", passed: magnetOK,
+                       detail: "id=\(magnetID) expectedID=\(expectedMagnetID) "
+                             + "idMatches=\(magnetID.lowercased() == expectedMagnetID) "
+                             + "rowExists=\(magnetRowExists) nameEmptyAtAdd=\(magnetNameEmpty) "
+                             + "survivesRefresh=\(magnetRowSurvives) "
+                             + "nameAfterRefresh=[\(magnetNameAfter)] "
+                             + "rowGoneAfterRemove=\(magnetGone)")
+                ok = ok && magnetOK
+
+                await engine.stop()
+            } catch {
+                report(scenario, "execution", passed: false, detail: "error: \(error)")
+                ok = false
+            }
+            outcome.value = ok
+        }
+
+        // Main thread: pump the run loop so @MainActor work (the view model
+        // and the engine's event delivery) can run, until the driving Task
+        // finishes.
+        if !waitForMainActorFlag(scenarioFinished, timeout: 15) {
+            report(scenario, "execution", passed: false,
+                   detail: "scenario did not finish within 15s")
+        }
+        return outcome.value
     }
 
     // MARK: - Piece 2i scenario helpers
