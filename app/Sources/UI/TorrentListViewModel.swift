@@ -122,11 +122,19 @@ final class TorrentListViewModel: ObservableObject {
     /// Row ordering (`.none` = add order — the default).
     @Published private(set) var rowSort: RowSort
 
-    /// The full seeded preferences, for write-through persistence: the
-    /// store takes a WHOLE `AppPreferences`, so the view model keeps the
-    /// seeded value and updates the one field each setter changed.
-    /// `saveLocation` rides along untouched — the provider closure owns the
-    /// save location; the view model never mutates it here.
+    /// The view model's converged view of the persisted preferences
+    /// (piece 5d's single-source-of-truth resolution). Seeded from the
+    /// injected `AppPreferences` (the bootstrap seeds it FROM the store's
+    /// loaded state); on every filter/sort write it is REFRESHED from the
+    /// merged store state (see `writeThrough`). The store — not this copy —
+    /// is the source of truth: the view model owns ONLY the three
+    /// filter/sort fields, and `saveLocation` (owned by the preferences
+    /// window via `PreferencesModel.update(saveLocation:)`) is never
+    /// written from here. The pre-5d write path saved this whole SEEDED
+    /// copy, which clobbered a `saveLocation` the window had changed in
+    /// the meantime — the clobber the pinning test
+    /// `testWindowAndToolbarChangesNeverClobberEachOther` now proves
+    /// impossible.
     private var persistedPreferences: AppPreferences
 
     /// Optional — nil in pure tests (XCTest builds without a store).
@@ -225,30 +233,53 @@ final class TorrentListViewModel: ObservableObject {
         rows.removeAll { $0.id == id }
     }
 
-    // MARK: Filter/sort setters (piece 5b)
+    // MARK: Filter/sort setters (piece 5b; write path corrected in piece 5d)
 
     /// Sets the name filter: publishes AND writes through to the injected
-    /// PreferencesStore (a nil store is a no-op persist — pure tests).
+    /// PreferencesStore (merge-on-write — see `writeThrough`; a nil store
+    /// is a no-op persist — pure tests).
     func setNameFilter(_ value: String) {
         nameFilter = value
-        persistedPreferences.nameFilter = value
-        preferencesStore?.save(persistedPreferences)
+        writeThrough { $0.nameFilter = value }
     }
 
     /// Sets the status bucket filter: publishes AND writes through (same
     /// contract as `setNameFilter`).
     func setStatusFilter(_ value: TorrentStatusFilter) {
         statusFilter = value
-        persistedPreferences.statusFilter = value
-        preferencesStore?.save(persistedPreferences)
+        writeThrough { $0.statusFilter = value }
     }
 
     /// Sets the row ordering: publishes AND writes through (same contract
     /// as `setNameFilter`).
     func setRowSort(_ value: RowSort) {
         rowSort = value
-        persistedPreferences.rowSort = value
-        preferencesStore?.save(persistedPreferences)
+        writeThrough { $0.rowSort = value }
+    }
+
+    /// Merge-on-write persist for the ONE field the toolbar owns
+    /// (piece 5d, single-source-of-truth resolution): the store is the
+    /// source of truth, so the write loads the store's CURRENT state,
+    /// applies only the owned field, saves the merged result, and
+    /// refreshes `persistedPreferences` from it — a `saveLocation`
+    /// changed via the preferences window is NEVER clobbered by this
+    /// write (the pre-5d code saved the whole SEEDED copy, clobbering it
+    /// back; the pinning test
+    /// `testWindowAndToolbarChangesNeverClobberEachOther` fails by name
+    /// under that mutation). Both holders are @MainActor — no true
+    /// concurrency; the load-apply-save sequence is atomic on the main
+    /// actor.
+    private func writeThrough(_ apply: (inout AppPreferences) -> Void) {
+        guard let store = preferencesStore else {
+            // Nil store (pure tests): publish-only; keep the local copy
+            // in sync for hygiene.
+            apply(&persistedPreferences)
+            return
+        }
+        var current = store.load()
+        apply(&current)
+        store.save(current)
+        persistedPreferences = current
     }
 
     // MARK: Derived visible rows (piece 5b, resolution 7)

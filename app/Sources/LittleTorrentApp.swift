@@ -35,5 +35,14 @@ struct LittleTorrentApp: App {
         WindowGroup {
             TorrentListContainerView()
         }
+        // Piece 5d: the standard Settings scene (⌘,) — the preferences
+        // window. It binds to the process-wide single instance
+        // (PreferencesHolder.shared), the same one the bootstrap and the
+        // GUI add rule use. The LT_SELFTEST dispatch in init() above
+        // exits before any scene is built, so this scene never exists on
+        // the harness path (byte-identical dispatch — do not touch it).
+        Settings {
+            PreferencesView()
+        }
     }
 }

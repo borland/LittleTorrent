@@ -1,10 +1,18 @@
-// LittleTorrent — app layer: preferences model + persistence (piece 5a).
+// LittleTorrent — app layer: preferences model + persistence (piece 5a,
+// extended by piece 5d).
 //
 // Boundary discipline (2a-Q1(a)): this lives in app/Sources/UI/ and must
 // never name a bridge type — only EngineLibtorrent/ touches the bridge.
 // Pure value types plus a persistence facade: no engine, no views. The
 // only Engine/ dependency is the frozen value type `TorrentState` (the
 // status-filter bucket mapping), which the app layer may depend on.
+//
+// Piece 5d additions (see the sections below): `SaveLocation.
+// resolvedDefaultSavePath()` (the no-panel add path's resolution),
+// `PreferencesModel.update(saveLocation:)` (the preferences window's
+// owned-field mutation — the single-source-of-truth resolution), and
+// `PreferencesHolder` (the process-wide single instance, guarded for the
+// test path per F12).
 //
 // Design (breakdown-5.md §5a):
 //  - `SaveLocation`, `TorrentStatusFilter`, `RowSort`, and `AppPreferences`
@@ -47,6 +55,25 @@ enum SaveLocation: Codable, Equatable {
     /// rule, not a gap (breakdown-5.md "Executor risks": a synchronous
     /// AE handler must never present a modal panel).
     case askEachTime
+
+    /// The URL this save location resolves to on the NO-PANEL add path
+    /// (piece 5d). Pure logic — XCTest-able (PreferencesCompositionTests):
+    ///  - `.folder(url)` → that URL.
+    ///  - `.askEachTime` → the F9 no-panel fallback: Downloads via
+    ///    `AppEnvironment.resolveDownloadsDirectory()`, else the home
+    ///    directory — the AE/panel-less default (resolution 3: a
+    ///    synchronous AE handler must never present a modal panel). The
+    ///    GUI's ask flow does NOT come through here — it goes through
+    ///    5c's panel + explicit per-add override (`guiSaveFolder`).
+    func resolvedDefaultSavePath() -> URL {
+        switch self {
+        case .folder(let url):
+            return url
+        case .askEachTime:
+            return AppEnvironment.resolveDownloadsDirectory()
+                ?? FileManager.default.homeDirectoryForCurrentUser
+        }
+    }
 }
 
 // MARK: - Status filter
@@ -253,14 +280,134 @@ final class PreferencesModel: ObservableObject {
     }
 
     /// Publishes the new value AND persists it immediately.
+    ///
+    /// 🔴 WHOLE-STRUCT WRITE (piece 5d): every field is written from the
+    /// passed value, so a caller holding a STALE copy clobbers the fields
+    /// it did not mean to change. In the two-holder GUI the toolbar owns
+    /// `nameFilter`/`statusFilter`/`rowSort` and the preferences window
+    /// owns `saveLocation` — the production caller (PreferencesView) uses
+    /// the owned-field mutation `update(saveLocation:)` below, and this
+    /// whole-struct form is exercised by tests (single holder, where a
+    /// clobber is impossible) only. Documented hazard; the pinning test
+    /// `testWindowAndToolbarChangesNeverClobberEachOther` proves the
+    /// production path safe.
     func update(_ preferences: AppPreferences) {
         self.preferences = preferences
         store.save(preferences)
+    }
+
+    /// The preferences window's OWNED-FIELD mutation (piece 5d): changes
+    /// `saveLocation` ONLY, merge-on-write — loads the store's CURRENT
+    /// state, applies the one owned field, saves the merged result, and
+    /// refreshes this model's copy from it. A filter/sort changed via the
+    /// toolbar (the OTHER holder) is therefore preserved, and the
+    /// model's copy never carries stale fields into a write.
+    ///
+    /// Single-source-of-truth resolution (piece 5d): the STORE is the
+    /// single source of truth. The two in-memory copies over it — this
+    /// model's `preferences` and the view model's seeded
+    /// `persistedPreferences` — are converged views, each refreshed from
+    /// the merged state on its own writes. Each holder owns disjoint
+    /// fields (window → `saveLocation`; toolbar → the three filter/sort
+    /// fields) and every write merges against the store's current state;
+    /// both holders are @MainActor, so there is no true concurrency.
+    /// Pinned by `testWindowAndToolbarChangesNeverClobberEachOther`: a
+    /// mutation that clobbers FAILS that test by name.
+    func update(saveLocation: SaveLocation) {
+        var merged = store.load()
+        merged.saveLocation = saveLocation
+        self.preferences = merged
+        store.save(merged)
     }
 
     /// Passes through to `PreferencesStore.flush()` — step 6's pre-exit
     /// hook (same contract; see there).
     func flush() {
         store.flush()
+    }
+}
+
+// MARK: - Process-wide single instance (piece 5d)
+
+/// The ONE `PreferencesModel`/`PreferencesStore` the whole GUI shares —
+/// the Settings scene (⌘,), the bootstrap's composition wiring, and the
+/// GUI add rule's save-location read (`guiSaveFolder`) all use THIS
+/// instance (the `ScriptingAEForwarder.shared` static-holder precedent,
+/// F7: a static holder created on first use, retained for the process
+/// lifetime).
+///
+/// 🔴 Test-path guard (F12): the hosted XCTest run launches the REAL app
+/// (B7), so the GUI bootstrap runs inside the test process — the holder
+/// must NEVER be built against `.standard` there, or a test run could
+/// read/write the real preferences domain `com.littorrent.LittleTorrent`.
+/// On ANY test path the holder is built over an EPHEMERAL suite instead:
+///  - `LT_SELFTEST` set — the headless harness. Its dispatch exits during
+///    `LittleTorrentApp.init`, so nothing touches the holder on that path
+///    anyway; the guard makes it explicit rather than relying on the exit
+///    timing (the same discipline as `ScriptingAppDelegate`'s guard).
+///  - An injected XCTest bundle — the hosted-run detection. Pinned by
+///    `testPreferencesHolderIsGuardedForTheTestPath`, which asserts the
+///    detection fires in the hosted run AND that the holder reads the
+///    ephemeral suite (a marker written via a fresh instance over the
+///    suite name is visible through the holder's store — a `.standard`-
+///    backed holder could not see it).
+///
+/// `shared` is nil ONLY if the test path's ephemeral suite could not be
+/// created (the daemon rejected the name — effectively unreachable; the
+/// name has the same shape 5a's tests create successfully). The GUI path
+/// always has the instance over `.standard`. Consumers stay total with a
+/// documented F9-default fallback that never fires in production.
+@MainActor
+enum PreferencesHolder {
+    /// The single instance: the shared model (what the preferences window
+    /// and the save-path provider bind to) plus its store (what the view
+    /// model writes filter/sort changes through).
+    static let shared: (model: PreferencesModel, store: PreferencesStore)? = makeShared()
+
+    /// The ephemeral suite the test path's holder uses — NEVER
+    /// `.standard` (F12). Nothing writes to it during tests (the bootstrap
+    /// only loads; no test drives the bootstrap's view model or the
+    /// settings window), so no plist residue is expected; the guard test
+    /// removes the domain + plist after probing it.
+    static let testSuiteName = "com.littorrent.LittleTorrent.PreferencesHolder.XCTest"
+
+    /// True on any test path (see the type's doc). THREE independent
+    /// signals — ANY firing means tests are (or will be) in this process;
+    /// a production GUI launch has none of them:
+    ///  - `LT_SELFTEST` set — the headless harness (its dispatch exits
+    ///    during init, so this is defense in depth).
+    ///  - `XCTestBundleInjectPath` env var — xcodebuild's test-bundle
+    ///    injection marker, present from process start: the EARLIEST
+    ///    possible signal, so the GUI bootstrap (which runs after launch)
+    ///    cannot miss it regardless of injection ordering.
+    ///  - `XCTestCase` class registered — the XCTest runtime is loaded in
+    ///    this process (the injected test bundle links it).
+    ///
+    /// 🔴 Probed empirically 2026-12-24 (piece 5d, guard-test failure →
+    /// probe): the `NSClassFromString("XCTestBundleInject")` idiom is DEAD
+    /// in this hosted setup — the class is nil in the hosted run while the
+    /// signals above fire. Do not resurrect it; the guard test
+    /// (`testPreferencesHolderIsGuardedForTheTestPath`) pins the working
+    /// detection empirically.
+    static var isTestPath: Bool {
+        if ProcessInfo.processInfo.environment["LT_SELFTEST"] != nil {
+            return true
+        }
+        if ProcessInfo.processInfo.environment["XCTestBundleInjectPath"] != nil {
+            return true
+        }
+        return NSClassFromString("XCTestCase") != nil
+    }
+
+    private static func makeShared() -> (model: PreferencesModel, store: PreferencesStore)? {
+        let defaults: UserDefaults
+        if isTestPath {
+            guard let suite = UserDefaults(suiteName: testSuiteName) else { return nil }
+            defaults = suite
+        } else {
+            defaults = .standard
+        }
+        let store = PreferencesStore(defaults: defaults)
+        return (model: PreferencesModel(preferences: store.load(), store: store), store: store)
     }
 }

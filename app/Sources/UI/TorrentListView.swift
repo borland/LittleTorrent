@@ -59,7 +59,8 @@ struct TorrentListContainerView: View {
     /// Composition root (decision 5/6): resolves the directories through
     /// `AppEnvironment` (GUI path: default resume directory, created if
     /// absent), starts the engine ASYNC, then creates the view model with
-    /// the engine (as `any TorrentEngine`) and the Downloads save path.
+    /// the engine (as `any TorrentEngine`), the shared preferences'
+    /// save-path provider, and the loaded filter/sort state (piece 5d).
     ///
     /// 🔴 `attach()` is called AFTER `engine.start` — it is the explicit
     /// async wiring of the @MainActor event handler (3b); without it the
@@ -68,15 +69,47 @@ struct TorrentListContainerView: View {
     private func bootstrap() async {
         do {
             let environment = try AppEnvironment()
-            // Torrents save into the user's Downloads folder (requirement).
-            // AppEnvironment resolves it nil-safe; if it is ever unresolvable
-            // we fall back to the home directory rather than crash — the
-            // resolution failure is reported by AppEnvironment, not here.
+            // The SESSION-level default save path (start-time settings):
+            // Downloads, nil-safe with the home-dir fallback (F9). Every
+            // add path passes an EXPLICIT per-add savePath — the provider
+            // below (AE/scripting adds) or the GUI add rule's panel/
+            // preference read (guiSaveFolder) — so this session-level
+            // default is never the deciding value; it keeps the start
+            // honest if a future path ever omits the option.
             let savePath = environment.downloadDirectory
                 ?? FileManager.default.homeDirectoryForCurrentUser
             try await environment.startSession(savePath: savePath)
+
+            // Piece 5d: composition wiring (F5). The single instance
+            // (PreferencesHolder — the settings scene, this bootstrap, and
+            // guiSaveFolder all share it) is the preferences source of
+            // truth: load AppPreferences through its store, inject the
+            // save-path provider that reads the shared model's LIVE
+            // saveLocation at add time (never cached — 5b's provider
+            // liveness), seed the view model's filter/sort state from the
+            // loaded preferences, and inject the store so the 5c setters
+            // write through (persisted changes, not publish-only).
+            //
+            // The holder is nil only on the test path when the ephemeral
+            // suite could not be created (PreferencesHolder's doc) —
+            // effectively unreachable; the F9-default fallback below keeps
+            // the wiring total and never fires in production.
+            let holder = PreferencesHolder.shared
+            let loaded = holder?.store.load() ?? AppPreferences()
             let model = TorrentListViewModel(
-                engine: environment.engine, savePath: savePath)
+                engine: environment.engine,
+                savePathProvider: {
+                    // Ask-each-time resolves HERE to the Downloads no-panel
+                    // fallback — the AE/panel-less add path ONLY
+                    // (resolution 3: a synchronous AE handler must never
+                    // present a modal panel). The GUI's ask flow goes
+                    // through 5c's panel + explicit override
+                    // (guiSaveFolder), never through this provider.
+                    holder?.model.preferences.saveLocation.resolvedDefaultSavePath()
+                        ?? AppPreferences.defaultSaveLocation.resolvedDefaultSavePath()
+                },
+                preferences: loaded,
+                preferencesStore: holder?.store)
             await model.attach()
             model.startPolling()
             viewModel = model
@@ -265,18 +298,22 @@ struct TorrentListView: View {
     ///    and the caller SKIPS the add (no error — the user changed their
     ///    mind).
     ///
-    /// 🔴 5c/5d boundary: the preference is read through a THROWAWAY
-    /// `PreferencesStore()` (the real `.standard` domain — the same store
-    /// 5d's single-instance `PreferencesModel` will wrap). Until 5d wires
-    /// the shared holder this read is correct: nothing in 5c writes
-    /// saveLocation, so it sees either a value persisted by an earlier run
-    /// or the F9 default. 5d may swap this read for the holder without
-    /// changing any caller. The AE/scripting add path NEVER comes through
-    /// here — it uses the provider's no-panel default (resolution 3: a
-    /// synchronous AE handler must never present a modal panel).
+    /// Piece 5d: the preference is read through the SINGLE-INSTANCE holder
+    /// (`PreferencesHolder.shared` — the same instance the settings scene
+    /// and the bootstrap use; 5c's throwaway `PreferencesStore()` read is
+    /// retired). The model's `preferences` copy is always fresh for
+    /// `saveLocation`: the preferences window is its only writer, and
+    /// every window write refreshes the copy (merge-on-write — see
+    /// `PreferencesModel.update(saveLocation:)`). The F9-default fallback
+    /// covers the holder-nil case (test path + uncreatable ephemeral
+    /// suite — effectively unreachable; never fires in production). The
+    /// AE/scripting add path NEVER comes through here — it uses the
+    /// provider's no-panel default (resolution 3: a synchronous AE handler
+    /// must never present a modal panel).
     @MainActor
     private func guiSaveFolder() async -> URL? {
-        switch PreferencesStore().load().saveLocation {
+        switch PreferencesHolder.shared?.model.preferences.saveLocation
+            ?? AppPreferences.defaultSaveLocation {
         case .folder(let url):
             return url
         case .askEachTime:

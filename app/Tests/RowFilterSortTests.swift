@@ -281,10 +281,18 @@ final class RowFilterSortTests: XCTestCase {
         let seeded = AppPreferences(
             saveLocation: .folder(URL(fileURLWithPath: "/tmp/seeded-folder")),
             nameFilter: "seeded", statusFilter: .seeding, rowSort: .name)
+        // Seed the STORE too (piece 5d): the bootstrap seeds the view model
+        // FROM the store's loaded state, so both start consistent — and the
+        // merge-on-write setters load the store's CURRENT state on every
+        // write (the store, not the view model's copy, is the source of
+        // truth). The cross-holder clobber this prevents is pinned by
+        // PreferencesCompositionTests'
+        // testWindowAndToolbarChangesNeverClobberEachOther.
+        store.save(seeded)
         let engine = FakeEngine()
         // Primary init form (the convenience `init(engine:savePath:)` takes
-        // no preferences — F2's seven call sites keep the constant-provider
-        // form; this test needs the seeded/store form).
+        // no preferences — F2's call sites keep the constant-provider form;
+        // this test needs the seeded/store form).
         let vm = TorrentListViewModel(engine: engine, savePathProvider: { self.savePath },
                                       preferences: seeded, preferencesStore: store)
 
@@ -293,9 +301,12 @@ final class RowFilterSortTests: XCTestCase {
         XCTAssertEqual(vm.statusFilter, .seeding)
         XCTAssertEqual(vm.rowSort, .name)
 
-        // ...and the setters write through to the store. The store takes a
-        // WHOLE AppPreferences, so saveLocation must ride along untouched —
-        // the view model never mutates it (the provider closure owns it).
+        // ...and the setters write through to the store (merge-on-write —
+        // piece 5d): each write loads the store's current state and applies
+        // only the one owned field. saveLocation — seeded INTO the store
+        // above — is untouched by the toolbar's writes: the view model
+        // never writes it (the provider closure / preferences window own
+        // it).
         vm.setNameFilter("changed")
         vm.setStatusFilter(.paused)
         vm.setRowSort(.progress)
