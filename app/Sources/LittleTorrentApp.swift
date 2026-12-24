@@ -1,13 +1,18 @@
 import SwiftUI
 import Foundation
 
-// Minimal app skeleton. No content, no logic — pieces after 1h fill this in.
+// App entry (piece 3e wiring).
 //
-// Launch dispatch (piece 2c): if LT_SELFTEST=<scenario> is set in the
-// environment, init runs the named selftest scenario and exits 0/1 (headless
-// verification, driven by scripts/run-selftest.sh). Unset -> normal GUI path.
-// The piece 1i smoke-test version print is retired here: the `session`
-// selftest scenario covers it headlessly, with a positive PASS line.
+// Launch dispatch (piece 2c, unchanged): if LT_SELFTEST=<scenario> is set in
+// the environment, init runs the named selftest scenario and exits 0/1
+// (headless verification, driven by scripts/run-selftest.sh). Unset -> normal
+// GUI path. The piece 1i smoke-test version print is retired (2c): the GUI
+// path prints NOTHING — do not re-add prints.
+//
+// GUI path (3e): WindowGroup shows TorrentListContainerView, which is the
+// composition root — it starts the engine async (never blocking the main
+// thread), calls the view model's attach() after the engine is running, and
+// then shows the torrent list. See TorrentListView.swift.
 @main
 struct LittleTorrentApp: App {
     init() {
@@ -18,7 +23,7 @@ struct LittleTorrentApp: App {
 
     var body: some Scene {
         WindowGroup {
-            EmptyView()
+            TorrentListContainerView()
         }
     }
 }
