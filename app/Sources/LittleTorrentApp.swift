@@ -15,6 +15,16 @@ import Foundation
 // then shows the torrent list. See TorrentListView.swift.
 @main
 struct LittleTorrentApp: App {
+    // Piece 4c: the scripting Apple-event registration trigger. The
+    // delegate fires once the app has launched in GUI mode (it never fires
+    // on the LT_SELFTEST path — that path exits during init below, and the
+    // delegate guards on the environment anyway). The handler object the
+    // event manager holds is a static forwarder (ScriptingAEForwarder),
+    // retained for the app's lifetime — the App struct is recreated and
+    // NSAppleEventManager does not retain handlers. See
+    // Scripting/ScriptingRegistration.swift.
+    @NSApplicationDelegateAdaptor(ScriptingAppDelegate.self) private var appDelegate
+
     init() {
         if let scenario = ProcessInfo.processInfo.environment["LT_SELFTEST"] {
             SelfTest.run(scenario: scenario)

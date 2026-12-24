@@ -73,6 +73,12 @@ struct TorrentListContainerView: View {
             await model.attach()
             model.startPolling()
             viewModel = model
+            // Piece 4c: hand the live view model to the scripting AE
+            // handler. The forwarder registered at app launch (see
+            // Scripting/ScriptingRegistration.swift) routes events here
+            // from now on; before this line it answers "still starting up".
+            ScriptingAEForwarder.shared.installHandler(
+                ScriptingEventHandler(commands: ScriptingCommands(viewModel: model)))
         } catch {
             startupError =
                 "Could not start the torrent session: \(error.localizedDescription)"

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<!--
+  LittleTorrent scripting definition — piece 4c, step 4 (decisions D2/D4/D5).
+
+  Declares the custom Apple-event suite the app registers handlers for
+  (ScriptingRegistration.swift) and the command surface the 4a executor
+  answers (ScriptingCommands.swift). Every FourCharCode below is mirrored by
+  a Swift constant in ScriptingEventHandler.swift (ScriptingAE) — the two
+  sides MUST match exactly (D4): a mismatched code shows up only at
+  runtime as "command not understood", never at build time.
+
+  Codes (event class / command ids):
+    'LTor' 0x4C546F72  event class (the suite)
+    'lslt' 0x6C736C74  list torrents
+    'cntt' 0x636E7474  count torrents
+    'addf' 0x61646466  add torrent file
+    'addm' 0x6164646D  add magnet
+    'strt' 0x73747274  start
+    'stpp' 0x73747070  stop
+    'rmov' 0x726D6F76  remove
+    'rmdf' 0x726D6466  remove and delete files
+
+  Reply shape: the platform SDK exposes no standard Apple-event error
+  attributes, so the suite carries its own self-describing envelope (4b's
+  ScriptingAECodec) — described in the suite and per-command result
+  descriptions below. Kept minimal per D2: no step-5 vocabulary (filters,
+  save-location preferences are step 5's to add); `quit` is the standard
+  suite, handled by NSApplication natively (A3) — not declared here.
+-->
+<dictionary title="LittleTorrent Scripting Dictionary">
+	<suite name="LittleTorrent Suite" code="LTor" description="Drive LittleTorrent: list torrents and perform common actions. Every command replies with the same record envelope: 'rslt' is the text 'ok' or 'error'; on success 'rval' carries the command's value (a list of torrent records for 'list torrents', an integer for 'count torrents', a text torrent id for the add commands, absent for the void mutations); on failure 'rerr' carries the error message and 'rval' is absent.">
+		<command name="list torrents" code="lslt" description="List every torrent, in add order.">
+			<result type="record" description="The reply envelope. On success 'rval' is a list of torrent records; each record carries the keys 'tid ' (the torrent's id), 'name' (its display name), 'prog' (progress text, e.g. '0.0%'), 'stat' (its state label, absent while no refresh has observed one), and 'sten'/'spen' (booleans: whether Start/Stop is available for the row)."/>
+		</command>
+		<command name="count torrents" code="cntt" description="Count the torrents in the list.">
+			<result type="record" description="The reply envelope. On success 'rval' is the count as an integer."/>
+		</command>
+		<command name="add torrent file" code="addf" description="Add the torrent stored in the file at the given path.">
+			<direct-parameter type="text" description="The path of a .torrent file on disk."/>
+			<result type="record" description="The reply envelope. On success 'rval' is the new torrent's id as text."/>
+		</command>
+		<command name="add magnet" code="addm" description="Add the torrent the magnet link refers to.">
+			<direct-parameter type="text" description="A magnet link (magnet:?xt=urn:btih:...)."/>
+			<result type="record" description="The reply envelope. On success 'rval' is the new torrent's id as text."/>
+		</command>
+		<command name="start" code="strt" description="Start the torrent with the given id.">
+			<direct-parameter type="text" description="The torrent's id (from 'list torrents' or an add command)."/>
+			<result type="record" description="The reply envelope. 'rval' is absent — a void mutation."/>
+		</command>
+		<command name="stop" code="stpp" description="Stop the torrent with the given id.">
+			<direct-parameter type="text" description="The torrent's id (from 'list torrents' or an add command)."/>
+			<result type="record" description="The reply envelope. 'rval' is absent — a void mutation."/>
+		</command>
+		<command name="remove" code="rmov" description="Remove the torrent with the given id, leaving its files in place.">
+			<direct-parameter type="text" description="The torrent's id (from 'list torrents' or an add command)."/>
+			<result type="record" description="The reply envelope. 'rval' is absent — a void mutation."/>
+		</command>
+		<command name="remove and delete files" code="rmdf" description="Remove the torrent with the given id and delete its files.">
+			<direct-parameter type="text" description="The torrent's id (from 'list torrents' or an add command)."/>
+			<result type="record" description="The reply envelope. 'rval' is absent — a void mutation."/>
+		</command>
+	</suite>
+</dictionary>
