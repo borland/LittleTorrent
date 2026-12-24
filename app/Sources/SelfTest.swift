@@ -45,6 +45,7 @@ enum SelfTest {
         "peers": peersScenario,
         "limits": limitsScenario,
         "resume": resumeScenario,
+        "appenv": appenvScenario,
     ]
 
     // MARK: - Scenarios
@@ -1541,6 +1542,105 @@ enum SelfTest {
         }
         semaphore.wait()
         return outcome.value
+    }
+
+    /// `appenv` (piece 3a): the composition root resolves the app's
+    /// directories and drives the engine lifecycle through its
+    /// settings-construction path.
+    ///  1. `downloads-dir` — resolution returns a non-nil URL whose
+    ///     lastPathComponent is "Downloads" (path printed). Resolving the
+    ///     URL does not touch the folder's contents, so this is prompt-free.
+    ///  2. `resume-dir` — the resolved resume directory lives under
+    ///     Application Support and ends in "LittleTorrent" (path printed).
+    ///     Resolved with createIfAbsent: false — no filesystem side effect,
+    ///     the suite never creates or uses the real directory.
+    ///  3. `lifecycle` — start+stop through AppEnvironment's
+    ///     settings-construction path with TEMP save/resume dirs (the
+    ///     environment's resumeDirectory is injected as the temp dir, so
+    ///     the real ones are untouched). The post-stop assertion proves the
+    ///     directories really flowed through: stop() persisted
+    ///     session-state.dat (name from LibTorrentEngine.sessionStateFileName,
+    ///     the single source of truth, as in the resume scenario) INTO THE
+    ///     TEMP resume dir with size > 0 — a settings-construction that
+    ///     ignored the directories cannot pass. No @MainActor delivery is
+    ///     asserted here, so the DispatchSemaphore bridge is used, as in
+    ///     session/addremove/status.
+    private static func appenvScenario(_ scenario: String) -> Bool {
+        // ---- (1) downloads-dir --------------------------------------------------
+        var downloadsOK = false
+        if let downloads = AppEnvironment.resolveDownloadsDirectory() {
+            downloadsOK = downloads.lastPathComponent == "Downloads"
+            report(scenario, "downloads-dir", passed: downloadsOK,
+                   detail: "lastPathComponent=\(downloads.lastPathComponent) path=\(downloads.path)")
+        } else {
+            report(scenario, "downloads-dir", passed: false,
+                   detail: "FileManager returned no downloadsDirectory URL")
+        }
+
+        // ---- (2) resume-dir -----------------------------------------------------
+        var resumeOK = false
+        do {
+            let resume = try AppEnvironment.resolveResumeDirectory(createIfAbsent: false)
+            resumeOK = resume.lastPathComponent == "LittleTorrent"
+                && resume.path.contains("/Application Support/")
+            report(scenario, "resume-dir", passed: resumeOK,
+                   detail: "path=\(resume.path)")
+        } catch {
+            report(scenario, "resume-dir", passed: false, detail: "error: \(error)")
+        }
+
+        // ---- (3) lifecycle ------------------------------------------------------
+        let tempSave = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-appenv-save-\(UUID().uuidString)", isDirectory: true)
+        let tempResume = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-selftest-appenv-resume-\(UUID().uuidString)", isDirectory: true)
+
+        let env: AppEnvironment
+        do {
+            // Injected resume dir: the environment's settings-construction path
+            // uses it, so the real Application Support directory is never used.
+            env = try AppEnvironment(resumeDirectory: tempResume)
+        } catch {
+            report(scenario, "lifecycle", passed: false,
+                   detail: "AppEnvironment init threw: \(error)")
+            return downloadsOK && resumeOK
+        }
+
+        let lifecycleOK = SyncFlag()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            defer { semaphore.signal() }
+            do {
+                try FileManager.default.createDirectory(at: tempSave, withIntermediateDirectories: true)
+                try await env.startSession(savePath: tempSave)
+                await env.stopSession()
+                // The session ran on the temp dirs: stop() persists session
+                // state into the resume directory it was started with.
+                let stateURL = tempResume.appendingPathComponent(
+                    LibTorrentEngine.sessionStateFileName)
+                let stateData = (try? Data(contentsOf: stateURL)) ?? Data()
+                if stateData.count > 0 {
+                    lifecycleOK.value = true
+                } else {
+                    report(scenario, "lifecycle", passed: false,
+                           detail: "\(LibTorrentEngine.sessionStateFileName) missing or empty "
+                                 + "in \(tempResume.path) — settings did not flow through "
+                                 + "AppEnvironment.makeSettings")
+                }
+            } catch {
+                report(scenario, "lifecycle", passed: false, detail: "error: \(error)")
+            }
+        }
+        semaphore.wait()
+        if lifecycleOK.value {
+            report(scenario, "lifecycle", passed: true,
+                   detail: "start+stop ok via AppEnvironment "
+                         + "(savePath: \(tempSave.path), "
+                         + "resumeDirectory: \(tempResume.path), "
+                         + "session-state bytes>0 in temp resume dir)")
+        }
+
+        return downloadsOK && resumeOK && lifecycleOK.value
     }
 
     // MARK: - Piece 2i scenario helpers
