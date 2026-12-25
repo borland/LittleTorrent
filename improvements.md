@@ -21,9 +21,13 @@ This file is a **checkpoint.** Read it together with `decisions.md`.
 
 ## Improvement and Bug Fixing
 
-The requirements in this file were added by the user. Unlike other parts of the plan we do not decompose them, Rather we will simply launch a subagent to implement each one sequentially. 
+The requirements in this file were added by the user. Unlike other parts of the plan we do not decompose them; we work through them one at a time, sequentially, with this loop per requirement:
 
-New requirements may be added by the user while the subagent is running so when one subagent completes, reload the file to see if it has changed underneath you.
+1. **Implement** — launch an implementation subagent. It verifies its own work (builds, tests, done-criteria checks) as part of executing the requirement; **no separate verification task is launched**.
+2. **Review** — once implementation is done, launch a review subagent to check the code changes and **implement its fixes**.
+3. **Checkpoint** — the orchestrator commits the result to main and marks the requirement done below.
+
+New requirements may be added by the user while a subagent is running, so when one subagent completes, reload this file to see if it has changed underneath you.
 
 When each requirement is completed, mark it done.
 
@@ -42,14 +46,14 @@ When each requirement is completed, mark it done.
 
 ### Requirements (user, 2026-12-26 — verbatim)
 
-These are ground-truth reports from real use of the built app. The decomposition must verify each against the current sources; where the recorded history (e.g. step 3's UI claims) contradicts a user report, **the user report wins** and the contradiction is recorded and corrected at source (the house pattern — corrected rather than worked around).
-
 - "When I close the application's main window, I want downloads to continue in the background. When I click the app icon in the dock re-launch the main window, it should show me the existing state (currently you get a blank window which has lost track of things)"
 
 - "You can't select rows in the list. Allow for multiple selections, and actions that can apply to multiple (e.g. stop/start/pause/remove/remove-with-files) should work for it"
 
-- "What is "Add Order" in the sort order dropdown? It doesn't seem to do anything so we should remove it or give it a more explanatory name"
-
 - "The main list should have column headers, with columns for Name, Status (seeding/active/etc), Progress"
 
+- App state should survive a quit/restart. A partially downloaded torrent should remember it's state (e.g. downloading/seeding/paused) and pick that back up after restart.
+
 - "There should be a "Properties" or "Info" option, via context menu and also a toolbar button. When one torrent is selected, invoking properties should bring up a sub-window which shows information about the download. I want the name, download location, contents (files/names/sizes/etc), and two grids showing the downloaded piece status and piece availability. Downloaded pieces should be green, non-downloaded ones should be white, and add other colors for other statuses if libtorrent has them. If libtorrent gives us availability, then a piece-availability grid would be the second one. If not, drop it"
+
+- "What is "Add Order" in the sort order dropdown? It doesn't seem to do anything so we should remove it or give it a more explanatory name"
