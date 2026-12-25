@@ -1,26 +1,55 @@
-## Step 6 — Improvement and Bug Fixing
+# LittleTorrent
 
-_User-inserted new step (2026-12-26), placed between step 5 (Advanced UI, completed 2026-12-26) and the fast-clean-shutdown step (old step 6, now step 7; renumbering map in `breakdown.md`; recorded in `decisions.md`)._
+LittleTorrent is a native macOS BitTorrent client being built from scratch in **Swift + SwiftUI**. It exists because existing clients fail on two axes: Transmission (ugly UI; hangs 30+ s on quit) and qBittorrent (janky cross-platform Qt UI). The goal is a polished, first-class Mac app with a battle-tested torrent core, running as a **single self-contained in-process app** — no daemons, gone the instant you quit.
 
-Status: **requirements recorded 2026-12-26 — decomposition is the next action.** Step 5 was fully executed and verified 2026-12-26 (5e ✅), so per the just-in-time rule (`breakdown.md`) this step is now eligible for decomposition. Index, status, and the global execution protocol live in `breakdown.md`.
+This file is a **checkpoint.** Read it together with `decisions.md`.
+
+**Decision-tracking rule:** `decisions.md` is the authoritative record. Whenever **the user** makes a decision, append it there with a concise rationale. This plan summarizes state and next steps; `decisions.md` holds the durable log. Do not re-litigate decisions already recorded there.
+
+## Done so far
+
+- Researched core-engine options and chose **libtorrent compiled from source**. Rejected: swift-torrent, libtransmission, write-our-own, Homebrew libtorrent, existing Swift wrappers, Canopy-as-foundation (full rationale in `decisions.md`).
+- Dev environment (Swift + Xcode, macOS arm64) verified working.
+- Investigated **Canopy** → reference only; not a foundation or an app (unlicensed, unproven, Homebrew-dependent, qBittorrent-style UI).
+- Verified **libtorrent does not vendor its own build dependencies.**
+- Cloned **libtorrent RC_2_1** (v2.1.3, commit `f842b09`) into `vendor/libtorrent`.
+- **Resolved the build/vendoring strategy** (verified against source, full rationale in `decisions.md`):
+  - **Crypto = built-in, no OpenSSL vendored.** CommonCrypto SHA-1 on macOS (auto-selected); MSE/PE peer-protocol encryption (the hard requirement) is fully in-tree — RC4 in `src/pe_crypto.cpp` + Boost.Multiprecision DH fallback. Known limitations: no `https://` tracker announces, no BT-over-SSL; BoringSSL can be vendored later as a compile-time switch if ever needed.
+  - **Boost = headers-only** (≥ 1.69: everything libtorrent uses is header-only; CMake links `Boost::headers`). Vendor the `boost/` tree from a pinned official release.
+  - **CMake** builds libtorrent as a **static library** — pinned v4.5.2 tarball fetched by a committed script into gitignored `.cache/` (verified: Xcode 27.2 does *not* ship CMake); tests/examples/tools/python-bindings/webtorrent OFF.
+- **App architecture decided**: Swift UI interacts only through `TorrentEngine` protocol(s) — a swappable engine abstraction (initial: libtorrent + CommonCrypto; future: home-grown or libtorrent+OpenSSL engine; portable shape for a Windows app with a different UI layer). Full rationale in `decisions.md`.
+
+## Improvement and Bug Fixing
+
+The requirements in this file were added by the user. Unlike other parts of the plan we do not decompose them, Rather we will simply launch a subagent to implement each one sequentially. 
+
+New requirements may be added by the user while the subagent is running so when one subagent completes, reload the file to see if it has changed underneath you.
+
+When each requirement is completed, mark it done.
+
+## Notes
+
+**Fixtures (user, 2026-12-24) — public torrents from linuxtracker.org:**
+- **Primary: `alpine-standard-3.24.1-x86_64.iso`** — info-hash `F6A86EEE64D65F3F970F22F64E584DFBF3A76D84`
+    - torrent file: https://linuxtracker.org/torrents/f6a86eee64d65f3f970f22f64e584dfbf3a76d84/download/
+    - magnet: `magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso`
+- **Secondary — only if extra confidence is needed: `debian-13.8.0-arm64-netinst.iso`** — info-hash `44F71FBAAB6C1D4293944613B83E93DA21E7A92E`
+    - torrent file: https://linuxtracker.org/torrents/44f71fbaab6c1d4293944613b83e93da21e7a92e/download/
+    - magnet: `magnet:?xt=urn:btih:44F71FBAAB6C1D4293944613B83E93DA21E7A92E&dn=debian-13.8.0-arm64-netinst.iso`
+
+**Caveat (user): these are real torrents.** Seed/peer availability is **not guaranteed** and download duration is **unknown**. A test that stalls or reports zero peers is not evidence of a bug — assertions must tolerate "no peers yet" and must not require completion within a fixed timeout. Start with alpine; escalate to debian only when more confidence is wanted.
+
 
 ### Requirements (user, 2026-12-26 — verbatim)
 
 These are ground-truth reports from real use of the built app. The decomposition must verify each against the current sources; where the recorded history (e.g. step 3's UI claims) contradicts a user report, **the user report wins** and the contradiction is recorded and corrected at source (the house pattern — corrected rather than worked around).
 
-1. "When I close the application's main window, I want downloads to continue in the background. When I click the app icon in the dock re-launch the main window, it should show me the existing state (currently you get a blank window which has lost track of things)"
-2. "There is no way to remove a torrent from the list. Add an option to remove just the torrent/list-entry, or also remove the torrent plus any files it downloaded"
-3. "What is "Add Order" in the sort order dropdown? It doesn't seem to do anything so we should remove it or give it a more explanatory name"
-4. "There is no way to stop/pause/start a torrent. Add some using a right-click menu"
-5. "You can't select rows in the list. Allow for multiple selections, and actions that can apply to multiple (e.g. stop/start/pause/remove/remove-with-files) should work for it"
-6. "The main list should have column headers, with columns for Name, Status (seeding/active/etc), Progress"
-7. "There should be a "Properties" or "Info" option, via context menu and also a toolbar button. When one torrent is selected, invoking properties should bring up a sub-window which shows information about the download. I want the name, download location, contents (files/names/sizes/etc), and two grids showing the downloaded piece status and piece availability. Downloaded pieces should be green, non-downloaded ones should be white, and add other colors for other statuses if libtorrent has them. If libtorrent gives us availability, then a piece-availability grid would be the second one. If not, drop it"
+- "When I close the application's main window, I want downloads to continue in the background. When I click the app icon in the dock re-launch the main window, it should show me the existing state (currently you get a blank window which has lost track of things)"
 
-### Notes for the decomposition
+- "You can't select rows in the list. Allow for multiple selections, and actions that can apply to multiple (e.g. stop/start/pause/remove/remove-with-files) should work for it"
 
-- Items 2 and 4 contradict step 3's recorded UI claims (start/stop/remove were built in 3c/3d; 3f deferred their interactive verification). **Verify what the current `TorrentListView` actually offers** (context-menu contents, toolbar contents, enablement gating — e.g. `RowPresentation.startEnabled`/`stopEnabled` are false while `state` is nil) and record why the user finds no way: missing, broken, undiscoverable, or disabled-by-gating. Correct the record if step 3's claims were overstated.
-- Item 7 picks up the **per-torrent detail pane** that step 5 deliberately deferred (its largest candidate; `breakdown-5.md`'s "Candidate ideas"): the engine surface exists (`files()`, `filePriorities()`, piece status, `TorrentStatus.savePath`/`name`). **Piece availability is the open question**: verify in the vendored libtorrent source whether per-piece availability is exposed, and whether the FROZEN `Engine/` protocol (`c66f74f`) carries it. Three outcomes: (a) libtorrent has it AND the frozen protocol exposes it → include the availability grid; (b) libtorrent has it but the protocol does not → that is a protocol gap: **flag it for the orchestrator** (a boundary change is orchestrator-approved only — never a unilateral `Engine/` edit) or drop the grid per the user's "if not, drop it"; (c) libtorrent does not expose it → drop the availability grid, keep the piece-status grid. Also verify what granularity the frozen piece-status surface returns (downloaded/not-downloaded only, or richer flags) — "other colors for other statuses if libtorrent has them" depends on that.
-- Items 5 + 6 + 7 interact on the list presentation: SwiftUI `Table` (native column headers + multi-selection + column sorting) vs the current `List` (5c's thin rows, progress bars, drag-and-drop) is a design fork to resolve or flag. Whatever is chosen must preserve the AE `list`/`count` semantics (they read unfiltered `rows`).
-- Item 1 interacts with the shutdown step (now step 7): window close ≠ quit — downloads continue; ⌘Q / AE `quit` must still terminate immediately (hard constraint; step 7 owns quit teardown — this step must not preempt or weaken it). Investigate what closing the window does TODAY (does the app quit? does the session outlive the window? why does a dock re-click show a blank window that "has lost track of things"?).
-- Item 3: the user pre-approved either removing the option or renaming it — recommend one with rationale; flag for the orchestrator (not NEEDS-USER).
-- House constraints that bind this step: `Engine/` frozen at `c66f74f` (any real gap → stop and report); AE surface unchanged unless a fork demands it (flag); `project.yml` no entitlements/sandbox keys; the non-sandboxed posture holds; proved-vs-manual honesty per piece; UserDefaults test-path discipline (ephemeral suites only, never `.standard`).
+- "What is "Add Order" in the sort order dropdown? It doesn't seem to do anything so we should remove it or give it a more explanatory name"
+
+- "The main list should have column headers, with columns for Name, Status (seeding/active/etc), Progress"
+
+- "There should be a "Properties" or "Info" option, via context menu and also a toolbar button. When one torrent is selected, invoking properties should bring up a sub-window which shows information about the download. I want the name, download location, contents (files/names/sizes/etc), and two grids showing the downloaded piece status and piece availability. Downloaded pieces should be green, non-downloaded ones should be white, and add other colors for other statuses if libtorrent has them. If libtorrent gives us availability, then a piece-availability grid would be the second one. If not, drop it"
