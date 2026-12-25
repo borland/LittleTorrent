@@ -9,10 +9,12 @@ import Foundation
 // GUI path. The piece 1i smoke-test version print is retired (2c): the GUI
 // path prints NOTHING — do not re-add prints.
 //
-// GUI path (3e): WindowGroup shows TorrentListContainerView, which is the
-// composition root — it starts the engine async (never blocking the main
-// thread), calls the view model's attach() after the engine is running, and
-// then shows the torrent list. See TorrentListView.swift.
+// GUI path (3e, composition moved in improvement 1): WindowGroup shows
+// TorrentListContainerView, a thin observer of AppSessionHolder.shared —
+// the process-wide owner of the composition root's bootstrapped state
+// (engine session + view model). Closing the main window keeps the app
+// alive with its downloads running; reopening re-shows the existing state.
+// See AppSessionHolder.swift / TorrentListView.swift.
 @main
 struct LittleTorrentApp: App {
     // Piece 4c: the scripting Apple-event registration trigger. The

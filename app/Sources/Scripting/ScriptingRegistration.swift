@@ -4,7 +4,7 @@
 // NSObject — NSAppleEventManager messages handlers through the ObjC runtime
 // and the SwiftUI App struct is not messageable — but it needs a live
 // TorrentListViewModel, which only exists after the composition root's
-// async bootstrap (TorrentListContainerView.bootstrap). Registration and
+// async bootstrap (AppSessionHolder.bootstrap). Registration and
 // handler availability are therefore two distinct moments:
 //
 //  1. App launch, GUI path: `ScriptingAppDelegate` — owned through

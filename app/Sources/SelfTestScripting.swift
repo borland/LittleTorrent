@@ -482,7 +482,7 @@ extension SelfTest {
     ///  1. `bootstrap-list-empty` — the GUI bootstrap sequence (spec part 1:
     ///     AppEnvironment(resumeDirectory:) -> startSession -> view model ->
     ///     attach() AFTER start -> startPolling(), the exact sequence
-    ///     TorrentListContainerView.bootstrap performs — 3e :70-74, first
+    ///     AppSessionHolder.bootstrap performs — 3e :70-74, first
     ///     scenario ever to exercise it, B7) with temp dirs only; then AE
     ///     `list` decodes to the empty list and AE `count` to 0 (spec parts
     ///     1+2: real Foundation synthesis — listDescriptor/param descriptors
@@ -571,7 +571,7 @@ extension SelfTest {
                 try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
                 // ---- (1) GUI bootstrap sequence, headlessly (spec part 1) ----
-                // The exact sequence TorrentListContainerView.bootstrap
+                // The exact sequence AppSessionHolder.bootstrap
                 // performs (3e :70-74): composition root -> start session ->
                 // view model -> attach() AFTER start (3b) -> startPolling().
                 // Temp dirs only — the real Application Support directory is

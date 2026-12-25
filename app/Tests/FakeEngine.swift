@@ -134,9 +134,11 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
 // MARK: - FakeEngine
 
 /// A `TorrentEngine` double: an in-memory session of `FakeTorrent`s,
-/// injectable add/remove errors, and recorded add/remove traffic. Session
-/// lifecycle and the global-limit/persistence surface are inert (the view
-/// model and executor never touch them).
+/// injectable add/remove errors, recorded add/remove traffic, and recorded
+/// start/stop counts (improvement 1: AppSessionHolderTests proves the
+/// composition-root bootstrap runs the session start AT MOST ONCE). The
+/// global-limit/persistence surface is inert (the view model and executor
+/// never touch it).
 final class FakeEngine: TorrentEngine, @unchecked Sendable {
 
     let engineInfo = EngineInfo(engineID: "fake-engine", versionString: "0.0.0")
@@ -151,6 +153,23 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     private var storedAddedLinks: [String] = []
     private var storedAddedSavePaths: [URL] = []
     private var storedRemovals: [(TorrentID, Bool)] = []
+    private var storedStartCount = 0
+    private var storedStopCount = 0
+
+    // MARK: Lifecycle recording (improvement 1)
+
+    /// How many times `start(settings:)` was called — the composition-root
+    /// idempotency proof (bootstrap at most once process-wide).
+    var startCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return storedStartCount
+    }
+
+    /// How many times `stop()` was called.
+    var stopCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return storedStopCount
+    }
 
     // MARK: Test control surface
 
@@ -206,8 +225,12 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
 
     // MARK: TorrentEngine protocol
 
-    func start(settings: SessionSettings) async throws {}
-    func stop() async {}
+    func start(settings: SessionSettings) async throws {
+        lock.lock(); storedStartCount += 1; lock.unlock()
+    }
+    func stop() async {
+        lock.lock(); storedStopCount += 1; lock.unlock()
+    }
     func setEventHandler(_ handler: EngineEventHandler?) async {}
 
     func addTorrent(data: Data, options: TorrentAddOptions) async throws -> TorrentID {

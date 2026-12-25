@@ -35,17 +35,21 @@ struct AppEnvironment {
     /// The engine instance — consumed downstream as `any TorrentEngine`.
     let engine: any TorrentEngine
 
-    /// - Parameter resumeDirectory: override for where session state
-    ///   persists (selftests inject temp dirs). `nil` resolves the app's
-    ///   real Application Support location and creates it if absent.
-    init(resumeDirectory: URL? = nil) throws {
+    /// - Parameters:
+    ///   - resumeDirectory: override for where session state persists
+    ///     (selftests inject temp dirs). `nil` resolves the app's real
+    ///     Application Support location and creates it if absent.
+    ///   - engine: injection point for tests (AppSessionHolderTests drives
+    ///     the composition root against FakeEngine). `nil` — the production
+    ///     path — constructs the sanctioned Swift engine.
+    init(resumeDirectory: URL? = nil, engine: (any TorrentEngine)? = nil) throws {
         downloadDirectory = AppEnvironment.resolveDownloadsDirectory()
         if let resumeDirectory {
             self.resumeDirectory = resumeDirectory
         } else {
             self.resumeDirectory = try AppEnvironment.resolveResumeDirectory()
         }
-        engine = LibTorrentEngine()
+        self.engine = engine ?? LibTorrentEngine()
     }
 
     /// The user's Downloads directory, or `nil` if unresolvable (reported,

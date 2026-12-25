@@ -46,7 +46,8 @@ When each requirement is completed, mark it done.
 
 ### Requirements (user, 2026-12-26 — verbatim)
 
-- "When I close the application's main window, I want downloads to continue in the background. When I click the app icon in the dock re-launch the main window, it should show me the existing state (currently you get a blank window which has lost track of things)"
+- ✅ **DONE 2026-12-26** — "When I close the application's main window, I want downloads to continue in the background. When I click the app icon in the dock re-launch the main window, it should show me the existing state (currently you get a blank window which has lost track of things)"
+    - Root cause: window-scoped composition — the view held the view model in `@State` and bootstrapped a fresh engine per window appearance. Fixed at source: process-wide `AppSessionHolder` singleton (house pattern, cf. `ScriptingAEForwarder.shared`); the view is a thin observer. 5 new XCTest cases; build + 83 XCTest + 15/15 selftest green; `Engine/` freeze intact.
 
 - "You can't select rows in the list. Allow for multiple selections, and actions that can apply to multiple (e.g. stop/start/pause/remove/remove-with-files) should work for it"
 

@@ -365,10 +365,12 @@ enum PreferencesHolder {
     static let shared: (model: PreferencesModel, store: PreferencesStore)? = makeShared()
 
     /// The ephemeral suite the test path's holder uses — NEVER
-    /// `.standard` (F12). Nothing writes to it during tests (the bootstrap
-    /// only loads; no test drives the bootstrap's view model or the
-    /// settings window), so no plist residue is expected; the guard test
-    /// removes the domain + plist after probing it.
+    /// `.standard` (F12). Nothing writes to it during tests: the bootstrap
+    /// only loads, and the AppSessionHolder tests drive the bootstrapped
+    /// view model READ-ONLY against the ephemeral suite (adds, identity
+    /// checks — never a filter/sort setter that would write through); no
+    /// test drives the settings window, so no plist residue is expected;
+    /// the guard test removes the domain + plist after probing it.
     static let testSuiteName = "com.littorrent.LittleTorrent.PreferencesHolder.XCTest"
 
     /// True on any test path (see the type's doc). THREE independent

@@ -1,0 +1,165 @@
+import XCTest
+@testable import LittleTorrent
+
+// Improvement 1 XCTest surface: the process-wide app session — the blank-
+// window fix's pure-logic core. `AppSessionHolder` owns the composition
+// root's bootstrapped state OUTSIDE any window, and `startBootstrapIfNeeded`
+// must be idempotent: the first caller runs the bootstrap (starting the
+// session EXACTLY ONCE), every later caller (a second window, a dock-icon
+// reopen after the last window closed) joins the same task and observes the
+// SAME published state.
+//
+// These tests drive the holder against FakeEngine over an injected
+// environment factory (AppEnvironment's `engine:` injection point) — no
+// libtorrent, no bridge, no window. The window-lifecycle behavior itself
+// (close → app alive → reopen → state intact) is verified interactively
+// (osascript); what is pinned HERE is the logic that makes it work:
+//
+//  - testBootstrapStartsTheSessionExactlyOnceAcrossCalls — the idempotency
+//    (the pre-fix bug: every new window bootstrapped a FRESH session).
+//  - testReopenedWindowObservesTheSameModelWithItsRows — the reopen shows
+//    the EXISTING state: the same view model instance, rows intact.
+//  - testBootstrapFailurePublishesErrorAndKeepsViewModelNil — the failure
+//    path is text, never a crash, and shows no list.
+//  - testFailedBootstrapIsRetryableByALaterWindow — the pre-fix
+//    per-window-retry semantics survive the move to the singleton.
+//  - testScriptingInstallerReceivesTheBootstrappedModelExactlyOnce — the
+//    piece 4c handoff happens once, with the live model.
+
+final class AppSessionHolderTests: XCTestCase {
+
+    private var tempResumeDir: URL!
+
+    override func setUpWithError() throws {
+        tempResumeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lt-xctest-appsession-\(UUID().uuidString)",
+                                   isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tempResumeDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: tempResumeDir)
+    }
+
+    /// An environment factory over the given engine and the test's temp
+    /// resume directory — never the real Application Support location.
+    private func factory(engine: FakeEngine) -> @MainActor () throws -> AppEnvironment {
+        { try AppEnvironment(resumeDirectory: self.tempResumeDir, engine: engine) }
+    }
+
+    // MARK: Idempotency
+
+    func testBootstrapStartsTheSessionExactlyOnceAcrossCalls() async throws {
+        let engine = FakeEngine()
+        let holder = await AppSessionHolder(
+            environmentFactory: factory(engine: engine),
+            scriptingInstaller: { _ in })
+
+        await holder.startBootstrapIfNeeded()
+        await holder.startBootstrapIfNeeded()
+        await holder.startBootstrapIfNeeded()
+
+        let state = await MainActor.run { (viewModel: holder.viewModel, startupError: holder.startupError) }
+        XCTAssertEqual(engine.startCount, 1,
+                       "bootstrap must start the session AT MOST ONCE — the "
+                       + "pre-fix bug re-bootstrapped a fresh session per window")
+        XCTAssertNil(state.startupError)
+        XCTAssertNotNil(state.viewModel, "a successful bootstrap publishes the view model")
+    }
+
+    func testReopenedWindowObservesTheSameModelWithItsRows() async throws {
+        // The blank-window scenario, at the logic layer: a "window"
+        // bootstraps and adds a torrent; closing the window and reopening
+        // (a later startBootstrapIfNeeded call) must observe the SAME view
+        // model instance with its rows intact — never a fresh, blank one.
+        let engine = FakeEngine()
+        let holder = await AppSessionHolder(
+            environmentFactory: factory(engine: engine),
+            scriptingInstaller: { _ in })
+
+        await holder.startBootstrapIfNeeded()
+        let firstModel = await MainActor.run { holder.viewModel }
+        let first = try XCTUnwrap(firstModel, "first bootstrap must publish a view model")
+
+        _ = try await first.add(torrentData: Data("not-a-real-torrent-but-fake-accepts".utf8))
+        let rowsBefore = await MainActor.run { first.rows.count }
+        XCTAssertEqual(rowsBefore, 1)
+
+        // "Reopen": joins the completed bootstrap instead of re-running it.
+        await holder.startBootstrapIfNeeded()
+        let secondModel = await MainActor.run { holder.viewModel }
+        let second = try XCTUnwrap(secondModel, "the reopened window must still see a view model")
+
+        XCTAssertTrue(first === second,
+                      "reopen must observe the SAME view model — a fresh one is the blank window")
+        let rowsAfter = await MainActor.run { second.rows.count }
+        XCTAssertEqual(rowsAfter, 1, "the existing torrent state must survive the reopen")
+        XCTAssertEqual(engine.startCount, 1, "reopen must not start a second session")
+    }
+
+    // MARK: Failure path
+
+    func testBootstrapFailurePublishesErrorAndKeepsViewModelNil() async throws {
+        struct Boom: Error {}
+        let holder = await AppSessionHolder(
+            environmentFactory: { throw Boom() },
+            scriptingInstaller: { _ in })
+
+        await holder.startBootstrapIfNeeded()
+
+        let state = await MainActor.run { (viewModel: holder.viewModel, startupError: holder.startupError) }
+        XCTAssertNil(state.viewModel, "a failed bootstrap publishes no view model")
+        let error = try XCTUnwrap(state.startupError,
+                                  "a failed bootstrap must publish the error as text (never a crash)")
+        XCTAssertTrue(error.contains("Could not start the torrent session"),
+                      "unexpected error text: \(error)")
+    }
+
+    func testFailedBootstrapIsRetryableByALaterWindow() async throws {
+        // The pre-fix semantics the singleton must preserve: every NEW
+        // window ran its own bootstrap, so a failure was retryable by the
+        // next window. The reset-on-failure in bootstrap()'s catch keeps
+        // that behavior.
+        let engine = FakeEngine()
+        var attempts = 0
+        let holder = await AppSessionHolder(
+            environmentFactory: {
+                attempts += 1
+                if attempts == 1 { throw FakeEngineError.addRejected }
+                return try AppEnvironment(resumeDirectory: self.tempResumeDir, engine: engine)
+            },
+            scriptingInstaller: { _ in })
+
+        await holder.startBootstrapIfNeeded()
+        let failed = await MainActor.run { (viewModel: holder.viewModel, startupError: holder.startupError) }
+        XCTAssertNil(failed.viewModel)
+        XCTAssertNotNil(failed.startupError)
+
+        // A later window retries and succeeds — with the SAME engine, so
+        // the session start still happens exactly once overall.
+        await holder.startBootstrapIfNeeded()
+        let retried = await MainActor.run { (viewModel: holder.viewModel, startupError: holder.startupError) }
+        XCTAssertNotNil(retried.viewModel, "a retry after failure must publish the view model")
+        XCTAssertEqual(engine.startCount, 1, "the retry starts the session exactly once")
+    }
+
+    // MARK: Scripting handoff (piece 4c)
+
+    func testScriptingInstallerReceivesTheBootstrappedModelExactlyOnce() async throws {
+        let engine = FakeEngine()
+        var installed: [TorrentListViewModel] = []
+        let holder = await AppSessionHolder(
+            environmentFactory: factory(engine: engine),
+            scriptingInstaller: { model in installed.append(model) })
+
+        await holder.startBootstrapIfNeeded()
+        await holder.startBootstrapIfNeeded()
+
+        let installedModel = await MainActor.run { holder.viewModel }
+        let model = try XCTUnwrap(installedModel)
+        XCTAssertEqual(installed.count, 1,
+                       "the AE handler handoff must happen once, with the live model")
+        XCTAssertTrue(installed.first === model)
+    }
+}

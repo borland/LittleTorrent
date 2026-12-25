@@ -1,0 +1,172 @@
+// LittleTorrent — app layer: the process-wide app session (improvement 1).
+//
+// WHY THIS FILE EXISTS (the blank-window fix). The composition root used to
+// live INSIDE the window: `TorrentListContainerView` held the view model in
+// `@State` and ran `bootstrap()` from its `.task`. `@State` is window-
+// scoped — closing the main window destroyed it, and re-activating the app
+// (dock icon) built a NEW window whose `.task` bootstrapped a FRESH
+// `AppEnvironment` (a second `LibTorrentEngine`, a second empty view model)
+// and re-pointed the scripting AE handler at it. The reopened window was
+// therefore blank: it had lost track of the session that was still running.
+//
+// The correction follows the two existing single-instance precedents —
+// `ScriptingAEForwarder.shared` (4c) and `PreferencesHolder` (5d, F7: "a
+// static holder created on first use, retained for the process lifetime"):
+// the bootstrapped app state (engine session + view model) lives HERE, in a
+// process-wide singleton, and the window view becomes a thin observer that
+// calls `startBootstrapIfNeeded()`. Closing the window now tears down only
+// the view: the singleton retains the view model (and through it the
+// engine), so downloads keep running; reopening the window re-observes the
+// SAME state — torrents, progress, filter/sort — instead of bootstrapping
+// again. Bootstrap is idempotent: the first caller runs it, every later
+// caller (a second window, a dock-icon reopen) joins the same task and
+// observes the published state.
+
+import Foundation
+
+/// The process-wide owner of the app's bootstrapped session state: the
+/// view model (and through it the engine session), plus the bootstrap
+/// outcome (success or the startup error to show).
+///
+/// `@MainActor` throughout — bootstrap, the view model it creates, and the
+/// published state are all main-actor (the engine event handler is a
+/// @MainActor closure; the view model is @MainActor).
+@MainActor
+final class AppSessionHolder: ObservableObject {
+
+    /// The single instance the GUI binds to — created on first use, retained
+    /// for the process lifetime (the F7 precedent).
+    static let shared = AppSessionHolder()
+
+    /// The view model, non-nil once bootstrap has succeeded. Published so
+    /// every open window re-renders when bootstrap completes (a window that
+    /// opens while bootstrap is still running shows "Starting…" until then).
+    @Published private(set) var viewModel: TorrentListViewModel?
+
+    /// Non-nil when bootstrapping failed; the window shows it instead of the
+    /// list. Never a crash.
+    @Published private(set) var startupError: String?
+
+    /// The composition root factory. Injected for tests (a FakeEngine over
+    /// a temp resume directory); production uses the real one.
+    private let environmentFactory: @MainActor () throws -> AppEnvironment
+
+    /// Hands the bootstrapped view model to the scripting AE forwarder.
+    /// Injected for tests (a recording closure); production installs the
+    /// real handler (piece 4c).
+    private let scriptingInstaller: @MainActor (TorrentListViewModel) -> Void
+
+    /// The in-flight (or completed) bootstrap task, or nil when bootstrap
+    /// has not been started (or failed and may be retried by a new window —
+    /// the per-window-retry semantics the pre-fix code had, since every new
+    /// window ran its own bootstrap).
+    private var bootstrapTask: Task<Void, Never>?
+
+    init(
+        environmentFactory: @escaping @MainActor () throws -> AppEnvironment = {
+            try AppEnvironment()
+        },
+        scriptingInstaller: @escaping @MainActor (TorrentListViewModel) -> Void = { model in
+            // Piece 4c: hand the live view model to the scripting AE
+            // handler. The forwarder registered at app launch (see
+            // Scripting/ScriptingRegistration.swift) routes events here
+            // from now on; before this line it answers "still starting up".
+            ScriptingAEForwarder.shared.installHandler(
+                ScriptingEventHandler(commands: ScriptingCommands(viewModel: model)))
+        }
+    ) {
+        self.environmentFactory = environmentFactory
+        self.scriptingInstaller = scriptingInstaller
+    }
+
+    /// Runs the composition-root bootstrap AT MOST ONCE per success. The
+    /// first caller starts it and awaits it; every later caller (a second
+    /// window via ⌘N, a dock-icon reopen after the last window closed)
+    /// joins the SAME task and returns as soon as it completes — the
+    /// published `viewModel`/`startupError` tell the windows what to show.
+    ///
+    /// If a previous attempt FAILED (`bootstrapTask` reset to nil in the
+    /// catch), a new caller retries — matching the pre-fix behavior where
+    /// every new window ran its own bootstrap.
+    func startBootstrapIfNeeded() async {
+        if bootstrapTask == nil {
+            // Clear the stale error BEFORE creating the task: a reopened
+            // window (retry after a failure) would otherwise render the
+            // previous attempt's error text until the new task's first
+            // line runs.
+            startupError = nil
+            bootstrapTask = Task { await bootstrap() }
+        }
+        await bootstrapTask?.value
+    }
+
+    /// Composition root (decision 5/6, moved here from the container view's
+    /// `@State`-scoped bootstrap — see the file header): resolves the
+    /// directories through `AppEnvironment` (GUI path: default resume
+    /// directory, created if absent), starts the engine ASYNC, then creates
+    /// the view model with the engine (as `any TorrentEngine`), the shared
+    /// preferences' save-path provider, and the loaded filter/sort state
+    /// (piece 5d).
+    ///
+    /// 🔴 `attach()` is called AFTER `engine.start` — it is the explicit
+    /// async wiring of the @MainActor event handler (3b); without it the
+    /// GUI's wake-up refreshes never happen.
+    private func bootstrap() async {
+        startupError = nil
+        do {
+            let environment = try environmentFactory()
+            // The SESSION-level default save path (start-time settings):
+            // Downloads, nil-safe with the home-dir fallback (F9). Every
+            // add path passes an EXPLICIT per-add savePath — the provider
+            // below (AE/scripting adds) or the GUI add rule's panel/
+            // preference read (guiSaveFolder) — so this session-level
+            // default is never the deciding value; it keeps the start
+            // honest if a future path ever omits the option.
+            let savePath = environment.downloadDirectory
+                ?? FileManager.default.homeDirectoryForCurrentUser
+            try await environment.startSession(savePath: savePath)
+
+            // Piece 5d: composition wiring (F5). The single instance
+            // (PreferencesHolder — the settings scene, this bootstrap, and
+            // guiSaveFolder all share it) is the preferences source of
+            // truth: load AppPreferences through its store, inject the
+            // save-path provider that reads the shared model's LIVE
+            // saveLocation at add time (never cached — 5b's provider
+            // liveness), seed the view model's filter/sort state from the
+            // loaded preferences, and inject the store so the 5c setters
+            // write through (persisted changes, not publish-only).
+            //
+            // The holder is nil only on the test path when the ephemeral
+            // suite could not be created (PreferencesHolder's doc) —
+            // effectively unreachable; the F9-default fallback below keeps
+            // the wiring total and never fires in production.
+            let holder = PreferencesHolder.shared
+            let loaded = holder?.store.load() ?? AppPreferences()
+            let model = TorrentListViewModel(
+                engine: environment.engine,
+                savePathProvider: {
+                    // Ask-each-time resolves HERE to the Downloads no-panel
+                    // fallback — the AE/panel-less add path ONLY
+                    // (resolution 3: a synchronous AE handler must never
+                    // present a modal panel). The GUI's ask flow goes
+                    // through 5c's panel + explicit override
+                    // (guiSaveFolder), never through this provider.
+                    holder?.model.preferences.saveLocation.resolvedDefaultSavePath()
+                        ?? AppPreferences.defaultSaveLocation.resolvedDefaultSavePath()
+                },
+                preferences: loaded,
+                preferencesStore: holder?.store)
+            await model.attach()
+            model.startPolling()
+            viewModel = model
+            scriptingInstaller(model)
+        } catch {
+            // A failure is shown as text, never a crash — and the task slot
+            // is cleared so a LATER window can retry (the pre-fix
+            // per-window-retry semantics).
+            bootstrapTask = nil
+            startupError =
+                "Could not start the torrent session: \(error.localizedDescription)"
+        }
+    }
+}

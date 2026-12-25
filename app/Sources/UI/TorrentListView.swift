@@ -25,27 +25,35 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - GUI entry / composition root
+// MARK: - GUI entry
 
-/// GUI entry point: bootstraps the composition root and shows the torrent
-/// list once the engine is running.
+/// GUI entry point: a THIN observer of the process-wide app session
+/// (`AppSessionHolder.shared` — improvement 1). The composition root's
+/// bootstrap lives in the holder, NOT in this view: `@State` is window-
+/// scoped, so the pre-fix version lost the view model (and re-bootstrapped
+/// a fresh, blank session) whenever the main window was closed and reopened
+/// from the dock. Now the window only observes the holder's published state
+/// and asks for bootstrap at most once (`startBootstrapIfNeeded`):
 ///
-/// Bootstrapping is async (`.task` → `bootstrap()`): the session start never
-/// blocks the main thread. While bootstrapping a plain text placeholder is
-/// shown — it deliberately stays plain text (piece 5c's progress bars are
-/// per-row download indicators, not a startup one). A
-/// bootstrap failure is shown as text, never a crash.
+///  - Closing the main window tears down only the view — the holder retains
+///    the view model and the running engine, so downloads continue.
+///  - Re-opening the window (dock icon / ⌘N) re-observes the SAME state —
+///    torrents, progress, filter/sort — because bootstrap is idempotent.
+///
+/// While bootstrapping a plain text placeholder is shown — it deliberately
+/// stays plain text (piece 5c's progress bars are per-row download
+/// indicators, not a startup one). A bootstrap failure is shown as text,
+/// never a crash.
 struct TorrentListContainerView: View {
-    /// The view model, created once the engine is running.
-    @State private var viewModel: TorrentListViewModel?
-    /// Non-nil when bootstrapping failed; shown instead of the list.
-    @State private var startupError: String?
+    /// The process-wide session state (view model / startup error) this
+    /// window renders.
+    @ObservedObject private var session = AppSessionHolder.shared
 
     var body: some View {
         Group {
-            if let viewModel {
+            if let viewModel = session.viewModel {
                 TorrentListView(viewModel: viewModel)
-            } else if let startupError {
+            } else if let startupError = session.startupError {
                 Text(startupError)
                     .padding()
             } else {
@@ -53,76 +61,10 @@ struct TorrentListContainerView: View {
             }
         }
         .frame(minWidth: 480, minHeight: 320)
-        .task { await bootstrap() }
-    }
-
-    /// Composition root (decision 5/6): resolves the directories through
-    /// `AppEnvironment` (GUI path: default resume directory, created if
-    /// absent), starts the engine ASYNC, then creates the view model with
-    /// the engine (as `any TorrentEngine`), the shared preferences'
-    /// save-path provider, and the loaded filter/sort state (piece 5d).
-    ///
-    /// 🔴 `attach()` is called AFTER `engine.start` — it is the explicit
-    /// async wiring of the @MainActor event handler (3b); without it the
-    /// GUI's wake-up refreshes never happen.
-    @MainActor
-    private func bootstrap() async {
-        do {
-            let environment = try AppEnvironment()
-            // The SESSION-level default save path (start-time settings):
-            // Downloads, nil-safe with the home-dir fallback (F9). Every
-            // add path passes an EXPLICIT per-add savePath — the provider
-            // below (AE/scripting adds) or the GUI add rule's panel/
-            // preference read (guiSaveFolder) — so this session-level
-            // default is never the deciding value; it keeps the start
-            // honest if a future path ever omits the option.
-            let savePath = environment.downloadDirectory
-                ?? FileManager.default.homeDirectoryForCurrentUser
-            try await environment.startSession(savePath: savePath)
-
-            // Piece 5d: composition wiring (F5). The single instance
-            // (PreferencesHolder — the settings scene, this bootstrap, and
-            // guiSaveFolder all share it) is the preferences source of
-            // truth: load AppPreferences through its store, inject the
-            // save-path provider that reads the shared model's LIVE
-            // saveLocation at add time (never cached — 5b's provider
-            // liveness), seed the view model's filter/sort state from the
-            // loaded preferences, and inject the store so the 5c setters
-            // write through (persisted changes, not publish-only).
-            //
-            // The holder is nil only on the test path when the ephemeral
-            // suite could not be created (PreferencesHolder's doc) —
-            // effectively unreachable; the F9-default fallback below keeps
-            // the wiring total and never fires in production.
-            let holder = PreferencesHolder.shared
-            let loaded = holder?.store.load() ?? AppPreferences()
-            let model = TorrentListViewModel(
-                engine: environment.engine,
-                savePathProvider: {
-                    // Ask-each-time resolves HERE to the Downloads no-panel
-                    // fallback — the AE/panel-less add path ONLY
-                    // (resolution 3: a synchronous AE handler must never
-                    // present a modal panel). The GUI's ask flow goes
-                    // through 5c's panel + explicit override
-                    // (guiSaveFolder), never through this provider.
-                    holder?.model.preferences.saveLocation.resolvedDefaultSavePath()
-                        ?? AppPreferences.defaultSaveLocation.resolvedDefaultSavePath()
-                },
-                preferences: loaded,
-                preferencesStore: holder?.store)
-            await model.attach()
-            model.startPolling()
-            viewModel = model
-            // Piece 4c: hand the live view model to the scripting AE
-            // handler. The forwarder registered at app launch (see
-            // Scripting/ScriptingRegistration.swift) routes events here
-            // from now on; before this line it answers "still starting up".
-            ScriptingAEForwarder.shared.installHandler(
-                ScriptingEventHandler(commands: ScriptingCommands(viewModel: model)))
-        } catch {
-            startupError =
-                "Could not start the torrent session: \(error.localizedDescription)"
-        }
+        // Bootstrap at most once process-wide; a reopened window joins the
+        // in-flight (or already completed) bootstrap instead of starting a
+        // second session. The session start never blocks the main thread.
+        .task { await AppSessionHolder.shared.startBootstrapIfNeeded() }
     }
 }
 
