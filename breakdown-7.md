@@ -1,14 +1,9 @@
-## Step 7 — Real-torrent testing
+## Step 7 — Fast, clean shutdown
 
-_Was **step 5** before the 2026-12-24 renumbering (map in `breakdown.md`; recorded in `decisions.md`)._
+_Was **step 4** before the 2026-12-24 renumbering, **step 6** before the 2026-12-26 renumbering (maps in `breakdown.md`; recorded in `decisions.md`)._
 
-Status: **awaiting decomposition** — per the just-in-time rule (`breakdown.md`), decomposed only after step 6 is fully executed and verified.
+Status: **awaiting decomposition** — per the just-in-time rule (`breakdown.md`), decomposed only after the previous step is fully executed and verified.
 
 _Pending decomposition._
 
-**Test fixtures (linuxtracker.org) are recorded in `plan.md`** — "Next steps" item 7: the alpine ISO (primary) and debian ISO (secondary), with info-hashes, download URLs, magnets, and the real-torrent caveat (seed/peer availability is **not guaranteed**; assertions must tolerate "no peers yet" and must not require completion within a fixed timeout). `plan.md` deliberately stays the home of the fixtures — it is the cross-session checkpoint — and this file points at them rather than duplicating.
-
-Also relevant to the decomposition:
-
-- Step 2's selftests are **network-independent by design** and must stay that way (`breakdown-2.md`, cross-step assumptions); the alpine/debian fixtures are exercised **for real here**, whereas step 2 used the alpine magnet only as a *magnet-add* smoke.
-- This step must confirm whether linuxtracker's announce URLs are `http://` (compatible with built-in crypto) or `https://` (would not work — see the crypto limitation in `plan.md` / `decisions.md`).
+**Note for the decomposition:** step 5 (Advanced UI, `breakdown-5.md`) introduces persisted state — save-location preferences (possibly "ask each time") and resume/fastresume data — that must **flush before the app exits**, or the "gone the instant you quit" requirement will fight persistence (fork 2, recorded in `breakdown-5.md`). Step 4's AppleScript handlers may also be able to quit or stop the app (`breakdown-4.md`) — teardown must remain clean and prompt on that path too. Step 2's note on `LTSession` `-stop` still applies: it is correct-but-simple for the no-torrents case and this step may rewrite teardown (`breakdown-2.md`, piece 2d).
