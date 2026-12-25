@@ -35,6 +35,11 @@
 // dispatches without a registered handler. See the
 // `ScriptingAEDispatchHeal` section below for the defect, the mechanism,
 // and the evidence.
+//
+// The same delegate method installs the standard-suite handlers
+// (improvement req 4) — core/'cnte' (count windows) and core/'clos'
+// (close window N) — which live in ScriptingStandardAEHandler.swift with
+// their own wire-format and semantics documentation.
 
 import AppKit
 import Foundation
@@ -136,13 +141,22 @@ final class ScriptingAEForwarder: NSObject {
 /// THE DEFECT (improvements.md req 3, reproduced deterministically on
 /// macOS 27.3 / 26C62): sending any standard-suite command the app does
 /// not register a handler for — `close window 1` (core/'clos'),
-/// `count windows` (core/'cnte'), `get URL` (GURL/'gurl'), `activate`
-/// (aevt/'acrt') — PERMANENTLY degrades the custom surface: every later
+/// `count windows` (core/'cnte'), `get URL` (GURL/'gurl'), or a
+/// LaunchServices aevt (aevt/'rapp' reopen, delivered by `open -a` on a
+/// running app) — PERMANENTLY degrades the custom surface: every later
 /// 'LTor' command stops reaching the registered forwarder (the handler is
 /// never invoked) and the sender gets an immediate empty reply, which
 /// AppleScript renders as `missing value`. The app itself stays healthy —
 /// natively-handled events (aevt/'quit') keep working — and only a process
 /// restart restored the surface before this fix.
+///
+/// (Req 4 review correction, dispatch-breakpoint verified: an earlier
+/// revision of this comment listed `activate` (aevt/'acrt') among the
+/// fall-throughs; `activate` sends NO Apple event at all in any app state
+/// — frontmost, background, zero-window — so it cannot fall through. The
+/// aevt-family events that genuinely arrive are LaunchServices' own,
+/// e.g. 'rapp'. The heal covers every unregistered dispatch identically
+/// either way.)
 ///
 /// THE MECHANISM (established empirically; the corrupted state is private
 /// to the framework and not observable from app code — `NSAppleEventManager`
@@ -293,8 +307,10 @@ final class ScriptingAEDispatchHeal: NSObject {
 /// Owns nothing itself — its single job is to fire registration once the
 /// app has launched in GUI mode (piece 4c), and to install the dispatch
 /// heal beside it (improvement req 3 — the registration it fires must
-/// survive fall-through Apple events). Owned by the App struct through
-/// @NSApplicationDelegateAdaptor, so its lifetime matches the app's.
+/// survive fall-through Apple events) and the standard-suite handlers
+/// beside those (improvement req 4 — ScriptingStandardAEHandler.swift).
+/// Owned by the App struct through @NSApplicationDelegateAdaptor, so its
+/// lifetime matches the app's.
 ///
 /// GUI path only: the LT_SELFTEST dispatch in LittleTorrentApp.init exits
 /// the process during init (SelfTest.run returns Never), before launch
@@ -309,5 +325,10 @@ final class ScriptingAppDelegate: NSObject, NSApplicationDelegate {
         }
         ScriptingAEForwarder.shared.registerWithAppleEventManager()
         ScriptingAEDispatchHeal.installDispatchHeal()
+        // Improvement req 4: the standard-suite handlers (core/'cnte',
+        // core/'clos') register as a third, independent layer — Carbon
+        // AEInstallEventHandler, beside the two NSAppleEventManager-layer
+        // registrations above. See ScriptingStandardAEHandler.swift.
+        ScriptingStandardAEHandler.install()
     }
 }
