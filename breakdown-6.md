@@ -1,26 +1,9 @@
-## Step 6 — Improvement and Bug Fixing
+## Step 6 — Fast, clean shutdown
 
-_User-inserted new step (2026-12-26), placed between step 5 (Advanced UI, completed 2026-12-26) and the fast-clean-shutdown step (old step 6, now step 7; renumbering map in `breakdown.md`; recorded in `decisions.md`)._
+_Was **step 4** before the 2026-12-24 renumbering (map in `breakdown.md`; recorded in `decisions.md`)._
 
-Status: **requirements recorded 2026-12-26 — decomposition is the next action.** Step 5 was fully executed and verified 2026-12-26 (5e ✅), so per the just-in-time rule (`breakdown.md`) this step is now eligible for decomposition. Index, status, and the global execution protocol live in `breakdown.md`.
+Status: **awaiting decomposition** — per the just-in-time rule (`breakdown.md`), decomposed only after step 5 is fully executed and verified.
 
-### Requirements (user, 2026-12-26 — verbatim)
+_Pending decomposition._
 
-These are ground-truth reports from real use of the built app. The decomposition must verify each against the current sources; where the recorded history (e.g. step 3's UI claims) contradicts a user report, **the user report wins** and the contradiction is recorded and corrected at source (the house pattern — corrected rather than worked around).
-
-1. "When I close the application's main window, I want downloads to continue in the background. When I click the app icon in the dock re-launch the main window, it should show me the existing state (currently you get a blank window which has lost track of things)"
-2. "There is no way to remove a torrent from the list. Add an option to remove just the torrent/list-entry, or also remove the torrent plus any files it downloaded"
-3. "What is "Add Order" in the sort order dropdown? It doesn't seem to do anything so we should remove it or give it a more explanatory name"
-4. "There is no way to stop/pause/start a torrent. Add some using a right-click menu"
-5. "You can't select rows in the list. Allow for multiple selections, and actions that can apply to multiple (e.g. stop/start/pause/remove/remove-with-files) should work for it"
-6. "The main list should have column headers, with columns for Name, Status (seeding/active/etc), Progress"
-7. "There should be a "Properties" or "Info" option, via context menu and also a toolbar button. When one torrent is selected, invoking properties should bring up a sub-window which shows information about the download. I want the name, download location, contents (files/names/sizes/etc), and two grids showing the downloaded piece status and piece availability. Downloaded pieces should be green, non-downloaded ones should be white, and add other colors for other statuses if libtorrent has them. If libtorrent gives us availability, then a piece-availability grid would be the second one. If not, drop it"
-
-### Notes for the decomposition
-
-- Items 2 and 4 contradict step 3's recorded UI claims (start/stop/remove were built in 3c/3d; 3f deferred their interactive verification). **Verify what the current `TorrentListView` actually offers** (context-menu contents, toolbar contents, enablement gating — e.g. `RowPresentation.startEnabled`/`stopEnabled` are false while `state` is nil) and record why the user finds no way: missing, broken, undiscoverable, or disabled-by-gating. Correct the record if step 3's claims were overstated.
-- Item 7 picks up the **per-torrent detail pane** that step 5 deliberately deferred (its largest candidate; `breakdown-5.md`'s "Candidate ideas"): the engine surface exists (`files()`, `filePriorities()`, piece status, `TorrentStatus.savePath`/`name`). **Piece availability is the open question**: verify in the vendored libtorrent source whether per-piece availability is exposed, and whether the FROZEN `Engine/` protocol (`c66f74f`) carries it. Three outcomes: (a) libtorrent has it AND the frozen protocol exposes it → include the availability grid; (b) libtorrent has it but the protocol does not → that is a protocol gap: **flag it for the orchestrator** (a boundary change is orchestrator-approved only — never a unilateral `Engine/` edit) or drop the grid per the user's "if not, drop it"; (c) libtorrent does not expose it → drop the availability grid, keep the piece-status grid. Also verify what granularity the frozen piece-status surface returns (downloaded/not-downloaded only, or richer flags) — "other colors for other statuses if libtorrent has them" depends on that.
-- Items 5 + 6 + 7 interact on the list presentation: SwiftUI `Table` (native column headers + multi-selection + column sorting) vs the current `List` (5c's thin rows, progress bars, drag-and-drop) is a design fork to resolve or flag. Whatever is chosen must preserve the AE `list`/`count` semantics (they read unfiltered `rows`).
-- Item 1 interacts with the shutdown step (now step 7): window close ≠ quit — downloads continue; ⌘Q / AE `quit` must still terminate immediately (hard constraint; step 7 owns quit teardown — this step must not preempt or weaken it). Investigate what closing the window does TODAY (does the app quit? does the session outlive the window? why does a dock re-click show a blank window that "has lost track of things"?).
-- Item 3: the user pre-approved either removing the option or renaming it — recommend one with rationale; flag for the orchestrator (not NEEDS-USER).
-- House constraints that bind this step: `Engine/` frozen at `c66f74f` (any real gap → stop and report); AE surface unchanged unless a fork demands it (flag); `project.yml` no entitlements/sandbox keys; the non-sandboxed posture holds; proved-vs-manual honesty per piece; UserDefaults test-path discipline (ephemeral suites only, never `.standard`).
+**Note for the decomposition:** step 5 (Advanced UI, `breakdown-5.md`) introduces persisted state — save-location preferences (possibly "ask each time") and resume/fastresume data — that must **flush before the app exits**, or the "gone the instant you quit" requirement will fight persistence (fork 2, recorded in `breakdown-5.md`). Step 4's AppleScript handlers may also be able to quit or stop the app (`breakdown-4.md`) — teardown must remain clean and prompt on that path too. Step 2's note on `LTSession` `-stop` still applies: it is correct-but-simple for the no-torrents case and this step may rewrite teardown (`breakdown-2.md`, piece 2d).
