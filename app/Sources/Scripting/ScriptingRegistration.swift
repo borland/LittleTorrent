@@ -29,6 +29,12 @@
 // Boundary discipline (Q1(a)/D1): app-layer code — may use AppKit/Foundation
 // but never names a bridge type (the boundary audit greps Scripting/ for
 // them, comments included).
+//
+// The file also carries the dispatch heal (improvement req 3): the wrapper
+// that keeps the registration above ALIVE across Apple events the manager
+// dispatches without a registered handler. See the
+// `ScriptingAEDispatchHeal` section below for the defect, the mechanism,
+// and the evidence.
 
 import AppKit
 import Foundation
@@ -122,10 +128,172 @@ final class ScriptingAEForwarder: NSObject {
     }
 }
 
+// MARK: - Dispatch heal (improvement req 3: fall-through AE poisoning)
+
+/// Keeps the suite's registration alive across Apple events that
+/// `NSAppleEventManager` dispatches WITHOUT a registered handler.
+///
+/// THE DEFECT (improvements.md req 3, reproduced deterministically on
+/// macOS 27.3 / 26C62): sending any standard-suite command the app does
+/// not register a handler for — `close window 1` (core/'clos'),
+/// `count windows` (core/'cnte'), `get URL` (GURL/'gurl'), `activate`
+/// (aevt/'acrt') — PERMANENTLY degrades the custom surface: every later
+/// 'LTor' command stops reaching the registered forwarder (the handler is
+/// never invoked) and the sender gets an immediate empty reply, which
+/// AppleScript renders as `missing value`. The app itself stays healthy —
+/// natively-handled events (aevt/'quit') keep working — and only a process
+/// restart restored the surface before this fix.
+///
+/// THE MECHANISM (established empirically; the corrupted state is private
+/// to the framework and not observable from app code — `NSAppleEventManager`
+/// exposes no inspection API):
+///  - The fall-through path is Cocoa's built-in scriptability fallback. The
+///    SDK header frames exactly this split: apps that register handlers get
+///    them messaged; everything else goes through the built-in, sdef-driven
+///    script-command machinery. The sdef declares no standard suite, so
+///    every standard command the sender uses arrives unregistered.
+///  - The fallback's handling leaves the manager's dispatch state such that
+///    subsequent events WITH registered handlers are no longer dispatched to
+///    them. Evidence the fallback is the trigger: registering a handler for
+///    the very (class, id) that would otherwise fall through prevents the
+///    degradation entirely (a sentinel handler on core/'clos' handled the
+///    event and the surface stayed healthy afterwards).
+///  - Evidence that re-asserting the registration resets the state: ANY
+///    subsequent `setEventHandler` call restores dispatch — a periodic
+///    re-registration healed a poisoned surface within one period, and the
+///    dispatch-level re-assertion below heals it synchronously.
+///
+/// THE FIX: wrap the manager's per-event dispatch entry point —
+/// `dispatchRawAppleEvent:withRawReply:handlerRefCon:`, the documented
+/// method every received Apple event passes through (the delivery stack is
+/// `AEProcessAppleEvent` → `aeProcessAppleEvent` →
+/// `_NSAppleEventManagerGenericHandler` → this method) — so that after each
+/// dispatch COMPLETES, the suite's registration is re-asserted. The
+/// re-assertion is idempotent (the SDK documents that `setEventHandler`
+/// replaces an existing registration for the same class/id), runs on the
+/// main thread (AE dispatch is main-thread, A4), and touches nothing but
+/// the event manager's table — the forwarder's lock-guarded handler slot is
+/// not involved. In the healthy case it replaces the eight entries with
+/// identical ones (a no-op); after a fall-through dispatch it restores
+/// handler dispatch synchronously, before the next event can arrive.
+///
+/// The fall-through event itself is dispatched EXACTLY as before — the
+/// built-in machinery still answers unsupported standard commands with
+/// their usual errors (verified: -1708 for core/'clos' and core/'cnte',
+/// -1728 for GURL/'gurl' after the fix) — so no standard-suite behavior is
+/// added or changed; only the registration's survival is.
+///
+/// WHY NOT THE ALTERNATIVES: sentinel handlers for every standard (class,
+/// id) pair cannot enumerate the open-ended set of events a sender might
+/// use (and a sentinel that answers on the app's behalf would fabricate a
+/// reply for commands the app does not implement); a periodic
+/// re-registration timer leaves a race window between a fall-through
+/// dispatch and the next tick. The dispatch-level re-assertion is
+/// event-driven and synchronous — the reset logic done at the right moment.
+///
+/// Threading: install runs once on the main thread at launch (the app
+/// delegate); dispatch and the re-assertion run on the main thread (A4).
+/// The statics below are therefore main-thread-only; no locking machinery
+/// is built for them (same discipline as the file's re-entrancy notes —
+/// D3 tolerates re-entrant delivery, and the re-assertion is idempotent).
+final class ScriptingAEDispatchHeal: NSObject {
+
+    /// The original dispatch implementation, captured at install time.
+    /// The wrapper calls it THROUGH this IMP: calling the same selector on
+    /// self would re-enter the wrapper — the receiver is the
+    /// `NSAppleEventManager` instance, whose method slot now holds the
+    /// wrapper — i.e. infinite recursion (observed: 87,104 levels deep,
+    /// stack exhaustion; crash report
+    /// LittleTorrent-2026-12-26-090425.ips). Internal for the test seam
+    /// (D6): the unit tests install a recording fake.
+    static var capturedOriginalIMP: IMP?
+
+    /// What runs after each dispatch completes: re-assert the suite
+    /// registration. Internal for the test seam (D6): the unit tests swap
+    /// in a recorder and assert the call AND its position (after the
+    /// dispatch, never before).
+    static var healAction: () -> Void = {
+        ScriptingAEForwarder.shared.registerWithAppleEventManager()
+    }
+
+    /// Guards against a double install: `method_exchangeImplementations`
+    /// called a second time would swap the wrapper back out (uninstalling
+    /// the heal). The app delegate fires once per process; the guard makes
+    /// the once-ness explicit rather than relying on the call site.
+    private static var installed = false
+
+    /// Installs the heal — once, on the GUI path only (the app delegate
+    /// guards the LT_SELFTEST environment; the selftest path never
+    /// registers AEs at all). Both `class_getInstanceMethod` lookups are
+    /// unreachable-on-supported-OS guards: the dispatch method is declared
+    /// in the public SDK header and the wrapper method exists by
+    /// construction. On the (impossible) lookup failure the app runs with
+    /// the pre-fix behavior rather than crashing — diagnose, never
+    /// fabricate.
+    static func installDispatchHeal() {
+        guard !installed else { return }
+        let dispatchSelector =
+            NSSelectorFromString("dispatchRawAppleEvent:withRawReply:handlerRefCon:")
+        guard let original = class_getInstanceMethod(NSAppleEventManager.self,
+                                                     dispatchSelector),
+              let heal = class_getInstanceMethod(
+                  ScriptingAEDispatchHeal.self,
+                  #selector(ScriptingAEDispatchHeal.dispatchRawAppleEvent(
+                    _:withRawReply:handlerRefCon:))) else {
+            return
+        }
+        // Capture BEFORE the exchange: after it, the original method's slot
+        // holds the wrapper, and `method_getImplementation` would hand back
+        // the wrapper (self-recursion through the cast IMP).
+        capturedOriginalIMP = method_getImplementation(original)
+        method_exchangeImplementations(original, heal)
+        installed = true
+    }
+
+    /// The wrapped dispatch implementation — the A1-style entry point the
+    /// ObjC runtime messages for EVERY received Apple event (the receiver
+    /// is the shared `NSAppleEventManager` instance, NOT this class: the
+    /// method body must therefore use only the statics above, never
+    /// instance state).
+    ///
+    /// Contract (pinned by ScriptingAEDispatchHealTests): call the captured
+    /// original with the receiver, selector, and arguments exactly as
+    /// received; return its result unchanged; run the heal action
+    /// afterwards. The pointer/scalar signature mirrors the SDK declaration
+    /// (`const AppleEvent *`, `AppleEvent *`, `SRefCon` — `void *` on 64-bit,
+    /// `OSErr` = `Int16`); the arguments are passed through untouched, so
+    /// their concrete types never matter to the body.
+    @objc func dispatchRawAppleEvent(_ theAppleEvent: UnsafePointer<AppleEvent>,
+                                     withRawReply theReply: UnsafeMutablePointer<AppleEvent>,
+                                     handlerRefCon handlerRefCon: UnsafeRawPointer?) -> Int16 {
+        typealias DispatchFn = @convention(c) (AnyObject, Selector,
+            UnsafePointer<AppleEvent>, UnsafeMutablePointer<AppleEvent>,
+            UnsafeRawPointer?) -> Int16
+        // Unreachable in practice: the wrapper's IMP exists in the manager's
+        // slot only after a successful install, and install captures the
+        // original IMP before the exchange. Defensive answer for the
+        // impossible path: errAEEventNotHandled (-1708) — the event goes
+        // unhandled rather than the wrapper fabricating a result.
+        guard let imp = Self.capturedOriginalIMP else { return -1708 }
+        let dispatch = unsafeBitCast(imp, to: DispatchFn.self)
+        let err = dispatch(self,
+                           sel_registerName("dispatchRawAppleEvent:withRawReply:handlerRefCon:"),
+                           theAppleEvent, theReply, handlerRefCon)
+        // Re-assert the suite registration AFTER the dispatch completed:
+        // healthy case = identical-entry replacement (no-op); after a
+        // fall-through dispatch = the synchronous restore that keeps the
+        // custom surface answerable for the next event.
+        Self.healAction()
+        return err
+    }
+}
+
 // MARK: - App delegate (GUI-path registration trigger)
 
 /// Owns nothing itself — its single job is to fire registration once the
-/// app has launched in GUI mode (piece 4c). Owned by the App struct through
+/// app has launched in GUI mode (piece 4c), and to install the dispatch
+/// heal beside it (improvement req 3 — the registration it fires must
+/// survive fall-through Apple events). Owned by the App struct through
 /// @NSApplicationDelegateAdaptor, so its lifetime matches the app's.
 ///
 /// GUI path only: the LT_SELFTEST dispatch in LittleTorrentApp.init exits
@@ -140,5 +308,6 @@ final class ScriptingAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         ScriptingAEForwarder.shared.registerWithAppleEventManager()
+        ScriptingAEDispatchHeal.installDispatchHeal()
     }
 }
