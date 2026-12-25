@@ -55,6 +55,8 @@ When each requirement is completed, mark it done.
 
 - "Known pre-existing defect, recorded not actioned: rejected standard Apple events poison the custom 'LTor' AE surface**:. This is recorded in the decision track by accident. I want you to fix the issue (updating the decisions afterwards) so we can use applescript for testing the app interactively.
 
+- Implement Apple events standard-suite support. The app's sdef declares no standard suite, so standard commands (`close window 1`, `count windows`, etc.) are rejected with -1708. Implement the standard suite (at minimum: windows — count/close — plus application-level commands that make sense for this app, e.g. activate) so the app can be driven interactively via AppleScript. User decision 2026-12-26: the AE-poison fix's scope guard correctly deferred this as a product decision; the decision is now made — implement it. Sequence: AFTER the AE-poison fix completes.
+
 - "The main list should have column headers, with columns for Name, Status (seeding/active/etc), Progress"
 
 - I want to see download/upload speeds in the list view, as well as connected peer/seed counts
