@@ -112,6 +112,7 @@ final class RowPresentationTests: XCTestCase {
         let row = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertFalse(row.startEnabled)
         XCTAssertFalse(row.stopEnabled)
+        XCTAssertFalse(row.pauseEnabled)
         XCTAssertNil(row.stateLabel)
         XCTAssertEqual(row.displayName, "Fetching metadata…")
         XCTAssertEqual(row.progressText, "0.0%")
@@ -122,6 +123,8 @@ final class RowPresentationTests: XCTestCase {
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         XCTAssertTrue(row.startEnabled)
         XCTAssertFalse(row.stopEnabled)
+        // Improvement 2: .queued is not active -> nothing to pause either.
+        XCTAssertFalse(row.pauseEnabled)
         XCTAssertEqual(row.stateLabel, "Queued")
     }
 
@@ -130,6 +133,8 @@ final class RowPresentationTests: XCTestCase {
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.4242, state: .downloading)
         XCTAssertFalse(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
+        // Improvement 2: an active torrent has something to pause.
+        XCTAssertTrue(row.pauseEnabled)
         XCTAssertEqual(row.stateLabel, "Downloading")
     }
 

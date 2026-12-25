@@ -90,4 +90,13 @@ extension TorrentRow {
     /// Whether Stop is available: the torrent IS active. A `nil` state means
     /// no enablement yet.
     var stopEnabled: Bool { state?.isActive ?? false }
+
+    /// Whether Pause is available (improvement 2): the torrent IS active —
+    /// same derivation as `stopEnabled` (a paused/queued torrent has
+    /// nothing to pause; a `nil` state means no enablement yet). The flags
+    /// are equal in VALUE but distinct in MEANING: Stop is the hard
+    /// setAutoManage(false)+pause, Pause the bare queue-respecting pause
+    /// (TorrentListViewModel.pause(id:)). Keep them separate properties so
+    /// a future change to one does not silently move the other.
+    var pauseEnabled: Bool { state?.isActive ?? false }
 }

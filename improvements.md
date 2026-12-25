@@ -49,9 +49,15 @@ When each requirement is completed, mark it done.
 - ✅ **DONE 2026-12-26** — "When I close the application's main window, I want downloads to continue in the background. When I click the app icon in the dock re-launch the main window, it should show me the existing state (currently you get a blank window which has lost track of things)"
     - Root cause: window-scoped composition — the view held the view model in `@State` and bootstrapped a fresh engine per window appearance. Fixed at source: process-wide `AppSessionHolder` singleton (house pattern, cf. `ScriptingAEForwarder.shared`); the view is a thin observer. 5 new XCTest cases; build + 83 XCTest + 15/15 selftest green; `Engine/` freeze intact.
 
-- "You can't select rows in the list. Allow for multiple selections, and actions that can apply to multiple (e.g. stop/start/pause/remove/remove-with-files) should work for it"
+- ✅ **DONE 2026-12-26** — "You can't select rows in the list. Allow for multiple selections, and actions that can apply to multiple (e.g. stop/start/pause/remove/remove-with-files) should work for it"
+    - Root cause: `List` had no `selection:` binding (macOS renders rows non-selectable without one). Fixed: selection binding (cmd/shift/cmd-A native), selection-aware context-menu actions (row-in-selection → whole visible selection, else that row), Pause action added (was missing entirely; bare queue-respecting pause, distinct from Stop's hard-stop). 13 new XCTest cases; build + 96 XCTest + 15/15 selftest green; `Engine/` freeze intact; review pass fixed 3 doc-contract issues.
+    - Known UX consequence (reviewer-flagged, not actioned): after a bare Pause the torrent reads `.queued` → `isActive == false`, so Stop is disabled on a just-paused torrent (pre-existing enablement rule; fixing it would need frozen-`Engine/` or row-model changes — candidate follow-up requirement).
+
+- "Known pre-existing defect, recorded not actioned: rejected standard Apple events poison the custom 'LTor' AE surface**:. This is recorded in the decision track by accident. I want you to fix the issue (updating the decisions afterwards) so we can use applescript for testing the app interactively.
 
 - "The main list should have column headers, with columns for Name, Status (seeding/active/etc), Progress"
+
+- I want to see download/upload speeds in the list view, as well as connected peer/seed counts
 
 - App state should survive a quit/restart. A partially downloaded torrent should remember it's state (e.g. downloading/seeding/paused) and pick that back up after restart.
 

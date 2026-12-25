@@ -77,6 +77,19 @@ struct TorrentListContainerView: View {
 /// The List iterates `viewModel.visibleRows` — the DERIVED, filtered and
 /// sorted display list (resolution 7: `rows` itself stays raw add-order
 /// for the AE `list`/`count` surface).
+///
+/// Improvement 2 (multi-selection): the List carries the view model's
+/// `selection` binding, so rows are selectable with the platform's standard
+/// multi-select interactions (click, cmd-click, shift-click, cmd-A). The
+/// context-menu actions are SELECTION-AWARE in the standard Mac way
+/// (`targetRows(for:)`): invoked on a row that is part of the current
+/// selection, they apply to the WHOLE selection (visible rows only —
+/// filter-hidden selected torrents are excluded); invoked on an unselected
+/// row, they apply to just that row. Enablement is any-target: the action
+/// is available when at least one target row supports it (a bulk Start on a
+/// mixed selection also touches the already-active rows — the engine's
+/// resume/stop/pause are idempotent no-ops there, and filtering targets per
+/// row would make the menu's meaning depend on invisible state).
 struct TorrentListView: View {
     @ObservedObject var viewModel: TorrentListViewModel
 
@@ -91,26 +104,45 @@ struct TorrentListView: View {
         // (always fresh — the three @Published filter/sort properties drive
         // re-renders). NEVER `rows` here: `rows` stays raw add-order so the
         // AE surface is unaffected by the display filters (resolution 7).
-        List(viewModel.visibleRows) { row in
+        // Improvement 2: the selection binding makes rows selectable
+        // (multi-select included) and routes selection changes to the view
+        // model, which prunes the set to surviving rows itself.
+        List(viewModel.visibleRows, selection: selectionBinding) { row in
             TorrentRowView(row: row)
                 .contextMenu {
+                    // The action targets: the whole selection when this row
+                    // is part of it, else just this row (standard Mac
+                    // context-menu semantics — see the type doc).
+                    let targets = targetRows(for: row)
                     // Enablement binds to the TorrentRow extension's derived
                     // properties (RowPresentation.swift) — never re-derived
-                    // here. Both are false while the row's state is nil.
+                    // here. They are all false while a row's state is nil.
+                    // Any-target: the action is enabled when at least one
+                    // target supports it.
                     Button("Start") {
-                        perform { try await viewModel.start(id: row.id) }
+                        perform { try await viewModel.start(ids: targets.map(\.id)) }
                     }
-                    .disabled(!row.startEnabled)
+                    .disabled(!targets.contains { $0.startEnabled })
+                    Button("Pause") {
+                        perform { try await viewModel.pause(ids: targets.map(\.id)) }
+                    }
+                    .disabled(!targets.contains { $0.pauseEnabled })
                     Button("Stop") {
-                        perform { try await viewModel.stop(id: row.id) }
+                        perform { try await viewModel.stop(ids: targets.map(\.id)) }
                     }
-                    .disabled(!row.stopEnabled)
+                    .disabled(!targets.contains { $0.stopEnabled })
                     Divider()
                     Button("Remove") {
-                        perform { try await viewModel.remove(id: row.id, deleteFiles: false) }
+                        perform {
+                            try await viewModel.remove(
+                                ids: targets.map(\.id), deleteFiles: false)
+                        }
                     }
                     Button("Remove & Delete Files") {
-                        perform { try await viewModel.remove(id: row.id, deleteFiles: true) }
+                        perform {
+                            try await viewModel.remove(
+                                ids: targets.map(\.id), deleteFiles: true)
+                        }
                     }
                 }
         }
@@ -201,6 +233,33 @@ struct TorrentListView: View {
                 actionError = error.localizedDescription
             }
         }
+    }
+
+    // MARK: Selection (improvement 2)
+
+    /// Binding for the List's selection: reads the view model's published
+    /// `selection` and routes platform selection changes (click, cmd-click,
+    /// shift-click, cmd-A) through `setSelection(_:)` — same binding-over-
+    /// setter discipline as the filter/sort controls below (never direct
+    /// property assignment).
+    private var selectionBinding: Binding<Set<TorrentRow.ID>> {
+        Binding(get: { viewModel.selection },
+                set: { viewModel.setSelection($0) })
+    }
+
+    /// The rows a context-menu action on `row` applies to: the WHOLE
+    /// selection, in visible order, when `row` is part of it — else just
+    /// `row`. This is the standard Mac context-menu contract (Finder,
+    /// Mail): right-clicking inside a multi-selection acts on the
+    /// selection; right-clicking an unselected row acts on that row alone.
+    /// Ordered by `visibleRows` (not Set iteration order) so a bulk
+    /// action's per-torrent effects are deterministic. Selected rows
+    /// currently HIDDEN by the filter/sort are excluded — an action never
+    /// addresses torrents the user cannot see (the selection keeps them
+    /// until they resurface or vanish; see the view model's pruning).
+    private func targetRows(for row: TorrentRow) -> [TorrentRow] {
+        guard viewModel.selection.contains(row.id) else { return [row] }
+        return viewModel.visibleRows.filter { viewModel.selection.contains($0.id) }
     }
 
     // MARK: Filter/sort control bindings (piece 5c)

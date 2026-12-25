@@ -37,6 +37,25 @@
 //  - Row enablement (start/stop availability) is presentation and lives in
 //    RowPresentation.swift, derived from `TorrentState.isActive`.
 //
+// Improvement 2 (multi-selection) adds:
+//  - `selection` — the published Set of selected torrent ids, set through
+//    `setSelection(_:)` (the view binds it to the List's selection) and
+//    PRUNED to surviving rows whenever rows leave the model (a removed
+//    torrent, or one vanished from the session at a refresh pass), so the
+//    selection never carries a stale id.
+//  - `pause(id:)` — the bare engine `pause()`, WITHOUT the stop
+//    setAutoManage(false) preamble: a soft, queue-respecting pause
+//    (contrast `stop(id:)`, the 2i-established hard stop). The soft/hard
+//    distinction is the 2i/3c finding applied deliberately: Stop exists
+//    BECAUSE a bare pause leaves the torrent auto-managed (it reads
+//    `.queued`) and libtorrent's queue manager is ENTITLED to un-pause
+//    it; Pause is the action that accepts that semantics.
+//  - Bulk `start(ids:)` / `stop(ids:)` / `pause(ids:)` /
+//    `remove(ids:deleteFiles:)` — fail-fast loops over the single-id
+//    methods (an empty id list is a successful no-op; on a failure the
+//    ids before it have already been applied and the ones after it are
+//    NOT processed — the error propagates to the caller).
+
 // Piece 5b adds the save-path provider and the filter/sort pipeline:
 //  - Save-path plumbing (resolution 3): the save location is an injected
 //    `savePathProvider` closure evaluated INSIDE add/addMagnet at ADD TIME —
@@ -68,7 +87,8 @@ import Foundation
 /// engine-implementation error type (boundary discipline) — its own failures
 /// are typed here.
 enum TorrentListError: Error {
-    /// `start`/`stop` addressed a torrent the session does not know.
+    /// `start`/`stop`/`pause` (single-id and bulk forms) addressed a torrent
+    /// the session does not know.
     case unknownTorrent(TorrentID)
 }
 
@@ -100,6 +120,21 @@ struct TorrentRow: Identifiable, Equatable {
 final class TorrentListViewModel: ObservableObject {
     /// The list, in add order. Published so views (3e) can observe it.
     @Published private(set) var rows: [TorrentRow] = []
+
+    /// The selected torrent ids (improvement 2). The view binds it to the
+    /// List's selection (cmd-click / shift-click / cmd-A are the platform
+    /// list's own behavior). It is PRUNED to surviving rows whenever a row
+    /// leaves the model — a successful `remove` or a torrent that vanished
+    /// from the session at a refresh pass — so a bulk action can never be
+    /// addressed at a stale id.
+    @Published private(set) var selection: Set<TorrentID> = []
+
+    /// Replaces the selection. Called by the view's List-selection binding;
+    /// no pruning here (the platform list only ever selects visible rows —
+    /// the model prunes on its own removal/vanish paths instead).
+    func setSelection(_ ids: Set<TorrentID>) {
+        selection = ids
+    }
 
     /// The engine — consumed strictly through the protocol.
     private let engine: any TorrentEngine
@@ -231,6 +266,40 @@ final class TorrentListViewModel: ObservableObject {
     func remove(id: TorrentID, deleteFiles: Bool) async throws {
         try await engine.removeTorrent(id: id, deleteFiles: deleteFiles)
         rows.removeAll { $0.id == id }
+        // A removed torrent cannot stay selected (improvement 2).
+        selection.remove(id)
+    }
+
+    // MARK: Bulk actions (improvement 2)
+
+    /// Applies `start(id:)` to every id, in order — the whole selection.
+    ///
+    /// Fail-fast: an empty list is a successful no-op; the first failure
+    /// propagates (ids before it are already applied — start is idempotent
+    /// enough that a partial application is not destructive), and the ids
+    /// after it are NOT processed.
+    func start(ids: [TorrentID]) async throws {
+        for id in ids { try await start(id: id) }
+    }
+
+    /// Applies `stop(id:)` to every id, in order — same fail-fast contract
+    /// as `start(ids:)`.
+    func stop(ids: [TorrentID]) async throws {
+        for id in ids { try await stop(id: id) }
+    }
+
+    /// Applies `pause(id:)` to every id, in order — same fail-fast
+    /// contract as `start(ids:)`.
+    func pause(ids: [TorrentID]) async throws {
+        for id in ids { try await pause(id: id) }
+    }
+
+    /// Applies `remove(id:deleteFiles:)` to every id, in order — the whole
+    /// selection's rows are dropped as each removal succeeds (a mid-list
+    /// failure leaves the already-removed rows gone and the rest present,
+    /// mirroring the single-remove contract).
+    func remove(ids: [TorrentID], deleteFiles: Bool) async throws {
+        for id in ids { try await remove(id: id, deleteFiles: deleteFiles) }
     }
 
     // MARK: Filter/sort setters (piece 5b; write path corrected in piece 5d)
@@ -339,6 +408,24 @@ final class TorrentListViewModel: ObservableObject {
         try await torrent.pause()
     }
 
+    /// Pauses a torrent: the BARE engine `pause()`, with NO
+    /// `setAutoManage(false)` preamble (contrast `stop(id:)`).
+    ///
+    /// The soft/hard distinction is the 2i/3c finding applied deliberately:
+    /// a bare pause leaves the torrent auto-managed, so it reads `.queued`
+    /// and libtorrent's queue manager is entitled to un-pause it. That is
+    /// exactly what Pause means here — a temporary, queue-respecting pause —
+    /// while Stop is the hard "keep it down" action. Do NOT merge the two.
+    ///
+    /// - Throws: `TorrentListError.unknownTorrent` if the session does not
+    ///   know the id, or whatever the engine throws.
+    func pause(id: TorrentID) async throws {
+        guard let torrent = await engine.torrent(id: id) else {
+            throw TorrentListError.unknownTorrent(id)
+        }
+        try await torrent.pause()
+    }
+
     // MARK: Polling (piece 3c)
 
     /// The ~1 s refresh timer, or `nil` when not polling. Main-actor only.
@@ -398,5 +485,11 @@ final class TorrentListViewModel: ObservableObject {
                 progress: status.progress, state: status.state))
         }
         rows = updated
+        // Prune the selection to surviving rows (improvement 2): a torrent
+        // that vanished from the session must not stay selected.
+        if !selection.isEmpty {
+            let alive = Set(updated.map(\.id))
+            selection = selection.intersection(alive)
+        }
     }
 }

@@ -254,6 +254,234 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertTrue(rowsAfterForget.isEmpty)
     }
 
+    // MARK: Pause (improvement 2)
+
+    func testPauseCallsBarePauseWithoutSetAutoManage() async throws {
+        // The soft/hard distinction: pause(id) = the BARE engine pause(),
+        // with NO setAutoManage preamble (contrast stop(id), whose recorded
+        // log is ["setAutoManage(false)", "pause"]). A mutation that made
+        // pause clear auto-manage first fails this test by name.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        try await vm.pause(id: id)
+        XCTAssertEqual(torrent.recordedCalls, ["pause"])
+    }
+
+    func testPauseUnknownIDThrows() async {
+        // Same unknown-id contract as start/stop (B1: the error carries the
+        // id it was addressed with).
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
+        do {
+            try await vm.pause(id: bogusID)
+            XCTFail("pause(bogus) did not throw")
+        } catch let error as TorrentListError {
+            guard case .unknownTorrent(let threwID) = error else {
+                XCTFail("wrong TorrentListError case: \(error)")
+                return
+            }
+            XCTAssertEqual(threwID, bogusID)
+        } catch {
+            XCTFail("wrong error type: \(error)")
+        }
+    }
+
+    // MARK: Bulk actions (improvement 2)
+
+    func testBulkStartAppliesResumeToEveryID() async throws {
+        // Three torrents, one bulk start: EVERY torrent's recorded log must
+        // carry "resume" — a mutation that applied start to only the first
+        // id fails this by name.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        var ids: [TorrentID] = []
+        for _ in 0..<3 {
+            ids.append(try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123"))
+        }
+        try await vm.start(ids: ids)
+        for id in ids {
+            XCTAssertEqual(engine.fakeTorrent(id)?.recordedCalls, ["resume"],
+                           "bulk start must resume torrent \(id)")
+        }
+    }
+
+    func testBulkStopOrdersSetAutoManageBeforePausePerTorrent() async throws {
+        // The D1 ordering holds for EVERY torrent of a bulk stop — not just
+        // the first.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        var ids: [TorrentID] = []
+        for _ in 0..<2 {
+            ids.append(try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123"))
+        }
+        try await vm.stop(ids: ids)
+        for id in ids {
+            XCTAssertEqual(
+                engine.fakeTorrent(id)?.recordedCalls,
+                ["setAutoManage(false)", "pause"],
+                "bulk stop must apply the D1 ordering to torrent \(id)")
+        }
+    }
+
+    func testBulkPauseAppliesBarePauseToEveryID() async throws {
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        var ids: [TorrentID] = []
+        for _ in 0..<2 {
+            ids.append(try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123"))
+        }
+        try await vm.pause(ids: ids)
+        for id in ids {
+            XCTAssertEqual(engine.fakeTorrent(id)?.recordedCalls, ["pause"],
+                           "bulk pause must bare-pause torrent \(id) " +
+                           "with NO setAutoManage")
+        }
+    }
+
+    func testBulkRemoveDropsAllRowsAndRecordsAllRemovals() async throws {
+        // Bulk remove with deleteFiles: every removal is recorded with the
+        // flag, and every row is gone. A mutation that removed only the
+        // first id fails the row/removal-count assertions by name.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        var ids: [TorrentID] = []
+        for _ in 0..<3 {
+            ids.append(try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123"))
+        }
+        let rowsBefore = await vm.rows
+        XCTAssertEqual(rowsBefore.count, 3, "the rows must exist BEFORE the bulk remove")
+
+        try await vm.remove(ids: ids, deleteFiles: true)
+
+        let rowsAfter = await vm.rows
+        XCTAssertTrue(rowsAfter.isEmpty, "every selected row must be gone, got \(rowsAfter.count)")
+        let removedIDs = engine.removals.map { $0.0 }
+        let removedFlags = engine.removals.map { $0.1 }
+        XCTAssertEqual(removedIDs, ids,
+                       "the engine must see every removal, in order")
+        XCTAssertEqual(removedFlags, [true, true, true])
+    }
+
+    func testBulkRemoveDeleteFilesFalsePassesFalse() async throws {
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        try await vm.remove(ids: [id], deleteFiles: false)
+        XCTAssertEqual(engine.removals.map { $0.1 }, [false])
+    }
+
+    func testBulkEmptyIDListIsNoOp() async throws {
+        // The empty selection is a successful no-op — no engine calls, no
+        // throw (the view can hand the bulk methods the selection as-is).
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        try await vm.start(ids: [])
+        try await vm.stop(ids: [])
+        try await vm.pause(ids: [])
+        try await vm.remove(ids: [], deleteFiles: true)
+        XCTAssertTrue(engine.removals.isEmpty, "no removal may be recorded")
+        XCTAssertEqual(engine.fakeTorrent(id)?.recordedCalls, [],
+                       "no per-torrent call may be recorded")
+    }
+
+    func testBulkActionFailFastOnUnknownID() async throws {
+        // Mixed validity: [valid, bogus, valid2]. The bulk action is
+        // fail-fast — the FIRST id is applied, the bogus id throws
+        // unknownTorrent, and the THIRD id is NOT processed. (Documented
+        // contract of start(ids:)/stop(ids:)/pause(ids:)/remove(ids:).)
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let first = try await vm.addMagnet(link: "magnet:?xt=urn:btih:aaa")
+        let second = try await vm.addMagnet(link: "magnet:?xt=urn:btih:bbb")
+        let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
+        do {
+            try await vm.start(ids: [first, bogusID, second])
+            XCTFail("bulk start with a bogus id did not throw")
+        } catch let error as TorrentListError {
+            guard case .unknownTorrent(let threwID) = error else {
+                XCTFail("wrong TorrentListError case: \(error)")
+                return
+            }
+            XCTAssertEqual(threwID, bogusID)
+        }
+        XCTAssertEqual(engine.fakeTorrent(first)?.recordedCalls, ["resume"],
+                       "the ids BEFORE the failure must be applied")
+        XCTAssertEqual(engine.fakeTorrent(second)?.recordedCalls ?? [], [],
+                       "the ids AFTER the failure must NOT be processed")
+    }
+
+    // MARK: Selection state (improvement 2)
+
+    // These tests are @MainActor so the synchronous `setSelection(_:)` call
+    // is legal from the test body (the view model is @MainActor; the async
+    // addMagnet/remove awaits still hop correctly).
+
+    @MainActor
+    func testSetSelectionPublishesTheSet() async throws {
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let a = try await vm.addMagnet(link: "magnet:?xt=urn:btih:aaa")
+        let b = try await vm.addMagnet(link: "magnet:?xt=urn:btih:bbb")
+        var selection = await vm.selection
+        XCTAssertTrue(selection.isEmpty)
+        vm.setSelection([a, b])
+        selection = await vm.selection
+        XCTAssertEqual(selection, [a, b])
+        vm.setSelection([a])
+        selection = await vm.selection
+        XCTAssertEqual(selection, [a])
+    }
+
+    @MainActor
+    func testRemovePrunesSelection() async throws {
+        // Removing a selected torrent must drop it from the selection —
+        // otherwise a stale id would linger for a later bulk action.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let a = try await vm.addMagnet(link: "magnet:?xt=urn:btih:aaa")
+        let b = try await vm.addMagnet(link: "magnet:?xt=urn:btih:bbb")
+        vm.setSelection([a, b])
+        try await vm.remove(id: a, deleteFiles: false)
+        let selection = await vm.selection
+        XCTAssertEqual(selection, [b],
+                       "the removed torrent must be pruned from the selection")
+    }
+
+    @MainActor
+    func testBulkRemovePrunesSelection() async throws {
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let a = try await vm.addMagnet(link: "magnet:?xt=urn:btih:aaa")
+        let b = try await vm.addMagnet(link: "magnet:?xt=urn:btih:bbb")
+        vm.setSelection([a, b])
+        try await vm.remove(ids: [a, b], deleteFiles: false)
+        let selection = await vm.selection
+        XCTAssertTrue(selection.isEmpty,
+                      "a bulk-removed selection must end empty")
+    }
+
+    @MainActor
+    func testRefreshPrunesSelectionOfVanishedTorrent() async throws {
+        // A torrent that vanishes from the session at a refresh pass drops
+        // its row (existing behavior) AND its selection entry (new).
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let a = try await vm.addMagnet(link: "magnet:?xt=urn:btih:aaa")
+        let b = try await vm.addMagnet(link: "magnet:?xt=urn:btih:bbb")
+        vm.setSelection([a, b])
+        engine.forget(a)
+        await vm.refreshStatuses()
+        let selection = await vm.selection
+        XCTAssertEqual(selection, [b],
+                       "a vanished torrent must be pruned from the selection")
+    }
+
     // MARK: Save-path provider (piece 5b, resolution 3)
 
     func testConvenienceInitUsesConstantProvider() async throws {
