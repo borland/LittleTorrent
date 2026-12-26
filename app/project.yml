@@ -72,6 +72,54 @@ targets:
         # The two keys the sdef CLI's discovery requires (see above).
         NSAppleScriptEnabled: true
         OSAScriptingDefinition: LittleTorrent.sdef
+        # Default-handler requirement (improvements backlog, 2026-12-26):
+        # the app declares that it opens magnet: links and .torrent files,
+        # which makes it a LAUNCHSERVICES CANDIDATE handler for both. The
+        # platform decides the default (see DefaultHandlerRegistration.swift
+        # for what the settings button can honestly do at runtime — there is
+        # no silent-registration API; the macOS 12+ NSWorkspace
+        # setDefaultApplication APIs are the sanctioned ask-the-system route.
+        # LSHandlerRank Owner below is the DOCUMENTED ranking hint on the
+        # CFBundleDocumentTypes entry; a URL-scheme entry has NO documented
+        # rank key, so the magnet: default follows the user's choice — which
+        # is exactly what the settings sheet's guidance tells the user).
+        # Verified against the macOS 27.2 SDK headers: the old
+        # LSSetDefaultHandlerForURLScheme / LSSetDefaultRoleHandlerForContentType
+        # C APIs are deprecated ("API_TO_BE_DEPRECATED") and point at these
+        # NSWorkspace APIs; nothing private is used anywhere.
+        #
+        # The magnet: URL scheme declaration. One entry; the scheme string
+        # MUST match TorrentOpenRouter.magnetScheme (unit-pinned by
+        # testHostAppBundleDeclaresMagnetSchemeAndTorrentDocumentType).
+        CFBundleURLTypes:
+          - CFBundleURLName: BitTorrent magnet link
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            CFBundleURLSchemes:
+              - magnet
+        # The .torrent document declaration. macOS has NO system-declared
+        # UTI for .torrent (verified on this host: Spotlight resolves the
+        # extension to a per-file DYNAMIC uti, dyn.ah62d..., and
+        # CoreTypes.bundle declares only the legacy x-bittorrent MIME
+        # mapping) — so the app declares and exports its OWN type for the
+        # extension, the documented route for an app-owned document type.
+        # The identifier MUST match
+        # DefaultHandlerRegistration.torrentContentTypeIdentifier
+        # (unit-pinned by the same test as the scheme above).
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.littorrent.torrent
+            UTTypeDescription: BitTorrent metadata file
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - torrent
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: BitTorrent File
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - com.littorrent.torrent
         # Parity with what GENERATE_INFOPLIST_FILE used to synthesize:
         # the minimum-OS declaration (must match deploymentTarget above and
         # -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh) and the

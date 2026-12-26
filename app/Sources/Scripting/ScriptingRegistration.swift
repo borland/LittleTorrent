@@ -311,8 +311,11 @@ final class ScriptingAEDispatchHeal: NSObject {
 /// beside those (improvement req 4 — ScriptingStandardAEHandler.swift).
 /// It also carries the QUIT path (quit/restart persistence requirement —
 /// `applicationShouldTerminate` below): the library/session-state persist
-/// before the app exits. Owned by the App struct through
-/// @NSApplicationDelegateAdaptor, so its lifetime matches the app's.
+/// before the app exits, and the LaunchServices OPEN path (default-
+/// handler requirement — `application(_:open:)` below): opened magnet:
+/// URLs and .torrent files forwarded to the app-layer open router. Owned
+/// by the App struct through @NSApplicationDelegateAdaptor, so its
+/// lifetime matches the app's.
 ///
 /// GUI path only: the LT_SELFTEST dispatch in LittleTorrentApp.init exits
 /// the process during init (SelfTest.run returns Never), before launch
@@ -332,6 +335,35 @@ final class ScriptingAppDelegate: NSObject, NSApplicationDelegate {
         // AEInstallEventHandler, beside the two NSAppleEventManager-layer
         // registrations above. See ScriptingStandardAEHandler.swift.
         ScriptingStandardAEHandler.install()
+    }
+
+    /// The LaunchServices OPEN path (default-handler requirement):
+    /// NSApplication routes every item the system hands the app —
+    /// `.torrent` files (Finder double-click, `open -a LittleTorrent
+    /// <file>`) and `magnet:` URLs (a browser click) — to this method,
+    /// in BOTH the cold-launch and already-running states (the app's
+    /// Info.plist declares both kinds — project.yml's
+    /// CFBundleURLTypes / CFBundleDocumentTypes — which is what makes
+    /// the system route them here at all). The method forwards to the
+    /// process-wide router, which lands each item in the torrent list
+    /// through the EXISTING app-layer add path (TorrentOpenRouter.swift
+    /// documents the routing, the save-location rule, and the edge
+    /// cases — cold launch included: the router awaits the session
+    /// bootstrap itself, so no opened item is ever dropped because the
+    /// app was not ready yet).
+    ///
+    /// Not an Apple-event concern and deliberately NOT registered with
+    /// NSAppleEventManager: odoc/rurl delivery is NSApplication's
+    /// built-in machinery (the dispatch-heal notes record that these
+    /// fall-through events are exactly what the heal keeps the custom
+    /// surface healthy across — untouched here). The LT_SELFTEST path
+    /// never delivers open events (the process exits during init, the
+    /// same documented pattern as the registration above — no guard
+    /// needed, stated here so the absence is deliberate).
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        Task { @MainActor in
+            TorrentOpenRouter.shared.handle(urls: urls)
+        }
     }
 
     /// The quit path (quit/restart persistence requirement): persists the

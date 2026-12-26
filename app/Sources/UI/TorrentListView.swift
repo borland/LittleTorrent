@@ -355,62 +355,16 @@ struct TorrentListView: View {
 
     // MARK: GUI add rule — save location (piece 5c)
 
-    /// The save folder for a GUI add (breakdown-5.md resolution 3), shared
-    /// by ALL THREE GUI add paths — the toolbar file-add menu, dropped
-    /// files, and the magnet sheet ("GUI add paths present a folder chooser
-    /// before adding" covers the magnet path too):
-    ///  - `.folder(url)` — that URL, passed as the EXPLICIT per-add
-    ///    override. Identical to what 5d's provider will resolve from the
-    ///    same preference (explicit wins, so the behavior is stable across
-    ///    5d's bootstrap switch to the provider form).
-    ///  - `.askEachTime` — present a folder-chooser NSOpenPanel first; the
-    ///    chosen folder is the explicit override. Cancelling returns nil
-    ///    and the caller SKIPS the add (no error — the user changed their
-    ///    mind).
-    ///
-    /// Piece 5d: the preference is read through the SINGLE-INSTANCE holder
-    /// (`PreferencesHolder.shared` — the same instance the settings scene
-    /// and the bootstrap use; 5c's throwaway `PreferencesStore()` read is
-    /// retired). The model's `preferences` copy is always fresh for
-    /// `saveLocation`: the preferences window is its only writer, and
-    /// every window write refreshes the copy (merge-on-write — see
-    /// `PreferencesModel.update(saveLocation:)`). The F9-default fallback
-    /// covers the holder-nil case (test path + uncreatable ephemeral
-    /// suite — effectively unreachable; never fires in production). The
-    /// AE/scripting add path NEVER comes through here — it uses the
-    /// provider's no-panel default (resolution 3: a synchronous AE handler
-    /// must never present a modal panel).
+    /// The save folder for a GUI add — the SHARED rule
+    /// (`GuiSaveFolderRule`, GuiSaveFolder.swift: extracted here for the
+    /// default-handler requirement's open-item router so the list view's
+    /// three GUI add paths and the LaunchServices open path consume ONE
+    /// rule, not two drifting copies). The rule and its provenance
+    /// (breakdown-5.md resolution 3, piece 5d's holder read, the AE
+    /// path's deliberate exclusion) are documented there.
     @MainActor
     private func guiSaveFolder() async -> URL? {
-        switch PreferencesHolder.shared?.model.preferences.saveLocation
-            ?? AppPreferences.defaultSaveLocation {
-        case .folder(let url):
-            return url
-        case .askEachTime:
-            return await chooseSaveFolderPanel()
-        }
-    }
-
-    /// Folder chooser for the ask-each-time GUI add path (5c): non-sandboxed
-    /// (resolution 1 — no security-scoped bookmarks), modeless `begin` +
-    /// continuation (never a modal sheet-on-sheet), nil = user cancelled.
-    @MainActor
-    private func chooseSaveFolderPanel() async -> URL? {
-        await withCheckedContinuation {
-            (continuation: CheckedContinuation<URL?, Never>) in
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = false
-            panel.canChooseDirectories = true
-            panel.allowsMultipleSelection = false
-            panel.prompt = "Save Here"
-            panel.message = "Choose where to save the torrent"
-            if let downloads = AppEnvironment.resolveDownloadsDirectory() {
-                panel.directoryURL = downloads
-            }
-            panel.begin { response in
-                continuation.resume(returning: response == .OK ? panel.url : nil)
-            }
-        }
+        await GuiSaveFolderRule.resolve()
     }
 
     /// Handles dropped URLs that passed the `.torrent` check: the same add

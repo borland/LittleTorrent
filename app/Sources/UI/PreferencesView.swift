@@ -5,13 +5,20 @@
 // It names only the preferences model/store, AppKit/SwiftUI platform
 // APIs, and AppEnvironment's nil-safe Downloads resolution.
 //
-// Scope (breakdown-5.md §5d): the save-location section ONLY — a control
+// Scope (breakdown-5.md §5d): the save-location section — a control
 // choosing "Ask each time" vs "Save to folder" (the current path shown +
 // a Choose… button opening a folder NSOpenPanel). Changes persist
 // immediately through the shared PreferencesModel's owned-field mutation
 // (`update(saveLocation:)` — merge-on-write, the single-source-of-truth
 // resolution). Kept minimal: this is the requirement's preferences, not
 // a settings framework.
+//
+// The default-handler requirement (2026-12-26) adds a SECOND section:
+// the "Default handler" controls — a button asking LaunchServices to
+// make LittleTorrent the default for magnet: links and .torrent files,
+// with a result sheet reporting what the system ACTUALLY did
+// (DefaultHandlerRegistration — ask + read back + honest report; see
+// that file's header for the platform research behind the design).
 //
 // The window binds to the process-wide SINGLE instance
 // (PreferencesHolder.shared) — the same one the bootstrap and the GUI add
@@ -23,8 +30,9 @@ import SwiftUI
 
 // MARK: - Preferences window content
 
-/// The Settings scene's content (standard ⌘,): the save-location
-/// section bound to the shared preferences instance.
+/// The Settings scene's content (standard ⌘,): the save-location section
+/// bound to the shared preferences instance, plus the default-handler
+/// section (default-handler requirement).
 struct PreferencesView: View {
     var body: some View {
         // The shared instance. The Settings scene never opens on a test
@@ -33,7 +41,11 @@ struct PreferencesView: View {
         // total for the holder-nil case (PreferencesHolder's doc).
         Group {
             if let holder = PreferencesHolder.shared {
-                SaveLocationSection(model: holder.model)
+                VStack(alignment: .leading, spacing: 24) {
+                    SaveLocationSection(model: holder.model)
+                    Divider()
+                    DefaultHandlerSection()
+                }
             } else {
                 Text("Preferences are unavailable in this run.")
             }
@@ -136,6 +148,134 @@ private struct SaveLocationSection: View {
             Task { @MainActor in
                 model.update(saveLocation: .folder(url))
             }
+        }
+    }
+}
+
+// MARK: - Default-handler section (default-handler requirement)
+
+/// The "Default handler" controls: one button asking LaunchServices to
+/// make LittleTorrent the default for magnet: links and .torrent files,
+/// and a result sheet reporting what the system ACTUALLY did per kind
+/// (DefaultHandlerRegistration's ask + read-back report — the button
+/// never claims a registration the read-back does not confirm).
+///
+/// Why a button and not an automatic thing: the app's Info.plist
+/// declarations (project.yml) already make it a CANDIDATE for both
+/// kinds at every launch; the button is the sanctioned ask-the-system
+/// step (the macOS 12+ NSWorkspace setters — see
+/// DefaultHandlerRegistration.swift's header for the platform research).
+private struct DefaultHandlerSection: View {
+    /// The latest report, or nil (nothing invoked yet). Drives the sheet.
+    @State private var report: DefaultHandlerReport?
+    /// Guards against double invocation while a report is in flight (the
+    /// set-calls may defer until an asynchronous user-consent prompt —
+    /// the SDK's documented behavior).
+    @State private var isRegistering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Default handler")
+                .font(.headline)
+            Text("Open magnet links and .torrent files with LittleTorrent "
+                + "by default. macOS decides the default handler; this asks "
+                + "the system and reports what it actually set.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Button("Register as Default Handler…") {
+                isRegistering = true
+                Task { @MainActor in
+                    let result = await DefaultHandlerRegistration.register()
+                    report = result
+                    isRegistering = false
+                }
+            }
+            .disabled(isRegistering)
+        }
+        // The result sheet: the honest per-kind report plus the manual
+        // route when the system kept its own choice.
+        .sheet(item: $report) { report in
+            DefaultHandlerReportSheet(report: report)
+        }
+    }
+}
+
+/// The registration result sheet: one line per item kind (magnet links /
+/// .torrent files), then — when LittleTorrent is not (yet) the default
+/// for a kind — the manual fallback route, stated honestly.
+private struct DefaultHandlerReportSheet: View {
+    let report: DefaultHandlerReport
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(report.isFullyDefault
+                ? "LittleTorrent is now the default"
+                : "Registration result")
+                .font(.headline)
+            outcomeLine(
+                title: "Magnet links",
+                outcome: report.magnet)
+            outcomeLine(
+                title: ".torrent files",
+                outcome: report.torrentFile)
+            if !report.isFullyDefault {
+                // The honest guidance for the kinds that did NOT land:
+                // macOS leaves the final choice to the user, and Finder's
+                // Get Info → Open with → Change All is the supported
+                // route for document types. (URL schemes have no
+                // per-scheme Get Info UI — the system picks among
+                // declared candidates; the app declares Owner rank.)
+                Text("macOS leaves the default choice to you. To set it "
+                    + "manually: find LittleTorrent in Finder, choose "
+                    + "File → Get Info, then pick LittleTorrent under "
+                    + "“Open with:” and click “Change All…” for .torrent "
+                    + "files. For magnet links, macOS opens them with the "
+                    + "app you last chose (LittleTorrent declares itself "
+                    + "as a candidate).")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    /// One kind's outcome line: the kind's name, then what the system
+    /// says (the read-back — never the set-call's silence).
+    private func outcomeLine(
+        title: String,
+        outcome: DefaultHandlerOutcome
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(title + ":")
+                .fontWeight(.medium)
+            Text(text(for: outcome))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+    }
+
+    /// The outcome's rendered text. The OUTCOME itself is produced by
+    /// the unit-tested classification (DefaultHandlerRegistration
+    /// .classify — pinned in DefaultHandlerRegistrationTests); this
+    /// rendering is presentation and is deliberately not unit-tested.
+    private func text(for outcome: DefaultHandlerOutcome) -> String {
+        switch outcome {
+        case .isDefault:
+            return "LittleTorrent is the default handler."
+        case .handledBy(let app):
+            return "The system kept \(app) as the default."
+        case .noHandler:
+            return "The system has no default handler for this kind yet."
+        case .failed(let message):
+            return "The request failed: \(message)"
         }
     }
 }
