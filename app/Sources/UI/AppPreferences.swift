@@ -26,10 +26,18 @@
 //    field, not one blob. A missing or corrupt key degrades exactly that
 //    one field to its default, and the round-trip tests can name the
 //    field that broke (the 5a mutation-prove requirement).
-//  - `flush()` is the explicit durability point — step 6's pre-exit hook,
-//    to be called alongside `TorrentEngine.saveSessionState()` before the
-//    app quits (breakdown-5.md resolution 2 / cross-step assumption).
-//    Step 5 deliberately wires NO quit path; do not add one here.
+//  - `flush()` is an EXPOSED CALLABLE CONTRACT that the shipped quit path
+//    deliberately does NOT call — step 6 was completed manually (2026-
+//    12-27) and shipped without it. The quit path persists via
+//    `AppSessionHolder.persistForTermination` (sleep-controller detach +
+//    `persistTorrentStates()` + `TorrentEngine.saveSessionState()`, from
+//    ScriptingRegistration.swift's applicationShouldTerminate) and never
+//    touches preferences. WHY not flush(): the recorded 5a finding —
+//    `UserDefaults.synchronize()` is NOT a durability mechanism
+//    (cfprefsd's disk writes are phase-dependent; synchronize() does not
+//    accelerate them), while every prefs `set()` already completes
+//    in-process at mutation time. Full record: `PreferencesStore.flush()`'s
+//    doc comment below.
 //  - `TorrentStatusFilter.matches(_:)` is the bucket mapping. The spec
 //    grants executor latitude on where it lives; it is defined here (5a)
 //    so 5b's visibleRows pipeline consumes one mapping, never two:
@@ -309,9 +317,10 @@ struct AppPreferences: Codable, Equatable {
 /// Persists `AppPreferences` into a `UserDefaults` suite, one key per
 /// field (see the file header for why per-key).
 ///
-/// `flush()` is the explicit durability point: step 6's pre-exit hook,
-/// to be called alongside `TorrentEngine.saveSessionState()` before the
-/// app quits (breakdown-5.md resolution 2). Step 5 wires NO quit path.
+/// `flush()` is an exposed callable contract the shipped quit path
+/// deliberately does NOT call — see its method doc for the recorded 5a
+/// rationale (`synchronize()` is not a durability mechanism) and what the
+/// quit path actually does instead.
 struct PreferencesStore {
     private let defaults: UserDefaults
 
@@ -405,20 +414,34 @@ struct PreferencesStore {
                      forKey: Key.columnProgressWidth)
     }
 
-    /// The explicit durability point — step 6's pre-exit hook.
+    /// The explicit flush contract — EXPOSED as a callable, deliberately
+    /// NOT wired into the quit path. Step 6 was completed manually
+    /// (2026-12-27) and shipped without it; the only caller anywhere is
+    /// `AppPreferencesTests.testFlushDurability`, which pins the provable
+    /// half (the cross-instance read path over a saved suite — the
+    /// mutation-sensitivity record lives in that file's header).
     ///
-    /// `UserDefaults.synchronize()` asks the preferences daemon to push
-    /// pending writes to disk now. Apple's docs call the method
-    /// "unnecessary and shouldn't be used" — the daemon persists on its
-    /// own schedule. Measured 2026-12-24 (probe record in
-    /// AppPreferencesTests.swift's header): the daemon's disk writes for
-    /// a suite are phase-dependent (the identical write+flush sequence
-    /// landed at 1.83 s, 6.17 s, and never within 12 s across runs), and
-    /// synchronize() does not measurably accelerate them. This project
-    /// keeps the call as the documented, callable flush contract step 6
-    /// wires into the quit path — the intent is explicit and the call is
-    /// harmless when nothing is pending — but no step-5 claim may rest
-    /// on it forcing a timely disk write.
+    /// WHAT THE QUIT PATH ACTUALLY DOES instead: the app delegate's
+    /// `applicationShouldTerminate` (ScriptingRegistration.swift) calls
+    /// `AppSessionHolder.persistForTermination` — sleep-controller
+    /// detach + `persistTorrentStates()` (library + resume blobs) + the
+    /// engine's `saveSessionState()` — and never touches preferences.
+    ///
+    /// WHY flush() is not wired — the recorded 5a empirical finding (probe
+    /// record in AppPreferencesTests.swift's header, measured
+    /// 2026-12-24): `UserDefaults.synchronize()` asks cfprefsd to push
+    /// pending writes to disk, but the daemon's disk writes for a suite
+    /// are phase-dependent — the identical write+flush sequence landed at
+    /// 1.83 s, 6.17 s, and never within 12 s across runs, and
+    /// synchronize() does not measurably accelerate them (Apple's docs:
+    /// "unnecessary and shouldn't be used"). It is therefore NOT a
+    /// durability mechanism. Meanwhile every prefs `set()` in `save()`
+    /// completes IN-PROCESS at mutation time — later reads in the process
+    /// see the value immediately, and the daemon writes it whenever its
+    /// phase allows. A quit-path flush would add no observable durability
+    /// over the write-through-every-mutation design, so the call stays as
+    /// an explicit, callable contract only (harmless when nothing is
+    /// pending); no durability claim anywhere may rest on it.
     func flush() {
         defaults.synchronize()
     }
@@ -506,8 +529,9 @@ final class PreferencesModel: ObservableObject {
         store.save(merged)
     }
 
-    /// Passes through to `PreferencesStore.flush()` — step 6's pre-exit
-    /// hook (same contract; see there).
+    /// Passes through to `PreferencesStore.flush()` — the same
+    /// exposed-not-wired contract (see there for the recorded 5a
+    /// rationale and what the quit path does instead).
     func flush() {
         store.flush()
     }

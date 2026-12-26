@@ -68,6 +68,22 @@ struct LittleTorrentApp: App {
             // scene). See Theme.swift.
             TorrentListContainerView().tint(Theme.accent)
         }
+        // Default initial size (enhancement, user request 2026-12-27):
+        // "Set the default initial window width to about 25% larger than
+        // whatever it is." MEASURED baseline 900 pt → ×1.25 → 1125 pt;
+        // the height passes the measured default (450) through UNCHANGED —
+        // the requirement scopes to WIDTH. `.defaultSize(width:height:)`
+        // on the SCENE (macOS 13+, verified in the SDK's SwiftUI
+        // swiftinterface) is the sanctioned route: a content-level
+        // `.frame(width:)` would force a FIXED width and break user
+        // resizing, while `.defaultSize` sizes the window only when no
+        // saved frame restores over it — the frame-restoration
+        // interaction and the full measurement record live in
+        // `MainSceneDefaults`' doc comment below. Pinned by
+        // MainSceneDefaultsTests (the constants + the arithmetic against
+        // the measured baseline).
+        .defaultSize(width: MainSceneDefaults.width,
+                     height: MainSceneDefaults.height)
         // Properties sub-window (Properties requirement, 2026-12-26): a
         // SINGLE window whose content follows the torrent whose properties
         // was last invoked (AppSessionHolder.propertiesTargetID — the list
@@ -95,4 +111,66 @@ struct LittleTorrentApp: App {
             PreferencesView()
         }
     }
+}
+
+// MARK: - Main window default size (enhancement, 2026-12-27)
+
+/// The main window's DEFAULT initial size — the "25% larger default
+/// width" enhancement (user request, 2026-12-27: "Set the default
+/// initial window width to about 25% larger than whatever it is").
+/// Consumed by the main scene's `.defaultSize` above; pinned by
+/// MainSceneDefaultsTests.
+///
+/// MEASURED BASELINE — the method and the evidence (2026-12-27). Before
+/// this change NO `.defaultSize` existed anywhere in app/Sources (grep-
+/// verified), and the main content carries only `.frame(minWidth: 480,
+/// minHeight: 320)` (TorrentListContainerView) over a fully flexible
+/// interior (the Name column is `maxWidth: .infinity`, the List scrolls)
+/// — no determinate ideal width for SwiftUI's automatic window sizing to
+/// consume. The measurement is therefore the app's OWN persisted window
+/// frames — `defaults read com.littorrent.LittleTorrent`: AppKit's frame
+/// autosave keys ("NSWindow Frame <name>", the NSWindow
+/// `frameAutosaveName`/`setFrameUsingName:` mechanism in NSWindow.h),
+/// whose names match the two scene IDs ("main", "torrentProperties")
+/// exactly — positive evidence that these keys ARE the scene windows'
+/// frames. THREE independent never-resized windows all recorded 900 ×
+/// 450: the current "main" key, the stale pre-switch WindowGroup-era key
+/// (SwiftUI.WindowGroup<LittleTorrent.TorrentListContainerView>-1-…), and
+/// the Properties window's key — whose content has NO toolbar and the
+/// same minWidth-only constraint, so 900 × 450 is NOT toolbar-driven and
+/// NOT scene-type-driven: it is SwiftUI's fallback for flexible content.
+/// Positive control for the mechanism: the Settings window's key records
+/// 460 × 175, and PreferencesView carries a fixed `.frame(width: 460)` —
+/// the autosave keys track real window sizes, and content with a
+/// determinate width wins over the fallback. (What was NOT done: a live
+/// launch measurement — TCC blocks UI scripting/screenshots for agents,
+/// and a fresh-domain probe app would flash a window on the user's
+/// screen to measure a DIFFERENT content configuration than the real
+/// one; the persisted-frame evidence above is the real app's own
+/// behavior and is stronger.)
+///
+/// THE ARITHMETIC: 900 × 1.25 = 1125 (exact; the request says "about"
+/// 25% — the exact product is used, no rounding latitude needed).
+///
+/// FRAME-RESTORATION INTERACTION (documented honestly): AppKit persists
+/// the window frame under the scene's autosave key and RESTORES it at
+/// launch, OVERRIDING the scene's default size. A machine that already
+/// has a saved "NSWindow Frame main" (this host: 900 × 450) keeps
+/// opening at the saved size until that key is removed; the default
+/// applies to fresh launches — new installs, cleared window state. The
+/// requirement is the DEFAULT initial width, not resizing existing saved
+/// frames, so no saved frame is touched.
+///
+/// SCOPE: the main window only — "the default initial window width"
+/// (singular). The Properties window keeps its measured 900 × 450
+/// fallback and Settings keeps its content-fixed 460; neither is touched
+/// (noted, not changed).
+enum MainSceneDefaults {
+    /// Default initial width (pt): the measured baseline 900 × 1.25.
+    static let width: CGFloat = 1125
+    /// Default initial height (pt): the measured default, UNCHANGED —
+    /// the requirement scopes to width, and `.defaultSize(width:height:)`
+    /// takes both dimensions, so the height passes the measured value
+    /// through untouched.
+    static let height: CGFloat = 450
 }
