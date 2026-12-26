@@ -10,30 +10,36 @@
 // window).
 //
 // WHAT THIS MODEL IS: one torrent's live "properties" facts — the status
-// snapshot plus the two per-torrent queries the requirement names
-// (contents and piece status). It is the Properties window's single source
-// of truth; the view (TorrentPropertiesView.swift) is thin over it.
+// snapshot plus the three per-torrent queries the window shows (contents,
+// piece status, and — since the availability-grid redux — piece
+// availability). It is the Properties window's single source of truth; the
+// view (TorrentPropertiesView.swift) is thin over it.
 //
 // AUDIT FINDINGS THAT SHAPED THIS FILE (verified against the vendored
 // libtorrent @ f842b09 and the frozen protocol):
 //
-//  1. THE PIECE-AVAILABILITY GRID IS DROPPED — the requirement's own escape
-//     hatch ("If libtorrent gives us availability, then a piece-availability
-//     grid would be the second one. If not, drop it"). Evidence:
-//      - libtorrent HAS per-piece availability: `torrent_handle::
-//        piece_availability(std::vector<int>&)` (torrent_handle.hpp:1119)
-//        and whole-torrent scalars (`torrent_status::distributed_copies` /
-//        `distributed_full_copies` / `distributed_fraction`).
-//      - The FROZEN surface does NOT expose per-piece availability:
-//        `Torrent.pieceStatus()` returns `TorrentPieceStatus` — a Bool
-//        presence bitmap only — and `TorrentStatus.availability` is a
-//        whole-torrent SCALAR that the bridge hardcodes to 0.0 ("torrent_
-//        status carries no availability field at ABI 2",
-//        LibTorrentTorrent.mapStatus). There is no per-piece availability
-//        data anywhere on the frozen surface, and the surface is frozen —
-//        so the grid is dropped rather than the surface grown. The scalar
-//        is not displayed either: it reads 0.0 ("unknown") through the
-//        bridge, and rendering "0.0" as a fact would be a fabrication.
+//  1. THE AVAILABILITY GRID EXISTS NOW — the original requirement dropped
+//     it through its own escape hatch ("If not, drop it") because the
+//     frozen surface had no per-piece availability data. The 2026-12-26
+//     "Availability grid redux" decision (decisions.md) lifted the freeze
+//     for exactly this feature: `Torrent.pieceAvailability()` is on the
+//     protocol now (the one user-authorized addition; rationale in its doc
+//     comment). Its zero states, mirrored by the snapshot:
+//      - nil = the query failed or the torrent has no metadata (the bridge
+//        returns nil and the engine throws — same shape as files/pieces);
+//      - EMPTY = the honest "engine is not tracking availability" answer
+//        — libtorrent has no piece picker then: the torrent is
+//        complete/seeding (maybe_done_flushing drops the picker,
+//        torrent.cpp:9486-9500) or seed mode is on (init() never builds a
+//        picker, torrent.cpp:2125-2134). A merely paused/queued torrent
+//        HAS a picker and answers with zeros. Empty is a REAL answer,
+//        never nil.
+//     The whole-torrent SCALAR `TorrentStatus.availability` REMAINS
+//     bridge-hardcoded 0.0 and is still not displayed: populating it
+//     honestly would mean the mean of per-piece counts, which reads 0 for
+//     exactly the seeding/complete torrents where the protocol's
+//     "0.0 when unknown" would then lie about a healthy torrent — the
+//     ambiguity is recorded for a future decision, not guessed here.
 //
 //  2. THE PIECE GRID HAS EXACTLY TWO COLORS — green (present) and white
 //     (absent). The requirement asks for "other colors for other statuses
@@ -71,11 +77,11 @@
 //    removal racing the pass, or a transient query failure) keeps the LAST
 //    observation — the list view model's documented refresh pattern, applied
 //    identically. It never fabricates `.absent` for a present torrent.
-//  - `files()` / `pieceStatus()` throwing publishes nil for THAT section
-//    only (the no-metadata case: the bridge returns nil and the engine
-//    throws); the status snapshot still publishes. The view distinguishes
-//    "metadata not fetched yet" from "query failed" via
-//    `TorrentStatus.hasMetadata`.
+//  - `files()` / `pieceStatus()` / `pieceAvailability()` throwing
+//    publishes nil for THAT section only (the no-metadata case: the bridge
+//    returns nil and the engine throws); the status snapshot still
+//    publishes. The view distinguishes "metadata not fetched yet" from
+//    "query failed" via `TorrentStatus.hasMetadata`.
 
 import Foundation
 
@@ -83,11 +89,13 @@ import Foundation
 
 /// One refresh pass's facts for the Properties window.
 ///
-/// `files` and `pieces` are optionals because each query can fail
-/// independently (the no-metadata case makes BOTH throw; a transient failure
-/// can hit one alone). nil means "unavailable this pass" — never "empty":
-/// an empty-but-present list is the real answer for a metadata-bearing
-/// torrent with no files.
+/// `files`, `pieces` and `availability` are optionals because each query
+/// can fail independently (the no-metadata case makes ALL throw; a transient
+/// failure can hit one alone). nil means "unavailable this pass" — never
+/// "empty": an empty-but-present list is the real answer for a
+/// metadata-bearing torrent with no files, and an empty-but-present
+/// availability array is the real "engine is not tracking availability"
+/// answer (no piece picker: complete/seeding, or seed mode).
 struct TorrentPropertiesSnapshot: Equatable {
     /// The status snapshot this pass read (`Torrent.status()`).
     var status: TorrentStatus
@@ -96,6 +104,10 @@ struct TorrentPropertiesSnapshot: Equatable {
     /// The piece presence bitmap (`Torrent.pieceStatus()`), or nil when the
     /// query failed.
     var pieces: TorrentPieceStatus?
+    /// The per-piece availability counts (`Torrent.pieceAvailability()`),
+    /// or nil when the query failed. Empty-but-present is the real "not
+    /// tracked" answer — never conflated with nil.
+    var availability: [Int]?
 }
 
 /// The Properties window's content state, as published by the model.
@@ -157,7 +169,8 @@ final class TorrentPropertiesModel: ObservableObject {
     ///  - lookup nil -> `.absent` (keeps polling; self-healing);
     ///  - status() throws while the torrent IS present -> keep the last
     ///    observation (never `.absent`, never a wiped snapshot);
-    ///  - files()/pieceStatus() throwing -> nil for that section only;
+    ///  - files()/pieceStatus()/pieceAvailability() throwing -> nil for
+    ///    that section only;
     ///  - success -> `.available` with the whole snapshot.
     func refresh() async {
         guard let torrent = await lookup(torrentID) else {
@@ -169,12 +182,14 @@ final class TorrentPropertiesModel: ObservableObject {
         // observation (TorrentListViewModel.refreshStatuses' pattern). The
         // NEXT pass decides absence via the lookup (or re-reads cleanly).
         guard let status = try? await torrent.status() else { return }
-        // The two per-torrent queries fail independently (the no-metadata
-        // case throws BOTH; the view branches on hasMetadata to tell
-        // "not yet" from "failed").
+        // The per-torrent queries fail independently (the no-metadata case
+        // throws ALL; the view branches on hasMetadata to tell "not yet"
+        // from "failed").
         let files = try? await torrent.files()
         let pieces = try? await torrent.pieceStatus()
+        let availability = try? await torrent.pieceAvailability()
         state = .available(TorrentPropertiesSnapshot(
-            status: status, files: files, pieces: pieces))
+            status: status, files: files, pieces: pieces,
+            availability: availability))
     }
 }

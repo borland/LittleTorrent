@@ -1,8 +1,10 @@
 import Foundation
 @testable import LittleTorrent
 
-// In-memory test doubles for the FROZEN TorrentEngine / Torrent protocols
-// (Engine/ is frozen at c66f74f — these doubles implement the protocol as-is;
+// In-memory test doubles for the TorrentEngine / Torrent protocols (Engine/
+// was frozen at c66f74f; the ONE addition the user authorized against the
+// freeze — `pieceAvailability()`, availability-grid redux 2026-12-26 — is
+// implemented here too. The doubles implement the protocol as it stands;
 // they never extend it). XCTest migration task, 2026-12-24: the unit tests
 // drive the pure app-layer logic (view model, scripting executor, AE codec)
 // against these doubles — no libtorrent, no bridge, no window. The
@@ -27,6 +29,9 @@ enum FakeEngineError: Error {
     case filesThrew
     /// pieceStatus()' throw switch — same shape as filesThrew.
     case pieceStatusThrew
+    /// pieceAvailability()' throw switch — same shape as filesThrew
+    /// (availability-grid redux, 2026-12-26).
+    case pieceAvailabilityThrew
 }
 
 // MARK: - Status factory
@@ -152,13 +157,14 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         return blob
     }
 
-    // files() and pieceStatus() are NO LONGER inert: the Properties
-    // sub-window's model (TorrentPropertiesModel) calls both on every
-    // refresh pass. Configurable values + throw switches (the no-metadata
-    // case: the real bridge returns nil and the engine throws) + call
-    // counts (the plumbing proof). saveResumeData was the previous sole
-    // recorded exception (quit/restart persistence); these two joined it
-    // for the Properties requirement.
+    // files(), pieceStatus() and pieceAvailability() are NO LONGER inert:
+    // the Properties sub-window's model (TorrentPropertiesModel) calls all
+    // three on every refresh pass. Configurable values + throw switches
+    // (the no-metadata case: the real bridge returns nil and the engine
+    // throws) + call counts (the plumbing proof). saveResumeData was the
+    // previous sole recorded exception (quit/restart persistence); these
+    // joined it for the Properties requirement (availability-grid redux
+    // added the third).
     //
     // The rest of the frozen protocol: the app layer never calls these —
     // inert stubs, deliberately NOT recorded (a call here would be a view
@@ -171,6 +177,13 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         pieceCount: 0, pieceLength: 0, havePieces: [])
     private var storedPieceStatusError: Error?
     private var storedPieceStatusCallCount = 0
+    // pieceAvailability() (availability-grid redux, 2026-12-26): the
+    // Properties model calls it on every refresh pass, so it joins
+    // files()/pieceStatus() as configurable + recorded. Default EMPTY —
+    // the real engine's honest "not tracked" answer.
+    private var storedAvailability: [Int] = []
+    private var storedAvailabilityError: Error?
+    private var storedAvailabilityCallCount = 0
 
     /// The file list `files()` returns (default: empty — the inert-stub
     /// behavior the pre-Properties tests relied on).
@@ -208,6 +221,23 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         return storedPieceStatusCallCount
     }
 
+    /// The per-piece availability counts `pieceAvailability()` returns
+    /// (default: empty — the real engine's "not tracked" answer).
+    func setPieceAvailability(_ availability: [Int]) {
+        lock.lock(); storedAvailability = availability; lock.unlock()
+    }
+
+    /// Makes `pieceAvailability()` throw (nil clears the switch).
+    func setPieceAvailabilityError(_ error: Error?) {
+        lock.lock(); storedAvailabilityError = error; lock.unlock()
+    }
+
+    /// How many times `pieceAvailability()` was called.
+    var pieceAvailabilityCallCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return storedAvailabilityCallCount
+    }
+
     // The lock sections below live in SYNCHRONOUS helpers (the record()
     // idiom this file already uses): NSLock's lock/unlock are annotated
     // unavailable-from-async in current SDKs, and the file's pre-existing
@@ -231,6 +261,14 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         return (storedPieceStatus, storedPieceStatusError)
     }
 
+    /// Synchronous snapshot seam for pieceAvailability() (same shape).
+    private func takeAvailabilitySnapshot() -> (availability: [Int], error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        storedAvailabilityCallCount += 1
+        return (storedAvailability, storedAvailabilityError)
+    }
+
     func files() async throws -> [TorrentFile] {
         let snapshot = takeFilesSnapshot()
         if let error = snapshot.error { throw error }
@@ -241,6 +279,12 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         let snapshot = takePieceStatusSnapshot()
         if let error = snapshot.error { throw error }
         return snapshot.status
+    }
+
+    func pieceAvailability() async throws -> [Int] {
+        let snapshot = takeAvailabilitySnapshot()
+        if let error = snapshot.error { throw error }
+        return snapshot.availability
     }
 
     func filePriorities() async throws -> [FilePriority] { [] }

@@ -5,7 +5,9 @@
 // engine-implementation concepts, no libtorrent names. Foundation is limited
 // to portable types (Data, URL, Date). The protocol surface is frozen at
 // piece 2b's commit; later additions are orchestrator-approved boundary
-// changes.
+// changes. The ONE addition the user authorized against this freeze is
+// `Torrent.pieceAvailability()` (2026-12-26 "Availability grid redux",
+// decisions.md) — its doc comment carries the shape rationale.
 //
 // Threading contract (decision 2a-Q3): the whole public API is `async`.
 // Implementations own all engine-internal access on one serial queue and hop
@@ -154,6 +156,30 @@ protocol Torrent: Sendable {
     /// Piece count, piece length, and the per-piece presence bitmap.
     /// - Throws: if the torrent has no metadata or the query fails.
     func pieceStatus() async throws -> TorrentPieceStatus
+
+    /// Per-piece swarm availability, indexed by piece index (parallel to
+    /// `pieceStatus()`'s bitmap): each entry is the number of peers the
+    /// engine knows to have that piece — a COUNT, never a fraction, so
+    /// entries run from 0 (no known peer has the piece) upward.
+    ///
+    /// A bare `[Int]` rather than a wrapper struct: the piece count and
+    /// piece length are already carried by `pieceStatus()`, and duplicating
+    /// them here would create a second source of truth — when non-empty,
+    /// the array's own length IS the piece count. Portable Foundation shape
+    /// (a plain integer array), no engine specifics.
+    ///
+    /// An EMPTY result is the honest "not tracked" answer: engines may stop
+    /// tracking availability once the torrent itself is complete (and never
+    /// track it before metadata exists — that case throws, like
+    /// `pieceStatus()`).
+    ///
+    /// Boundary note: this member is the ONE addition the user authorized
+    /// against the 2b freeze on 2026-12-26 ("Availability grid redux",
+    /// decisions.md) — exemption for this feature only; the standing shape
+    /// constraints (portable types, no engine-specific details) still apply.
+    ///
+    /// - Throws: if the torrent has no metadata or the query fails.
+    func pieceAvailability() async throws -> [Int]
 
     // MARK: Peers & trackers
 

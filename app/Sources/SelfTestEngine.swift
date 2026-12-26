@@ -240,6 +240,40 @@ extension SelfTest {
                              + (status == nil ? " lastError=[\(pollError)]" : ""))
                 ok = ok && fileOK
 
+                // (2c) piece-availability leg (availability-grid redux,
+                // 2026-12-26): the REAL-engine proof the FakeEngine doubles
+                // cannot give — the vendored empty-vs-count semantics
+                // (torrent.cpp piece_availability clears the vector when
+                // there is no piece picker) and the bridge's NSData
+                // marshaling. Deterministic by construction: the fixture
+                // torrent HAS metadata by now (the poll above), so the
+                // query must not throw; the result length is EITHER 0 (no
+                // piece picker — complete/seeding, picker dropped, or seed
+                // mode) OR exactly the piece count
+                // pieceStatus() reports; values are peer counts, never
+                // negative. No new scenario, no new wall-clock: one extra
+                // pair of queries on a torrent this scenario already added.
+                var availabilityOK = false
+                var availabilityDetail = "torrent-handle-missing"
+                if let availabilityTorrent = await engine.torrent(id: fileID) {
+                    do {
+                        let pieces = try await availabilityTorrent.pieceStatus()
+                        let availability = try await availabilityTorrent.pieceAvailability()
+                        let countOK = availability.count == 0
+                            || availability.count == pieces.pieceCount
+                        let valuesOK = availability.allSatisfy { $0 >= 0 }
+                        availabilityOK = countOK && valuesOK
+                        availabilityDetail =
+                            "count=\(availability.count) pieces=\(pieces.pieceCount) "
+                            + "want count==0 or ==pieces; all values >= 0: \(valuesOK)"
+                    } catch {
+                        availabilityDetail = "error=\(error)"
+                    }
+                }
+                report(scenario, "piece-availability", passed: availabilityOK,
+                       detail: availabilityDetail)
+                ok = ok && availabilityOK
+
                 // (2b) keep-files leg — the retired `deletefiles` scenario's
                 // `delete-false-keeps` check, folded in by the 2026-12-26
                 // trim (2026-12-26 review fix: the trim had left this

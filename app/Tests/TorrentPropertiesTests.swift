@@ -20,17 +20,25 @@ import XCTest
 //  - PropertiesEnablement: the requirement's "When one torrent is selected"
 //    rule as a total function (0 / 1 / many);
 //  - TorrentPropertiesModel.refresh()'s contract over FakeEngine: the
-//    snapshot plumbing (status + files + pieces, with call counts), the
-//    absent state for an unknown id, absence-is-not-terminal (self-heal),
-//    transient status throws keeping the last observation, and per-query
-//    failures publishing nil sections (the no-metadata shape);
+//    snapshot plumbing (status + files + pieces + availability, with call
+//    counts), the absent state for an unknown id, absence-is-not-terminal
+//    (self-heal), transient status throws keeping the last observation,
+//    and per-query failures publishing nil sections (the no-metadata
+//    shape) — including the availability grid's empty-is-real-answer
+//    distinction (availability-grid redux, 2026-12-26);
+//  - AvailabilityCellLevel: the availability grid's four count-to-color
+//    bands, boundary-pinned (0/1/2/4/5) with the negative clamp;
+//  - PropertiesPresentation.availabilityCaption: the rarest/mean/most-
+//    common formatter (and its total-over-empty guard);
 //  - the AppSessionHolder engine seam the window's lookup closure rides
 //    (nil before bootstrap / for unknown ids; the live handle after).
 //
-// The availability-grid DROP is a documented audit finding (libtorrent has
-// piece_availability; the frozen surface does not) — there is nothing to
-// test for data that is deliberately not on the surface; the finding lives
-// in TorrentPropertiesModel.swift's header.
+// The availability grid's DROP was the original audit finding (the frozen
+// surface had no per-piece availability); the 2026-12-26 "Availability
+// grid redux" decision lifted the freeze for exactly this feature and the
+// grid exists now — the REAL-engine leg of the new surface (vendored
+// empty-vs-count semantics, bridge marshaling) is pinned by the addremove
+// selftest scenario; everything pure lives here.
 
 final class TorrentPropertiesTests: XCTestCase {
 
@@ -124,6 +132,42 @@ final class TorrentPropertiesTests: XCTestCase {
         XCTAssertEqual(PieceCellColor.color(have: false), .notDownloaded)
     }
 
+    func testAvailabilityCellLevelBands() {
+        // The four bands, BOUNDARY-pinned: every edge of every band is a
+        // distinct assertion, so moving a threshold (2->3, 4->5) fails a
+        // leg — mutation-provable.
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: 0), .unavailable)
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: 1), .rare)
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: 2), .moderate)
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: 4), .moderate)
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: 5), .healthy)
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: 100_000), .healthy)
+        // Negative input clamps to .unavailable (defensive totality —
+        // counts are engine facts and never negative).
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: -1), .unavailable)
+        XCTAssertEqual(AvailabilityCellLevel.level(availability: Int.min), .unavailable)
+    }
+
+    func testAvailabilityCaptionFormatter() {
+        // rarest / mean / most-common, en_US_POSIX-pinned decimal.
+        XCTAssertEqual(
+            PropertiesPresentation.availabilityCaption(availability: [0, 2, 4]),
+            "availability: rarest 0 · mean 2.0 · most common 4 peers")
+        // Mean is one decimal (4/3 = 1.333... -> "1.3"); rarest/most-
+        // common come from min/max, not from the mean.
+        XCTAssertEqual(
+            PropertiesPresentation.availabilityCaption(availability: [1, 1, 2]),
+            "availability: rarest 1 · mean 1.3 · most common 2 peers")
+        // Uniform swarm: min == max, still a valid caption.
+        XCTAssertEqual(
+            PropertiesPresentation.availabilityCaption(availability: [7, 7]),
+            "availability: rarest 7 · mean 7.0 · most common 7 peers")
+        // Empty input is unreachable from the view (it branches to the
+        // not-tracked copy first) — the formatter stays total.
+        XCTAssertEqual(
+            PropertiesPresentation.availabilityCaption(availability: []), "")
+    }
+
     func testEnablementExactlyOneRule() {
         let rowA = TorrentRow(id: "a", name: "", progress: 0.0, state: nil)
         let rowB = TorrentRow(id: "b", name: "", progress: 0.0, state: nil)
@@ -177,8 +221,10 @@ final class TorrentPropertiesTests: XCTestCase {
         let pieces = TorrentPieceStatus(
             pieceCount: 4, pieceLength: 512,
             havePieces: [true, true, false, false])
+        let availability = [0, 1, 3, 7]
         torrent.setFiles(files)
         torrent.setPieceStatus(pieces)
+        torrent.setPieceAvailability(availability)
 
         let model = await makeModel(engine: engine, id: id)
         await model.refresh()
@@ -194,12 +240,14 @@ final class TorrentPropertiesTests: XCTestCase {
         // The status snapshot rides through untouched ...
         XCTAssertEqual(snapshot.status.name, "test.iso")
         XCTAssertEqual(snapshot.status.state, .downloading)
-        // ... and both per-torrent queries land in the snapshot.
+        // ... and all three per-torrent queries land in the snapshot.
         XCTAssertEqual(snapshot.files, files)
         XCTAssertEqual(snapshot.pieces, pieces)
+        XCTAssertEqual(snapshot.availability, availability)
         // The plumbing proof: each query was called exactly once this pass.
         XCTAssertEqual(torrent.filesCallCount, 1)
         XCTAssertEqual(torrent.pieceStatusCallCount, 1)
+        XCTAssertEqual(torrent.pieceAvailabilityCallCount, 1)
     }
 
     func testRefreshAbsentWhenTorrentUnknown() async {
@@ -334,6 +382,52 @@ final class TorrentPropertiesTests: XCTestCase {
             + "publishes nil, never an empty bitmap")
         XCTAssertEqual(snapshot.files?.count, 1)
         XCTAssertEqual(snapshot.status.name, "test.iso")
+    }
+
+    func testAvailabilityQueryFailurePublishesNilAvailability() async throws {
+        let engine = FakeEngine()
+        let (id, torrent) = try await addFakeTorrent(to: engine)
+        // The no-metadata shape for the THIRD query: it fails INDEPENDENTLY
+        // of files/pieces, and the rest of the snapshot still publishes.
+        torrent.setPieceAvailabilityError(FakeEngineError.pieceAvailabilityThrew)
+        torrent.setPieceStatus(TorrentPieceStatus(
+            pieceCount: 2, pieceLength: 1024, havePieces: [true, false]))
+
+        let model = await makeModel(engine: engine, id: id)
+        await model.refresh()
+        let state = await model.state
+        guard case .available(let snapshot) = state else {
+            XCTFail("a pieceAvailability() failure must not sink the snapshot")
+            return
+        }
+        XCTAssertNil(snapshot.availability, "a failed pieceAvailability() "
+            + "query publishes nil (\"unavailable\"), never an empty array "
+            + "(the real \"not tracked\" answer)")
+        XCTAssertEqual(snapshot.pieces?.pieceCount, 2)
+        XCTAssertEqual(snapshot.status.name, "test.iso")
+    }
+
+    func testAvailabilityEmptyIsTheRealNotTrackedAnswer() async throws {
+        let engine = FakeEngine()
+        let (id, torrent) = try await addFakeTorrent(to: engine)
+        // The EMPTY array is a real query ANSWER (the engine is not tracking
+        // availability — no piece picker: complete/seeding or seed mode), NOT a
+        // failure: it must publish as [] and stay distinguishable from the
+        // nil (failed) case above. The FakeTorrent default is [] — setting
+        // it explicitly makes the leg's intent load-bearing.
+        torrent.setPieceAvailability([])
+
+        let model = await makeModel(engine: engine, id: id)
+        await model.refresh()
+        let state = await model.state
+        guard case .available(let snapshot) = state else {
+            XCTFail("a successful empty availability query must publish "
+                + ".available, got \(state)")
+            return
+        }
+        XCTAssertNotNil(snapshot.availability, "an empty availability array "
+            + "is a real answer — it must NOT collapse to nil")
+        XCTAssertEqual(snapshot.availability, [])
     }
 
     // MARK: The holder's engine seam (the window's lookup path)

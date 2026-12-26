@@ -16,15 +16,18 @@
 // 's header: the frozen surface's pieceStatus() is a Bool bitmap; libtorrent's
 // richer per-piece states never reach it).
 //
-// THE AVAILABILITY GRID IS DELIBERATELY ABSENT — the requirement's escape
-// hatch ("If libtorrent gives us availability, then a piece-availability
-// grid would be the second one. If not, drop it") fired: libtorrent has
-// per-piece availability (torrent_handle::piece_availability), but the
-// FROZEN engine surface exposes no per-piece availability data at all (and
-// its whole-torrent scalar reads 0.0/"unknown" through the bridge), so the
-// grid is dropped rather than the frozen surface grown. Full evidence in
-// TorrentPropertiesModel.swift's header. Do not re-add it without an
-// orchestrator-approved boundary change.
+// THE AVAILABILITY GRID EXISTS — the original requirement dropped it
+// through its escape hatch ("If not, drop it") because the frozen surface
+// had no per-piece availability data; the 2026-12-26 "Availability grid
+// redux" decision (decisions.md) lifted the freeze for exactly this
+// feature and `Torrent.pieceAvailability()` is on the protocol now. It
+// renders as the SECOND grid, same Canvas/batched-fill pattern and same
+// refresh contract as the piece-status grid, with a four-band count-to-
+// color ramp instead of two states (AvailabilityCellLevel — the mapping
+// is a documented judgment call). The whole-torrent scalar
+// TorrentStatus.availability is STILL not displayed (bridge-hardcoded 0.0;
+// the honest-population ambiguity is recorded in TorrentPropertiesModel's
+// header).
 //
 // WINDOW MECHANICS (documented decision): a SINGLE `Window` scene whose
 // content follows the torrent whose properties was last invoked, tracked
@@ -123,9 +126,54 @@ enum PropertiesPresentation {
                 + "appear here."
     }
 
+    /// Shown for a metadata-bearing torrent whose availability query
+    /// answered EMPTY — the real "not tracked" answer: libtorrent has no
+    /// piece picker then — complete/seeding (the picker is dropped once
+    /// every piece is present, torrent.cpp:9486-9500) or seed mode
+    /// (torrent.cpp:2125-2134). The user-facing copy below is deliberately
+    /// looser ("complete, or it has not started downloading"): it stays
+    /// honest for every reachable case — seed-mode torrents fit the second
+    /// clause.
+    static let availabilityNotTrackedMessage =
+        "Piece availability is not being tracked right now — the torrent "
+        + "is complete, or it has not started downloading."
+
+    /// The Availability section's placeholder when `pieceAvailability()`
+    /// failed — same hasMetadata branch as the Pieces placeholder.
+    static func availabilityUnavailable(hasMetadata: Bool) -> String {
+        hasMetadata
+            ? "Piece availability is unavailable (the query failed)."
+            : "Metadata has not been fetched yet — the availability grid "
+                + "will appear here."
+    }
+
     /// The legend captions beside the grid's color swatches.
     static let legendDownloaded = "Downloaded"
     static let legendNotDownloaded = "Not downloaded"
+
+    /// The availability grid's legend captions — the four bands of
+    /// AvailabilityCellLevel, labeled with the peer counts they mean.
+    static let legendUnavailable = "No peers (0)"
+    static let legendRare = "Rare (1)"
+    static let legendModerate = "Moderate (2–4)"
+    static let legendHealthy = "Healthy (5+)"
+
+    /// The Availability section's caption: the rarest / mean / most-common
+    /// of the per-piece counts ("availability: rarest 0 · mean 3.2 · most
+    /// common 12 peers"). Empty input is unreachable from the view (it
+    /// branches to the not-tracked copy first); the guard keeps the
+    /// formatter total. en_US_POSIX-pinned decimal, the sizeText/speedText
+    /// discipline.
+    static func availabilityCaption(availability: [Int]) -> String {
+        guard !availability.isEmpty,
+              let rarest = availability.min(),
+              let mostCommon = availability.max() else { return "" }
+        let mean = Double(availability.reduce(0, +)) / Double(availability.count)
+        return String(format: "availability: rarest %d · mean %.1f · "
+            + "most common %d peers",
+                      locale: Locale(identifier: "en_US_POSIX"),
+                      arguments: [rarest, mean, mostCommon])
+    }
 
     // MARK: Sizes
 
@@ -271,6 +319,48 @@ enum PieceCellColor: Equatable {
     }
 }
 
+/// The availability grid's cell levels — the COUNT-to-COLOR mapping,
+/// pinned as a PURE VALUE TYPE (the PieceCellColor discipline): the bands
+/// are app-layer logic the unit tests pin headlessly, and pinning the Color
+/// mapping instead would drag SwiftUI's Color — a UI type — into the test
+/// target. (Color IS Equatable — the reason is test layering, not
+/// Equatable-ness. The pre-existing PieceCellColor comment above states the
+/// same rule with the older, imprecise rationale.)
+///
+/// THE MAPPING IS A DOCUMENTED JUDGMENT CALL. `Torrent.pieceAvailability()`
+/// carries integer COUNTS (peers known to have the piece), unbounded above
+/// and swarm-size dependent. A ramp normalized to the swarm's own maximum
+/// would look identical for a 2-peer and a 200-peer torrent, hiding the
+/// absolute scarcity that matters ("can this torrent even be had?").
+/// FIXED bands on the absolute count were chosen instead, mirroring the
+/// picker's own scarcity notion (a piece the picker sees zero availability
+/// for is never requested from the current peers):
+///  - 0     -> .unavailable (RED): no connected peer has the piece — the
+///             alarming case the grid exists to show;
+///  - 1     -> .rare (ORANGE): a single source; one peer leaving makes the
+///             piece unavailable;
+///  - 2...4 -> .moderate (YELLOW): usable redundancy;
+///  - 5+    -> .healthy (GREEN): comfortable redundancy.
+/// Negative input clamps to .unavailable (defensive totality — counts are
+/// engine facts and never negative).
+enum AvailabilityCellLevel: Equatable {
+    case unavailable
+    case rare
+    case moderate
+    case healthy
+
+    /// The banding: count -> level. Total over all Int (negative clamps to
+    /// .unavailable).
+    static func level(availability count: Int) -> AvailabilityCellLevel {
+        switch count {
+        case ...0: return .unavailable
+        case 1: return .rare
+        case 2...4: return .moderate
+        default: return .healthy
+        }
+    }
+}
+
 /// The Properties invocation's enablement rule — the requirement's own
 /// wording ("When ONE torrent is selected") as a pure function.
 ///
@@ -379,6 +469,7 @@ struct TorrentPropertiesContentView: View {
                     detailsSection(snapshot.status)
                     contentsSection(snapshot)
                     piecesSection(snapshot)
+                    availabilitySection(snapshot)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -489,10 +580,9 @@ struct TorrentPropertiesContentView: View {
 
     /// The Pieces section: the requirement's piece-status grid (green =
     /// present, white = absent — the two-state collapse is documented on
-    /// PieceCellColor). The AVAILABILITY grid is deliberately absent (the
-    /// file header's escape-hatch finding). nil pieces branches on
-    /// hasMetadata like Contents; an empty bitmap is the real answer for a
-    /// metadata-bearing torrent with no pieces.
+    /// PieceCellColor). nil pieces branches on hasMetadata like Contents;
+    /// an empty bitmap is the real answer for a metadata-bearing torrent
+    /// with no pieces.
     private func piecesSection(_ snapshot: TorrentPropertiesSnapshot) -> some View {
         GroupBox("Pieces") {
             if let pieces = snapshot.pieces {
@@ -541,6 +631,69 @@ struct TorrentPropertiesContentView: View {
             }
         }
         .font(.caption)
+    }
+
+    /// The Availability section: the requirement's SECOND grid — per-piece
+    /// swarm availability (availability-grid redux, 2026-12-26), the
+    /// four-band count-to-color ramp documented on AvailabilityCellLevel.
+    /// nil availability branches on hasMetadata like Pieces; an EMPTY
+    /// array is the real "engine is not tracking availability" answer
+    /// (no piece picker: complete/seeding, or seed mode — see
+    /// availabilityNotTrackedMessage) — never conflated with nil.
+    private func availabilitySection(_ snapshot: TorrentPropertiesSnapshot) -> some View {
+        GroupBox("Availability") {
+            if let availability = snapshot.availability {
+                if availability.isEmpty {
+                    Text(PropertiesPresentation.availabilityNotTrackedMessage)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(PropertiesPresentation.availabilityCaption(
+                        availability: availability))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    availabilityLegend
+                    AvailabilityGridView(availability: availability)
+                        .frame(height: PropertiesPresentation.pieceGridHeight)
+                }
+            } else {
+                Text(PropertiesPresentation.availabilityUnavailable(
+                    hasMetadata: snapshot.status.hasMetadata))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// The availability grid's legend: the four bands' swatches (the
+    /// yellow swatch carries the same thin border the piece legend's white
+    /// one uses — pale fills need an edge against the light-mode window
+    /// background; the grid cells themselves sit on the plate).
+    private var availabilityLegend: some View {
+        HStack(spacing: 16) {
+            availabilitySwatch(.red, PropertiesPresentation.legendUnavailable)
+            availabilitySwatch(.orange, PropertiesPresentation.legendRare)
+            availabilitySwatch(.yellow, PropertiesPresentation.legendModerate)
+            availabilitySwatch(.green, PropertiesPresentation.legendHealthy)
+        }
+        .font(.caption)
+    }
+
+    /// One legend entry: an 8 pt swatch + its caption. The pale fill
+    /// (yellow) gets a thin gray border so it stays visible in light mode
+    /// — the same treatment the piece legend's white swatch uses.
+    private func availabilitySwatch(_ color: Color, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(color)
+                .overlay {
+                    if color == .yellow {
+                        RoundedRectangle(cornerRadius: 1)
+                            .strokeBorder(Color.gray.opacity(0.6),
+                                          lineWidth: 0.5)
+                    }
+                }
+                .frame(width: 8, height: 8)
+            Text(label)
+        }
     }
 }
 
@@ -621,5 +774,80 @@ struct PieceStatusGridView: View {
         }
         ctx.fill(downloaded, with: .color(.green))
         ctx.fill(notDownloaded, with: .color(.white))
+    }
+}
+
+// MARK: - Availability grid
+
+/// The piece-AVAILABILITY grid: the same ONE-Canvas / batched-path-fill
+/// pattern and bounded-ScrollView viewport as PieceStatusGridView (the
+/// file header's scale decision applies identically — piece counts reach
+/// tens of thousands), with FOUR color bands instead of two
+/// (AvailabilityCellLevel — the count-to-color mapping and its rationale).
+///
+/// Same layout math (PieceGridMetrics — one layout truth for both grids),
+/// same plate, same redraw-per-pass story as the piece grid.
+struct AvailabilityGridView: View {
+    /// The per-piece availability counts — one entry per piece, in piece
+    /// order (Torrent.pieceAvailability(); length == piece count by the
+    /// engine's contract when non-empty).
+    let availability: [Int]
+
+    /// The plate behind the cells — the SAME gray the piece grid uses (one
+    /// visual vocabulary for the two grids; the 1 pt spacing shows it so
+    /// adjacent same-color cells stay legible).
+    static let plateColor = Color.gray.opacity(0.2)
+
+    var body: some View {
+        // The outer GeometryReader measures the VIEWPORT (the caller fixes
+        // the height via .frame); the columns it yields are captured into
+        // the draw closure — identical wiring to PieceStatusGridView.
+        GeometryReader { proxy in
+            let columns = PieceGridMetrics.columns(forWidth: proxy.size.width)
+            let rows = PieceGridMetrics.rowCount(
+                pieceCount: availability.count, columns: columns)
+            ScrollView([.vertical]) {
+                Canvas { ctx, size in
+                    Self.draw(availability, columns: columns,
+                              canvasSize: size, into: &ctx)
+                }
+                .frame(height: PieceGridMetrics.contentHeight(rows: rows))
+            }
+        }
+    }
+
+    /// Draws the whole grid: one plate fill + ONE path fill per band (four
+    /// fills total — the batching is the scale story, same as
+    /// PieceStatusGridView.draw; the band lookup is AvailabilityCellLevel's
+    /// pinned mapping).
+    static func draw(
+        _ availability: [Int], columns: Int, canvasSize: CGSize,
+        into ctx: inout GraphicsContext
+    ) {
+        let rows = PieceGridMetrics.rowCount(
+            pieceCount: availability.count, columns: columns)
+        let gridHeight = PieceGridMetrics.contentHeight(rows: rows)
+        // The plate: the full canvas width, the grid's content height.
+        ctx.fill(
+            Path(CGRect(x: 0, y: 0, width: canvasSize.width, height: gridHeight)),
+            with: .color(plateColor))
+        // Batch every cell into its band's path — four fills total.
+        var unavailable = Path()
+        var rare = Path()
+        var moderate = Path()
+        var healthy = Path()
+        for (index, count) in availability.enumerated() {
+            let rect = PieceGridMetrics.cellRect(index: index, columns: columns)
+            switch AvailabilityCellLevel.level(availability: count) {
+            case .unavailable: unavailable.addRect(rect)
+            case .rare: rare.addRect(rect)
+            case .moderate: moderate.addRect(rect)
+            case .healthy: healthy.addRect(rect)
+            }
+        }
+        ctx.fill(unavailable, with: .color(.red))
+        ctx.fill(rare, with: .color(.orange))
+        ctx.fill(moderate, with: .color(.yellow))
+        ctx.fill(healthy, with: .color(.green))
     }
 }

@@ -60,6 +60,11 @@ enum LibTorrentEngineError: Error {
     /// A per-torrent piece-status query failed (torrent removed, no metadata
     /// yet, or the bridge refused the query) — piece 2g.
     case pieceQueryFailed(id: TorrentID)
+    /// A per-torrent piece-availability query failed (torrent removed, no
+    /// metadata yet, or the bridge refused the query) — availability-grid
+    /// redux, 2026-12-26. An EMPTY result is NOT a failure: it is the
+    /// honest "engine is not tracking availability" answer.
+    case pieceAvailabilityQueryFailed(id: TorrentID)
     /// A per-torrent peer-list query failed (torrent removed, or the bridge
     /// refused the query) — piece 2h. An EMPTY peer list is not a failure: it
     /// is the normal state for a torrent that cannot announce.

@@ -25,6 +25,10 @@ import Foundation
 // Piece 2j implements `saveResumeData()` — the async, alert-correlated
 // fastresume request (see the engine's ResumeRequestRegistry).
 //
+// Availability-grid redux (2026-12-26) added `pieceAvailability()` — the
+// ONE protocol addition the user authorized against the 2b freeze
+// (decisions.md; see EngineProtocols.swift's doc comment).
+//
 // EVERY mutator 2i added is asynchronous inside libtorrent, so anything that
 // writes and then reads back must poll — see the per-member comments and
 // LTSession.h's TIMING notes. `save_resume_data` is the same class of
@@ -238,6 +242,54 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                 }
                 continuation.resume(returning: Self.mapPieceStatus(raw))
             }
+        }
+    }
+
+    // MARK: Piece availability (availability-grid redux, 2026-12-26)
+
+    /// Per-piece swarm availability counts, indexed by piece index.
+    ///
+    /// The bridge hands back one host-order int32 per piece; an EMPTY
+    /// result is the honest "the engine is not tracking availability"
+    /// answer (no piece picker: complete/seeding — the picker is dropped
+    /// then — or seed mode) and is returned as an empty
+    /// array, NOT thrown. Only a query the bridge could not answer at all
+    /// throws (no session, unknown torrent, no metadata).
+    func pieceAvailability() async throws -> [Int] {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<[Int], Error>) in
+            queue.async {
+                // nil = torrent removed, no metadata yet, or the bridge
+                // refused. (Swift imports -pieceAvailabilityForTorrent: as
+                // pieceAvailability(forTorrent:).)
+                guard let raw = self.session.pieceAvailability(forTorrent: self.id) else {
+                    continuation.resume(
+                        throwing: LibTorrentEngineError.pieceAvailabilityQueryFailed(
+                            id: self.id))
+                    return
+                }
+                continuation.resume(returning: Self.mapPieceAvailability(raw))
+            }
+        }
+    }
+
+    /// Maps the bridge's raw per-piece availability blob onto [Int].
+    ///
+    /// Marshaling cost (the 100k+ piece question): the blob is 4 bytes per
+    /// piece (400 KB at 100k pieces) and the conversion is one linear pass
+    /// — the same order as the presence-bitmap path above (1 byte per
+    /// piece), on the Properties window's ~1 s cadence, and ONLY while the
+    /// window is open. Caching was considered and rejected: the counts
+    /// change with every peer connect/disconnect, so a cache would serve
+    /// stale cells, and the pass itself is microseconds.
+    private static func mapPieceAvailability(_ raw: Data) -> [Int] {
+        let stride = MemoryLayout<Int32>.size
+        guard raw.count >= stride else { return [] }
+        // Trailing partial-int bytes (a corrupted blob) are dropped, not
+        // read as a value — count truncation, matching the bridge's
+        // whole-int32 writes.
+        return raw.withUnsafeBytes { bytes in
+            bytes.bindMemory(to: Int32.self).map { Int($0) }
         }
     }
 

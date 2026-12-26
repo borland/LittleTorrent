@@ -938,6 +938,45 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     return out;
 }
 
+- (nullable NSData *)pieceAvailabilityForTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return nil;
+    }
+    std::shared_ptr<const lt::torrent_info> ti = h.torrent_file();
+    if (!ti) {
+        return nil;
+    }
+    // torrent_handle::piece_availability(std::vector<int>&) fills one count
+    // per piece (torrent_handle.hpp @ f842b09:1114-1119): the number of
+    // peers advertising the piece plus the connected-seed count
+    // (piece_picker.cpp get_availability @ f842b09:3349-3358 —
+    // `*j = i->peer_count + m_seeds`). It is a SYNCHRONOUS call onto the
+    // torrent's thread (torrent_handle.cpp:307 sync_call), so it is safe
+    // from the engine's serial queue.
+    //
+    // Empty-result semantics (verified against the vendored source, not
+    // guessed): torrent::piece_availability (torrent.cpp:6138-6150) CLEARS
+    // the vector when the torrent has no piece picker — reachable when the
+    // torrent is complete/seeding (maybe_done_flushing drops the picker,
+    // torrent.cpp:9486-9500) or in seed mode (init() skips picker creation,
+    // torrent.cpp:2125-2134); a merely paused/queued torrent still HAS a
+    // picker and answers with zeros. It ASSERTS valid metadata, which the
+    // torrent_file() guard above guarantees.
+    std::vector<int> avail;
+    h.piece_availability(avail);
+    if (avail.empty()) {
+        // The honest "not tracked" answer — a real result, not a failure.
+        return [NSData data];
+    }
+    // One int32 per piece, host byte order (the blob never leaves the
+    // process — see the header's doc). A single memcpy of the vector's
+    // contiguous storage: no per-element boxing, so a 100k-piece torrent
+    // marshals as 400 KB in one copy.
+    return [NSData dataWithBytes:&avail[0] length:avail.size() * sizeof(int)];
+}
+
 // MARK: Peers & trackers (piece 2h)
 
 // Unlike the piece-2g queries, neither of these requires metadata: peers and

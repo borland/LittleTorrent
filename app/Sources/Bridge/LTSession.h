@@ -310,6 +310,7 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 ///   -filePrioritiesForTorrent      raw download priorities
 ///   -setFilePrioritiesForTorrent   set every file's priority
 ///   -pieceInfoForTorrent           raw piece facts (LTPieceInfo)
+///   -pieceAvailabilityForTorrent   raw per-piece availability counts
 ///   -peersForTorrent               raw peer list (LTPeer)
 ///   -trackersForTorrent            raw announce entries (LTTracker)
 ///   -setGlobalDownloadLimit etc.   session-wide rate limits (piece 2i)
@@ -539,6 +540,25 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// Piece count, piece length and per-piece presence for a torrent (see
 /// LTPieceInfo), or nil under the same conditions as -filesForTorrent:.
 - (nullable LTPieceInfo *)pieceInfoForTorrent:(NSString *)infoHash;
+
+/// Per-piece availability counts for a torrent (availability-grid redux,
+/// 2026-12-26 — the user-authorized Engine-surface addition): ONE
+/// 32-BIT INTEGER PER PIECE, indexed by piece index, in host byte order
+/// (the blob is produced and consumed inside this process, so no
+/// byte-order conversion happens or is needed). Each value is the number
+/// of peers the session knows to have that piece — a count, never a
+/// fraction.
+///
+/// An EMPTY blob means the engine is not tracking availability: libtorrent
+/// has no piece picker then — the torrent is complete/seeding (the picker is
+/// dropped once every piece is present, torrent.cpp maybe_done_flushing
+/// @9486-9500) or seed mode is on (init() never builds a picker, torrent.cpp
+/// @2125-2134). A merely paused/queued torrent DOES have a picker and
+/// answers with zeros, not empty. `nil` means the query could not be
+/// answered at all: the session is not running, the
+/// info-hash is unknown, or the torrent has no metadata yet — the same
+/// conditions as -pieceInfoForTorrent:.
+- (nullable NSData *)pieceAvailabilityForTorrent:(NSString *)infoHash;
 
 // MARK: Peers & trackers (piece 2h)
 
