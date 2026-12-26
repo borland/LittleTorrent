@@ -39,7 +39,8 @@
 //  - `.moving`            -> arrow.right.arrow.left, .secondary
 //        Files relocating to a new save path — the horizontal transfer
 //        glyph (chosen over the busier four-direction "move" glyph for
-//        visual lightness in the 96 pt status column).
+//        visual lightness in the status column — resizable, 120 pt
+//        default since the 2026-12-27 width fix; TorrentColumnWidths).
 //  - `nil` (no refresh has observed a state — a just-added row, 3b) has
 //        NO pill: the row keeps the em-dash placeholder text
 //        (`RowPresentation.unknownStateText`) — same "unknown is not a

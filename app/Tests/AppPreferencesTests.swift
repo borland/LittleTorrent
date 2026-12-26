@@ -116,11 +116,16 @@ final class AppPreferencesTests: XCTestCase {
         // (the 5a mutation-prove requirement — per-key storage makes the
         // failure attributable to one field).
         let store = PreferencesStore(defaults: defaults)
-        let original = AppPreferences(
+        var original = AppPreferences(
             saveLocation: .folder(URL(fileURLWithPath: "/Users/tester/☃ my downloads")),
             nameFilter: "mörkeys ☃",
             statusFilter: .seeding,
             rowSort: .progress)
+        // The resizable list columns (UI bug fix, 2026-12-27) join the
+        // every-field sweep: in-band, distinctive values that the
+        // store's sanitize pass leaves untouched.
+        original.columnWidths = TorrentColumnWidths(
+            statusWidth: 137, progressWidth: 158)
         store.save(original)
 
         let loaded = store.load()
@@ -128,6 +133,8 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertEqual(loaded.nameFilter, original.nameFilter, "nameFilter")
         XCTAssertEqual(loaded.statusFilter, original.statusFilter, "statusFilter")
         XCTAssertEqual(loaded.rowSort, original.rowSort, "rowSort")
+        XCTAssertEqual(loaded.columnWidths, original.columnWidths,
+                       "columnWidths")
     }
 
     func testCorruptKeyDegradesOnlyThatField() {

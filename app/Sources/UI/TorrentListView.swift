@@ -16,9 +16,12 @@
 // TEXT NUMBER (progressText) as the readout beside it (the verified 3c
 // formatter is NOT discarded — the bar is the requirement, the number is
 // the readout). The column-headers requirement adds a sticky Name | Status
-// | Progress header above the list (widths shared with the rows via
-// `TorrentListColumns`) and a per-row caption line with the download/upload
-// speeds and the connected peer/seed counts (formatters: RowPresentation).
+// | Progress header above the list (the Status/Progress widths are
+// user-resizable via the header's drag dividers and shared with the rows
+// through ONE `TorrentColumnWidths` value — UI bug fix, 2026-12-27; the
+// layout chrome stays in `TorrentListColumns`) and a per-row caption line
+// with the download/upload speeds and the connected peer/seed counts
+// (formatters: RowPresentation).
 // The List iterates the view model's derived `visibleRows`
 // (5b's filter/sort pipeline — `rows` stays raw add-order for the AE
 // surface, resolution 7); toolbar controls bind name/status/sort through
@@ -91,24 +94,39 @@ struct TorrentListContainerView: View {
 
 /// The column metrics shared EXACTLY by `TorrentListHeaderView` and
 /// `TorrentRowView`, so the sticky header's labels line up with the row
-/// columns below it. ONE source of truth for the widths — a header that
-/// drifted from the row layout would mislabel every column.
+/// columns below it.
+///
+/// Width ownership after the resizable-columns fix (UI bug, 2026-12-27):
+/// the Status and Progress widths are NO LONGER literals here — they are
+/// user-resizable state owned by `TorrentColumnWidths` (its own file),
+/// threaded from ONE @State in `TorrentListView` into BOTH the header (its
+/// labels and drag dividers) and every row, so header-over-column alignment
+/// is by construction off the same value the resize writes. What REMAINS
+/// here is the layout CHROME that is not column state: the HStack spacing
+/// (forwarded from `TorrentColumnWidths.columnSpacing` so the dynamic
+/// clamps' Name-floor arithmetic and the real HStack can never disagree —
+/// still ONE value), the horizontal padding, and the caption spacing.
 ///
 /// Width rationale (window minWidth is 480): the three requirement columns
-/// are Name (flexible, truncating), Status (96 pt, truncating — the longest
-/// label "Checking resume data" exceeds any reasonable fixed width, so tail
-/// truncation is the honest compromise) and Progress (80 pt bar + 48 pt
-/// monospaced % text). The status PILLS (Minor Aesthetics, 2026-12-27)
-/// reuse this SAME width and truncation contract — the header label and
-/// the pill share the column by construction; no width change was needed
-/// (the named short labels — Downloading/Seeding/Paused — fit 96 pt
-/// beside their symbol; the long ones truncate exactly as the plain text
-/// did). The speeds and peer/seed counts live in a SECOND
-/// caption line inside each row (see `TorrentRowView`) rather than extra
-/// columns: the requirement names exactly three columns, and a caption line
-/// keeps the row readable at 480 pt (fixed widths there total ~330 pt,
-/// leaving ~130+ pt for the name — additional fixed columns would squeeze
-/// the name to near nothing at the minimum width).
+/// are Name (flexible, truncating — absorbs the remainder, floored at
+/// `TorrentColumnWidths.nameMinimumWidth`), Status (default 120 pt,
+/// resizable ≥ 104 pt — the defaults fit the user's named symptom case
+/// "Downloading" + pill in full, MEASURED 2026-12-27: 78.53 pt text + up
+/// to 16 pt symbol + spacing ≈ 102.5 pt, which is why the old fixed 96 pt
+/// truncated to "Downloadi…"; the long labels "Fetching metadata"/"Checking
+/// resume data" still truncate at default and are what resizing is FOR) and
+/// Progress (default 144 pt total = 80 pt bar + 4 pt spacing + 60 pt
+/// monospaced % text, resizable ≥ 134 pt — the old 48 pt text frame
+/// measured 48.19 pt for "100.0%" and WRAPPED the "%" to a second line;
+/// the new budget plus `.lineLimit(1)` makes that impossible at any legal
+/// width). The status PILLS (Minor Aesthetics, 2026-12-27) share the same
+/// column and truncation contract as the header label. The speeds and
+/// peer/seed counts live in a SECOND caption line inside each row (see
+/// `TorrentRowView`) rather than extra columns: the requirement names
+/// exactly three columns, and a caption line keeps the row readable at
+/// 480 pt (defaults there total 120 + 144 + 2×8 spacing = 280 pt of the
+/// 456 pt content width, leaving Name 176 pt — additional fixed columns
+/// would squeeze the name toward nothing at the minimum width).
 ///
 /// Horizontal breathing room is `contentHorizontalPadding`, applied BOTH to
 /// the header band (directly) and to the rows (via `listRowInsets`), so the
@@ -117,21 +135,11 @@ struct TorrentListContainerView: View {
 /// design's `headerHorizontalPadding` knob guessed at that inset and the
 /// header rendered flush at x=0; see the UI-glitch fix, 2026-12-26).
 private enum TorrentListColumns {
-    /// HStack spacing between columns, shared by header and rows.
-    static let spacing: CGFloat = 8
-    /// Status column width (pt).
-    static let statusWidth: CGFloat = 96
-    /// Progress bar width (pt) inside the Progress column.
-    static let progressBarWidth: CGFloat = 80
-    /// Progress % text width (pt) inside the Progress column — fits
-    /// "100.0%" in monospaced digits with margin.
-    static let progressTextWidth: CGFloat = 48
-    /// Spacing between the bar and the % text inside the Progress column.
-    static let progressInnerSpacing: CGFloat = 4
-    /// The Progress column's total width (bar + inner spacing + text).
-    static var progressColumnWidth: CGFloat {
-        progressBarWidth + progressInnerSpacing + progressTextWidth
-    }
+    /// HStack spacing between columns, shared by header and rows. The
+    /// VALUE lives in `TorrentColumnWidths.columnSpacing` (the dynamic
+    /// clamps need it for the Name-floor arithmetic); this forwards so
+    /// header, rows, and clamps all read ONE constant.
+    static var spacing: CGFloat { TorrentColumnWidths.columnSpacing }
     /// Horizontal padding shared by the header band and the list rows (see
     /// the type doc): the header pads itself by it, the rows carry it via
     /// `listRowInsets` — ONE value keeps the labels over their columns.
@@ -171,6 +179,20 @@ private enum TorrentListColumns {
 struct TorrentListView: View {
     @ObservedObject var viewModel: TorrentListViewModel
 
+    /// The resizable Status/Progress column widths (UI bug fix,
+    /// 2026-12-27): ONE @State — the single runtime source of truth BOTH
+    /// the header (labels + drag dividers) and every row read, so the
+    /// header labels cannot drift from the columns they name. Seeded from
+    /// the persisted preferences at init (the house store pattern), written
+    /// by the header's dividers through the pure clamps
+    /// (`TorrentColumnWidths.clampStatusWidth`/`clampProgressWidth`), and
+    /// persisted on drag-end via `commitColumnWidths()` (merge-on-write —
+    /// the list view owns ONLY the two width fields; a filter or
+    /// save-location change elsewhere is never clobbered, the same
+    /// disjoint-holder discipline `writeThrough` documents in the view
+    /// model).
+    @State private var columnWidths: TorrentColumnWidths
+
     /// Drives the throwaway magnet-link sheet (step 5 owns its polish).
     @State private var showsMagnetSheet = false
     /// Last action failure's message, shown in an alert; nil when there is
@@ -180,6 +202,18 @@ struct TorrentListView: View {
     /// platform scene action; the target torrent is set on the holder FIRST
     /// (see `openProperties(for:)`).
     @Environment(\.openWindow) private var openWindow
+
+    init(viewModel: TorrentListViewModel) {
+        self.viewModel = viewModel
+        // Seed the widths from the persisted preferences — the SAME
+        // process-wide holder the toolbar/preferences window use (the test
+        // path's F12 guard makes the holder ephemeral there; `shared` is
+        // only nil if the daemon rejected the suite name, effectively
+        // unreachable — the F9-total fallback is the plain defaults).
+        _columnWidths = State(
+            initialValue: PreferencesHolder.shared?.store.load().columnWidths
+                ?? TorrentColumnWidths())
+    }
 
     var body: some View {
         // Column-header band: an explicit VStack ABOVE the List — NOT
@@ -201,7 +235,9 @@ struct TorrentListView: View {
         // visibleRows; the user's "irrespective of any filters" tweak,
         // documented at the seam in TorrentListViewModel.swift).
         VStack(spacing: 0) {
-            TorrentListHeaderView()
+            TorrentListHeaderView(
+                widths: $columnWidths,
+                onCommit: commitColumnWidths)
             Divider()
             torrentList
             Divider()
@@ -233,7 +269,7 @@ struct TorrentListView: View {
     /// model, which prunes the set to surviving rows itself.
     private var torrentList: some View {
         List(viewModel.visibleRows, selection: selectionBinding) { row in
-            TorrentRowView(row: row)
+            TorrentRowView(row: row, columnWidths: columnWidths)
                 .contextMenu {
                     // The action targets: the whole selection when this row
                     // is part of it, else just this row (standard Mac
@@ -439,6 +475,25 @@ struct TorrentListView: View {
         }
     }
 
+    /// Persists the column widths at drag-end (UI bug fix, 2026-12-27):
+    /// MERGE-ON-WRITE against the process-wide store — load the CURRENT
+    /// state, apply ONLY the two width fields this view owns, save the
+    /// merged result. A filter/sort changed via the toolbar or a
+    /// save-location changed via the preferences window in the meantime is
+    /// NEVER clobbered (the same disjoint-holder discipline
+    /// `TorrentListViewModel.writeThrough` and
+    /// `PreferencesModel.update(saveLocation:)` document). The @State was
+    /// already clamped live during the drag; the persisted value is the
+    /// same in-band value (PreferencesStore.load sanitizes on the read
+    /// side too). Nil store (unreachable in production — the F9-total
+    /// fallback): the widths stay session-only.
+    private func commitColumnWidths() {
+        guard let store = PreferencesHolder.shared?.store else { return }
+        var merged = store.load()
+        merged.columnWidths = columnWidths
+        store.save(merged)
+    }
+
     /// Runs a view-model operation and surfaces a failure as the alert.
     /// Success needs no view-side handling: the view model mutates `rows`
     /// on the main actor and the List re-renders.
@@ -617,39 +672,184 @@ struct TorrentListView: View {
 // MARK: - Column header
 
 /// The sticky column header (column-headers requirement): Name | Status |
-/// Progress, with the SAME column metrics as `TorrentRowView`'s main line
-/// (`TorrentListColumns` — one source of truth, so the labels cannot drift
-/// from the columns they name). Caption-sized secondary text: it reads as
-/// chrome, not content. Rendered as the first element of the explicit
-/// header band above the List (see `TorrentListView.body`'s composition
-/// comment for why the band is a VStack, not a safe-area inset).
+/// Progress, with the SAME column widths as `TorrentRowView`'s main line —
+/// both consume ONE `TorrentColumnWidths` value (the list view's @State),
+/// so the labels cannot drift from the columns they name. Caption-sized
+/// secondary text: it reads as chrome, not content. Rendered as the first
+/// element of the explicit header band above the List (see
+/// `TorrentListView.body`'s composition comment for why the band is a
+/// VStack, not a safe-area inset).
+///
+/// RESIZABLE (UI bug fix, 2026-12-27): each resizable column carries a
+/// `ColumnResizeDivider` at its trailing boundary — drag it to resize that
+/// column (Name absorbs the remainder; it is the flexible column and gets
+/// no handle of its own). The dividers are OVERLAYS on the column frames,
+/// not HStack members: the header's column geometry stays byte-identical
+/// to the rows' (an HStack member would add spacing gaps the rows do not
+/// have and misalign every column). Widths write through the pure clamps
+/// (`TorrentColumnWidths.clampStatusWidth`/`clampProgressWidth` — minimums
+/// that still fit the two symptom cases, a Name floor, and a
+/// window-width-derived ceiling) and persist at drag-end via the binding's
+/// owner (`TorrentListView.commitColumnWidths`).
 ///
 /// The header shows ONLY the three requirement columns — the speeds and
 /// peer/seed counts live in each row's caption line (see `TorrentRowView`),
 /// deliberately not extra columns (width rationale: `TorrentListColumns`).
 private struct TorrentListHeaderView: View {
+    /// The column widths (the list view's @State — the SAME value the rows
+    /// render). A binding because the dividers write it mid-drag.
+    @Binding var widths: TorrentColumnWidths
+    /// Called at drag-END: the owner persists the widths (merge-on-write —
+    /// see `TorrentListView.commitColumnWidths`).
+    let onCommit: () -> Void
+
+    /// The header band's INNER content width (geo width net of both
+    /// horizontal paddings) — the clamp arithmetic's `availableContentWidth`.
+    /// Sampled from a background GeometryReader (which does NOT affect
+    /// layout — a foreground GeometryReader would be greedy inside the
+    /// VStack and squeeze the List). The initial value is the 480 pt
+    /// window minWidth's content width (480 − 2×12): a sane ceiling before
+    /// the first layout pass lands; real drags happen long after.
+    @State private var availableContentWidth: CGFloat = 480
+        - 2 * TorrentListColumns.contentHorizontalPadding
+
     var body: some View {
         HStack(spacing: TorrentListColumns.spacing) {
             // Name: the flexible column — matches the row's flexible name
-            // frame exactly (maxWidth .infinity, leading).
+            // frame exactly (maxWidth .infinity, leading). No divider: Name
+            // has no width of its own to resize; dragging Status/Progress
+            // resizes it as the remainder.
             Text("Name")
                 .frame(maxWidth: .infinity, alignment: .leading)
-            // Status: fixed width, leading — matches the row's status cell.
+            // Status: resizable width, leading — matches the row's status
+            // cell. The divider sits ON the column's trailing boundary
+            // (overlay, offset half a spacing into the gap — the hit area
+            // straddles the boundary, the visible hairline marks it).
             Text("Status")
                 .frame(
-                    width: TorrentListColumns.statusWidth,
+                    width: widths.statusWidth,
                     alignment: .leading)
-            // Progress: fixed width (bar + % text) — matches the row's
-            // progress cell.
+                .overlay(alignment: .trailing) {
+                    ColumnResizeDivider(
+                        baseWidth: widths.statusWidth) { candidate in
+                        widths.statusWidth = TorrentColumnWidths
+                            .clampStatusWidth(
+                                candidate,
+                                alongside: widths.progressWidth,
+                                availableContentWidth: availableContentWidth)
+                    } onCommit: {
+                        onCommit()
+                    }
+                    .offset(x: TorrentColumnWidths.columnSpacing / 2)
+                }
+            // Progress: resizable width (bar + % text) — matches the row's
+            // progress cell. Its divider resizes the column total; the bar
+            // inside stays fixed and the % text takes the remainder
+            // (TorrentColumnWidths.progressTextWidth).
             Text("Progress")
                 .frame(
-                    width: TorrentListColumns.progressColumnWidth,
+                    width: widths.progressWidth,
                     alignment: .leading)
+                .overlay(alignment: .trailing) {
+                    ColumnResizeDivider(
+                        baseWidth: widths.progressWidth) { candidate in
+                        widths.progressWidth = TorrentColumnWidths
+                            .clampProgressWidth(
+                                candidate,
+                                alongside: widths.statusWidth,
+                                availableContentWidth: availableContentWidth)
+                    } onCommit: {
+                        onCommit()
+                    }
+                    .offset(x: TorrentColumnWidths.columnSpacing / 2)
+                }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
         .padding(.vertical, 6)
         .padding(.horizontal, TorrentListColumns.contentHorizontalPadding)
+        // The available-width sampler (see the property doc): a BACKGROUND
+        // GeometryReader — layout-neutral, so the header's height stays
+        // content-driven inside the VStack.
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        availableContentWidth =
+                            geo.size.width
+                            - 2 * TorrentListColumns.contentHorizontalPadding
+                    }
+                    .onChange(of: geo.size.width) { _, newWidth in
+                        availableContentWidth =
+                            newWidth
+                            - 2 * TorrentListColumns.contentHorizontalPadding
+                    }
+            })
+    }
+}
+
+// MARK: - Column resize divider
+
+/// The drag handle at a resizable column's trailing boundary (UI bug fix,
+/// 2026-12-27): a subtle hairline in an 8 pt hit area (the same width as
+/// the inter-column spacing, so the handle fits the gap without overlapping
+/// the neighbouring column's text), drag-to-resize with the platform's
+/// resize cursor on hover.
+///
+/// Drag mechanics: the gesture's translation is measured from the width at
+/// drag START (`dragStartWidth`, captured on the first onChanged — a
+/// DragGesture has no began callback), so the column tracks the cursor 1:1
+/// no matter how many clamp-adjusted intermediate values the binding wrote
+/// mid-drag. `onResize` receives the RAW candidate width — the clamping is
+/// the caller's pure function (`TorrentColumnWidths.clamp*Width`), never
+/// here: this view holds no policy. `onCommit` fires once at drag-end so
+/// the owner persists exactly one write per drag, not one per frame.
+private struct ColumnResizeDivider: View {
+    /// The column's width at drag start (read fresh from the parent's state
+    /// on every render — the drag-start capture below snapshots it).
+    let baseWidth: CGFloat
+    /// Receives the RAW candidate width (start width + translation); the
+    /// caller clamps and writes.
+    let onResize: (CGFloat) -> Void
+    /// Fires once at drag-end — the owner persists (see the type doc).
+    let onCommit: () -> Void
+
+    /// The width snapshot at drag start; nil between drags. @State (not a
+    /// local) because the gesture's closures outlive a single body
+    /// evaluation and the mid-drag re-renders must not reset it.
+    @State private var dragStartWidth: CGFloat?
+
+    var body: some View {
+        // The visible hairline (1 pt, centered) inside the 8×16 hit area.
+        Rectangle()
+            .fill(Color.secondary.opacity(0.35))
+            .frame(width: 1)
+            .frame(width: 8, height: 16)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        if dragStartWidth == nil {
+                            dragStartWidth = baseWidth
+                        }
+                        onResize((dragStartWidth ?? baseWidth)
+                            + value.translation.width)
+                    }
+                    .onEnded { _ in
+                        dragStartWidth = nil
+                        onCommit()
+                    }
+            )
+            // Cursor feedback: the platform's horizontal-resize cursor while
+            // hovering the hit area (the discoverability half of "resizeable"
+            // — a hairline alone reads as decoration).
+            .onHover { hovering in
+                if hovering {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
     }
 }
 
@@ -670,13 +870,24 @@ private struct TorrentListHeaderView: View {
 /// window minWidth (see `TorrentListColumns`' width rationale). All
 /// readouts go through the pure `RowPresentation` formatters — the view
 /// holds no formatting logic of its own.
+///
+/// RESIZABLE widths (UI bug fix, 2026-12-27): the Status/Progress cells
+/// take their widths from the SAME `TorrentColumnWidths` value the header
+/// renders (the list view's @State, threaded here) — the row never reads a
+/// width literal of its own, so a drag in the header re-lays-out the rows
+/// on the same frame.
 struct TorrentRowView: View {
     let row: TorrentRow
+    /// The resizable column widths — the SAME value the header renders
+    /// (single source of truth; see the type doc). Required, not defaulted:
+    /// a row that fell back to fresh defaults would silently disagree with
+    /// the header the moment the user resized.
+    let columnWidths: TorrentColumnWidths
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             // Main line: the three requirement columns, widths shared with
-            // the header (`TorrentListColumns`).
+            // the header (`columnWidths` — one value, see the type doc).
             HStack(spacing: TorrentListColumns.spacing) {
                 Text(row.displayName)
                     .lineLimit(1)
@@ -692,16 +903,18 @@ struct TorrentRowView: View {
                 // pre-pill quiet look. The nil-state row (no refresh has
                 // observed one yet) keeps the plain em-dash text — an
                 // unknown is not a guess (StatusPill.swift's file header).
-                // Width/truncation contract UNCHANGED: the pill reuses the
-                // same 96 pt column and tail truncation the plain text had
-                // (the column-width rationale in `TorrentListColumns` —
-                // "Checking resume data" already truncated by design).
+                // Width/truncation contract: the pill fills the (resizable)
+                // status column with tail truncation — the DEFAULT width
+                // now fits the user's named symptom case "Downloading" in
+                // full (measured 2026-12-27; TorrentColumnWidths.swift's
+                // header records the arithmetic); the two long labels
+                // still truncate by design and resizing is the escape.
                 if let pill = row.statusPill {
                     Label(row.statusText, systemImage: pill.systemImage)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(
-                            width: TorrentListColumns.statusWidth,
+                            width: columnWidths.statusWidth,
                             alignment: .leading)
                         .foregroundStyle(pill.tint.color)
                 } else {
@@ -709,24 +922,32 @@ struct TorrentRowView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(
-                            width: TorrentListColumns.statusWidth,
+                            width: columnWidths.statusWidth,
                             alignment: .leading)
                         .foregroundStyle(.secondary)
                 }
-                HStack(spacing: TorrentListColumns.progressInnerSpacing) {
+                HStack(spacing: TorrentColumnWidths.progressInnerSpacing) {
                     // `TorrentRow.progress` is the engine's 0.0...1.0
                     // fraction — exactly ProgressView(value:)'s domain
-                    // (total defaults to 1.0).
+                    // (total defaults to 1.0). The bar's width is FIXED
+                    // (not resizable): a resize gives the extra space to
+                    // the % text — the cell the "100%" wrap symptom lived
+                    // in.
                     ProgressView(value: row.progress)
-                        .frame(width: TorrentListColumns.progressBarWidth)
+                        .frame(width: TorrentColumnWidths.progressBarWidth)
                     Text(row.progressText)
                         .monospacedDigit()
+                        // lineLimit(1): the wrap-never guarantee — at the
+                        // minimum legal text budget the percent can TRUNCATE
+                        // in a pathological font case, but never wrap the
+                        // "%" to a second line again (the user's symptom).
+                        .lineLimit(1)
                         .frame(
-                            width: TorrentListColumns.progressTextWidth,
+                            width: columnWidths.progressTextWidth,
                             alignment: .trailing)
                 }
                 .frame(
-                    width: TorrentListColumns.progressColumnWidth,
+                    width: columnWidths.progressWidth,
                     alignment: .leading)
             }
             // Caption line: speeds + peer/seed counts (the requirement's

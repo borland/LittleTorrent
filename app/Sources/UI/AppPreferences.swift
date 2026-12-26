@@ -191,6 +191,19 @@ struct AppPreferences: Codable, Equatable {
     /// "Added Order" — see the RowSort rename note above).
     var rowSort: RowSort = .none
 
+    /// The torrent list's resizable column widths (UI bug fix,
+    /// 2026-12-27). Owned by the LIST VIEW's drag dividers (the toolbar
+    /// owns the three filter/sort fields, the preferences window owns
+    /// `saveLocation` — a THIRD disjoint holder under the same
+    /// merge-on-write rule: every writer loads the store's current state,
+    /// applies only its owned field, and saves the merged result, so a
+    /// width drag never clobbers a filter and vice versa). Persisted as
+    /// TWO keys (one per width — the per-field degrade rule applies: a
+    /// missing/corrupt/non-finite key degrades exactly that width, the
+    /// other survives); `PreferencesStore.load()` sanitizes them into
+    /// the model's absolute band (TorrentColumnWidths.sanitized).
+    var columnWidths: TorrentColumnWidths = TorrentColumnWidths()
+
     /// The F9 default save location: Downloads via
     /// `AppEnvironment.resolveDownloadsDirectory()`, falling back to the
     /// home directory when Downloads is unresolvable (nil-safe and
@@ -224,6 +237,11 @@ struct PreferencesStore {
         static let nameFilter = "nameFilter" // String
         static let statusFilter = "statusFilter" // String: rawValue
         static let rowSort = "rowSort" // String: rawValue
+        // The resizable list columns (UI bug fix, 2026-12-27): ONE key per
+        // width (Double, pt) — not one blob — so a corrupt width degrades
+        // exactly that column, the same per-field rule as every other key.
+        static let columnStatusWidth = "columnStatusWidth" // Double: pt
+        static let columnProgressWidth = "columnProgressWidth" // Double: pt
     }
 
     /// The persisted preferences, field by field.
@@ -249,6 +267,18 @@ struct PreferencesStore {
            let sort = RowSort(rawValue: raw) {
             preferences.rowSort = sort
         }
+        // The two column-width keys (UI bug fix, 2026-12-27): each degrades
+        // independently (a missing/non-numeric key keeps that width's
+        // default); the sanitized() pass then clamps the PAIR into the
+        // model's absolute band and turns any non-finite survivor into its
+        // default (TorrentColumnWidths.sanitized's documented rule).
+        if let width = defaults.object(forKey: Key.columnStatusWidth) as? Double {
+            preferences.columnWidths.statusWidth = CGFloat(width)
+        }
+        if let width = defaults.object(forKey: Key.columnProgressWidth) as? Double {
+            preferences.columnWidths.progressWidth = CGFloat(width)
+        }
+        preferences.columnWidths = preferences.columnWidths.sanitized()
         return preferences
     }
 
@@ -264,6 +294,12 @@ struct PreferencesStore {
         defaults.set(preferences.nameFilter, forKey: Key.nameFilter)
         defaults.set(preferences.statusFilter.rawValue, forKey: Key.statusFilter)
         defaults.set(preferences.rowSort.rawValue, forKey: Key.rowSort)
+        // The two column widths (UI bug fix, 2026-12-27) — each written
+        // independently, same per-key rule as everything above.
+        defaults.set(Double(preferences.columnWidths.statusWidth),
+                     forKey: Key.columnStatusWidth)
+        defaults.set(Double(preferences.columnWidths.progressWidth),
+                     forKey: Key.columnProgressWidth)
     }
 
     /// The explicit durability point — step 6's pre-exit hook.
