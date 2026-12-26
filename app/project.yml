@@ -29,6 +29,18 @@ targets:
       macOS: "27.0"
     sources:
       - path: app/Sources
+      # App-icon asset catalog (enhancement, 2026-12-27 — user instruction):
+      # ONE image only. The 512x512 source PNG (LittleTorrent-Icon-512px.png)
+      # is committed byte-identical into the repo and copied as
+      # appicon_256x256@2x.png into AppIcon.appiconset, declared as the
+      # single mac 256x256@2x slot in its Contents.json — 512 px is exactly
+      # 256 pt @ 2x. NO resized variants are generated: macOS scales the one
+      # image for every icon size it needs. XcodeGen routes .xcassets into
+      # the target's Resources build phase (actool compiles it to
+      # Assets.car); ASSETCATALOG_COMPILER_APPICON_NAME in settings below
+      # names the set, and CFBundleIconName in the info: block is the
+      # runtime lookup key.
+      - path: app/Assets.xcassets
     # Info.plist with the scripting-definition keys (piece 4c, step 4 —
     # D5's conditional path, triggered by 4c's OWN empirical result, NOT
     # pre-emptively and NOT waiting for 4d): the /usr/bin/sdef CLI
@@ -127,6 +139,13 @@ targets:
         LSMinimumSystemVersion: "27.0"
         CFBundleSupportedPlatforms:
           - MacOSX
+        # App icon (enhancement, 2026-12-27): the runtime key macOS uses to
+        # find the icon inside the compiled asset catalog (Assets.car). It
+        # must match the appiconset directory name (app/Assets.xcassets/
+        # AppIcon.appiconset) and ASSETCATALOG_COMPILER_APPICON_NAME in the
+        # app target's settings below. Single-image catalog by user
+        # instruction — see the sources comment above.
+        CFBundleIconName: AppIcon
     settings:
       base:
         PRODUCT_NAME: LittleTorrent
@@ -140,6 +159,12 @@ targets:
         # GENERATE_INFOPLIST_FILE for THIS target (the test target keeps
         # synthesis — it needs no scripting keys).
         INFOPLIST_FILE: "Info.plist"
+        # App-icon asset catalog (enhancement, 2026-12-27): names the
+        # appiconset actool embeds as the app icon into Assets.car; pairs
+        # with CFBundleIconName: AppIcon in the info: block above (the
+        # runtime lookup key). Single-image catalog by user instruction —
+        # see the sources comment above.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Expose the ObjC bridge to Swift, and wire the statically built
         # libtorrent into the app target. Paths are relative to app/
         # ($(SRCROOT) for this target).

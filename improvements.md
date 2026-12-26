@@ -147,7 +147,16 @@ When each requirement is completed, mark it done.
     - USER DECISION 2026-12-27: switch the main scene to a single `Window`. Implemented as exactly that one functional line (`Window("LittleTorrent", id: "main")` in LittleTorrentApp.swift, content verbatim, id collision-checked against the Properties scene); **no `.onOpenURL` added** — that combination starves the AppKit delegate (mutation-proven on the real app: the view handler got the exact magnet URL while the router never ran). ⌘N multi-window is gone BY DESIGN (accepted tradeoff; stale ⌘N/multi-window comments corrected in 4 more files — comments are contract).
     - Verified on the REAL app: warm external magnet open → AE + pid-scoped CGWindowList window count STAYS 1 while the torrent is added (implementer ×3 + reviewer ×1, deterministic); cold launch via URL → exactly 1 window (race-free); req-1 fully holds (close-window → process alive windowless; Dock-reopen → same pid, state intact); all three scenes coexist (nm TupleScene proof + 6 clean launches). Build green; XCTest **209/0**; selftests 6/6 (the disclosed addremove teardown flake did not reproduce); resume-dir shas restored to baseline exactly; Engine/Bridge/EngineLibtorrent freeze diff empty. Review PASS with zero fixes (wrapped early per the user's new code-only-verifier protocol, which this review predates). **User-eyeball**: window title/appearance, ⌘N absence, Properties/Settings click-through (TCC blocks screenshots/UI scripting).
 
-- Enhancement: Create an asset catalog with the file /Users/orion/PersonalDev/LittleTorrent-Icon-512px.png and set it as the app icon. Copy that file into the catalog as appicon_256x256@2x.png. Don't make resized variants of the icon, just use that one and let macOS deal with it.
+- ✅ **DONE 2026-12-27** — "Enhancement: Create an asset catalog with the file /Users/orion/PersonalDev/LittleTorrent-Icon-512px.png and set it as the app icon. Copy that file into the catalog as appicon_256x256@2x.png. Don't make resized variants of the icon, just use that one and let macOS deal with it."
+    - New `app/Assets.xcassets/` — exactly 3 files: root manifest, `AppIcon.appiconset/Contents.json` declaring ONE image entry (mac/2x/256x256 — 512px = 256pt@2x, dimensionally exact), and `appicon_256x256@2x.png` byte-identical to the source (sha256 `56c8021d…` both sides; source untouched). NO resized variants (user's instruction; positive control: catalog inventory = 3 files).
+    - Wiring: project.yml (SSOT) gained the catalog source entry + `CFBundleIconName: AppIcon` (info block) + `ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon` (app target), then project regeneration. **actool accepted the single-slot set with ZERO diagnostics** — no escalation needed. Compiler-derived artifacts disclosed, not authored: Assets.car's standard MultiSized index pointer; actool-synthesized AppIcon.icns (downscaled reps, no 512px rep — the car is what CFBundleIconName selects on macOS 27) and the actool-injected CFBundleIconFile key.
+    - Verifier PASS with ZERO fixes (clean-rebuild gate: actool demonstrably ran on the current catalog; generated-project consistency checked block-by-block; catalog files confirmed not-gitignored). Build green (two disclosed pre-existing warnings only); XCTest **209/0**; all 6 selftests exit 0 (23 PASS lines); `lsregister -f` run to flush the LS icon cache. **User-eyeball**: Dock/Finder rendering — macOS caches Dock icons aggressively (`killall Dock` or re-login refreshes); both Debug and release bundles carry the icon.
+
+- Enhancement: Minor Aesthetics:
+   - Fix the "Blank Canvas" when the app has nothing in the downloads list with an appropriate ContentUnavailableView
+   - Introduce my teal/green accent color #0E8F7B for light mode #25C7A8 for dark mode
+   - Introduce a subtle status bar/footer at the bottom showing the total download/upload speed and number of active torrents. Note that this status bar should always show the global state, irrespective of any filters applied to the table.
+   - Status pills & SF Symbols: Instead of plain text for Status, use a small colored Label (e.g., teal arrow.down.circle.fill for Downloading, green arrow.up.circle.fill for Seeding, secondary pause.circle.fill for Paused).
 
 - Bug: Opening a magnet link when there were three existing transfers caused it to flash in the list then dissapear. But the fourth file did actually download! Is LibTorrent holding a queue internally or something? You can change the frozen engine api surface if you need to, to fix the bug
 
@@ -158,8 +167,10 @@ When each requirement is completed, mark it done.
    - Downloading: Prevent sleep while at least one torrent is in the downloading state
    - Downloading or Seeding
 
-- Enhancement: Set the default window width to about 25% larger than whatever it is
+- Enhancement: Set the default initial window width to about 25% larger than whatever it is
 
 - Enhancement: Files should download to ".part" files, which are renamed to the proper filename when 100% complete (if libtorrent doesn't already do this)
 
-- Bug: When you invoke "pause" in the context menu, the item goes to queued. When you invoke "stop" it goes to paused.
+- Bug: When you invoke "pause" in the context menu, the item goes to queued. When you invoke "stop" it goes to paused; I would expect a "pause" command to pause a torrent, not re-queue it, and similar for stop. If there isn't a stopped state then you can add one. (Note, if LibTorrent doesn't have stopped, then a Stopped state would represent the case where our application knows about a partially completed torrent, but it has been removed from LibTorrent's view). You can modify the engine API surface here.
+
+- Enhancement: Limiting the number of downloading/seeding torrents. Do this with two separate controls, for example we should be able to set a limit of 10 downloading and 1 seeding, or vice versa. We need a nice way to represent "unlimited", which should be the default. You can modify the engine API surface.
