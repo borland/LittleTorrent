@@ -309,6 +309,22 @@ struct TorrentListView: View {
                         }
                     }
                     .disabled(propertiesTarget == nil)
+                    // Open Containing Folder (enhancement, 2026-12-27):
+                    // selection-aware like Start/Pause/Stop/Remove — the
+                    // ANY-revealable rule (`OpenContainingFolder.isEnabled`
+                    // over the same selection-aware targets), NOT
+                    // Properties' exactly-one: Finder shows one window per
+                    // folder, so a bulk selection is meaningful here
+                    // (OpenContainingFolder.swift's decision 1 records the
+                    // rationale). The rows actually addressed are the
+                    // revealable subset (a save-path-less row cannot be
+                    // opened — decision 1's nil case). No ellipsis: it acts
+                    // immediately, it does not ask for input.
+                    Button("Open Containing Folder") {
+                        openContainingFolders(
+                            OpenContainingFolder.revealable(targets))
+                    }
+                    .disabled(!OpenContainingFolder.isEnabled(targets))
                     Divider()
                     Button("Remove") {
                         perform {
@@ -391,18 +407,46 @@ struct TorrentListView: View {
                     Image(systemName: "plus")
                 }
             }
+            // Open Containing Folder (enhancement, 2026-12-27): declared
+            // between the "+" menu and Properties, so it renders second-
+            // from-right in the automatic trailing block (declaration order
+            // = visual order — the rule the Properties comment below
+            // records). ICON-ONLY by design: the requirement asks for a
+            // toolbar ICON (unlike Properties, whose Label keeps its title
+            // — the two actions sit side by side and the icon-only reading
+            // keeps the pair from doubling the block's width at the 480 pt
+            // minWidth). The symbol is `OpenContainingFolder.toolbarSymbolName`
+            // ("folder", probe-verified — OpenContainingFolder.swift's
+            // decision 4; ONE constant, so the view and the pinned runtime
+            // probe cannot drift). Enablement binds the SAME pure
+            // derivation as the context menu (`OpenContainingFolder.isEnabled`
+            // — any-revealable, not exactly-one), applied to the VISIBLE
+            // selection (the same never-address-a-filter-hidden-torrent
+            // discipline as `toolbarPropertiesTarget`).
+            ToolbarItem {
+                Button {
+                    openContainingFolders(toolbarFolderTargets)
+                } label: {
+                    Image(systemName: OpenContainingFolder.toolbarSymbolName)
+                }
+                .help("Open Containing Folder")
+                .accessibilityLabel("Open Containing Folder")
+                .disabled(!OpenContainingFolder.isEnabled(
+                    toolbarVisibleSelection))
+            }
             // Properties (Properties requirement): declared LAST, so it
             // renders at the rightmost end of the automatic trailing block
             // (declaration order = visual order — the same rule the filter
             // textbox's comment above records). CROWDING NOTE: the trailing
-            // block now packs 5 items against the 480 pt minWidth — at the
+            // block now packs 6 items against the 480 pt minWidth — at the
             // minimum width macOS may collapse items into its own ⋯
             // overflow (the platform's behavior, pre-existing-adjacent; the
             // columns-headers requirement recorded the same observation at
-            // 4 items). Enabled only when exactly ONE torrent is selected
-            // (PropertiesEnablement — the requirement's wording), applied to
-            // the VISIBLE selection so the button never addresses a
-            // filter-hidden torrent.
+            // 4 items, and the Open-Containing-Folder icon added one more
+            // to the same known residual). Enabled only when exactly ONE
+            // torrent is selected (PropertiesEnablement — the requirement's
+            // wording), applied to the VISIBLE selection so the button never
+            // addresses a filter-hidden torrent.
             ToolbarItem {
                 Button {
                     if let target = toolbarPropertiesTarget {
@@ -426,8 +470,9 @@ struct TorrentListView: View {
         // Minor Aesthetics' "Blank Canvas" fix (improvements.md
         // 2026-12-27): an OVERLAY — not a replacement of the List — so the
         // List keeps everything the empty state must not lose: the toolbar
-        // items (filters, "+", Properties — toolbar content is collected
-        // from the view HIERARCHY, so replacing the List would drop them),
+        // items (filters, "+", Open Containing Folder, Properties — toolbar
+        // content is collected from the view HIERARCHY, so replacing the
+        // List would drop them),
         // the `.dropDestination` (drag a .torrent onto the empty area and
         // it still adds), and the selection wiring. The overlay is passive
         // except for its own button; with zero visible rows there is
@@ -542,8 +587,18 @@ struct TorrentListView: View {
     /// documents for the context menu. nil (button disabled) for 0 or 2+
     /// visible selected torrents.
     private var toolbarPropertiesTarget: TorrentID? {
-        PropertiesEnablement.targetID(
-            viewModel.visibleRows.filter { viewModel.selection.contains($0.id) })
+        PropertiesEnablement.targetID(toolbarVisibleSelection)
+    }
+
+    /// The rows of the VISIBLE selection (Open Containing Folder toolbar
+    /// button, 2026-12-27): the same never-address-a-filter-hidden-torrent
+    /// reading `toolbarPropertiesTarget` applies, as RAW rows — the
+    /// enablement derivation (`OpenContainingFolder.isEnabled`) and the
+    /// addressed rows (`OpenContainingFolder.revealable`) are that
+    /// property's inputs, the single-derivation discipline the context menu
+    /// shares.
+    private var toolbarVisibleSelection: [TorrentRow] {
+        viewModel.visibleRows.filter { viewModel.selection.contains($0.id) }
     }
 
     /// Opens (or re-fronts) the Properties sub-window for `id`: sets the
@@ -555,6 +610,57 @@ struct TorrentListView: View {
     private func openProperties(for id: TorrentID) {
         AppSessionHolder.shared.setPropertiesTarget(id)
         openWindow(id: TorrentPropertiesScene.id)
+    }
+
+    // MARK: Open Containing Folder invocation (enhancement, 2026-12-27)
+
+    /// The toolbar button's addressed rows: the revealable subset of the
+    /// visible selection (the same `OpenContainingFolder.revealable` the
+    /// context menu applies to its selection-aware targets — one rule, two
+    /// entry points).
+    private var toolbarFolderTargets: [TorrentRow] {
+        OpenContainingFolder.revealable(toolbarVisibleSelection)
+    }
+
+    /// Opens each target row's containing folder in Finder (the platform
+    /// call the pure `OpenContainingFolder.folderURL` resolves for —
+    /// OpenContainingFolder.swift's decisions 2/3).
+    ///
+    /// `NSWorkspace.open(_:)` (folder semantics: the folder ITSELF opens
+    /// in Finder, showing its contents — the requirement says "OPEN
+    /// containing folder", the qBittorrent/Transmission reading) rather
+    /// than `activateFileViewerSelecting([:])`, which would REVEAL the
+    /// folder inside its parent (Finder's "Reveal" semantics — a different
+    /// action). One window per folder; resolved paths are DEDUPED so
+    /// several single-file torrents sharing a save folder open it once.
+    ///
+    /// Honest behavior (decision 3): a row whose folder is gone on disk
+    /// (removed/moved since the download) is collected and reported in the
+    /// existing action alert — the action never claims a success that did
+    /// not happen. `NSWorkspace.open`'s own Bool result is checked too: a
+    /// refused open (e.g. no Finder available) lands in the same alert.
+    private func openContainingFolders(_ rows: [TorrentRow]) {
+        var missing: [String] = []
+        var openedPaths = Set<String>()
+        for row in rows {
+            guard let url = OpenContainingFolder.folderURL(for: row) else {
+                // Decision 3: nothing on disk matches — report, never
+                // claim success.
+                missing.append(row.displayName)
+                continue
+            }
+            // Dedup: a shared folder opens once, however many selected
+            // torrents resolve to it.
+            guard !openedPaths.contains(url.path) else { continue }
+            openedPaths.insert(url.path)
+            if !NSWorkspace.shared.open(url) {
+                missing.append(row.displayName)
+            }
+        }
+        if !missing.isEmpty {
+            actionError = "Could not open the containing folder for: "
+                + missing.joined(separator: ", ")
+        }
     }
 
     // MARK: Filter/sort control bindings (piece 5c)

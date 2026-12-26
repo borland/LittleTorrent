@@ -630,6 +630,50 @@ final class TorrentListViewModelTests: XCTestCase {
                        "an explicit savePath: must win over the provider")
     }
 
+    // MARK: Row save-path wiring (Open Containing Folder, 2026-12-27)
+
+    func testAddSeedsRowSavePathOnBothAddPaths() async throws {
+        // Every appended row carries the save path it was added with —
+        // the provider's value on `add`, the explicit override on
+        // `addMagnet` (the same TorrentAddOptions.savePath the engine
+        // received; "Open Containing Folder" addresses rows off this
+        // field). A row appended without one would silently disable the
+        // menu/toolbar action for it.
+        let engine = FakeEngine()
+        let dirA = URL(fileURLWithPath: "/tmp/lt-xctest-row-a")
+        let dirB = URL(fileURLWithPath: "/tmp/lt-xctest-row-b")
+        let vm = await TorrentListViewModel(engine: engine, savePathProvider: { dirA })
+        let fileID = try await vm.add(torrentData: Data("bytes".utf8))
+        let magnetID = try await vm.addMagnet(
+            link: "magnet:?xt=urn:btih:abc123", savePath: dirB)
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first(where: { $0.id == fileID })?.savePath, dirA)
+        XCTAssertEqual(
+            rows.first(where: { $0.id == magnetID })?.savePath, dirB)
+    }
+
+    func testRefreshUpdatesRowSavePathFromStatus() async throws {
+        // The 1 s refresh pass re-reads the row's save path from the
+        // frozen TorrentStatus.savePath — the engine stays the source of
+        // truth (the append-time seed is corrected if the engine ever
+        // reports a different directory). The phase-1 row construction
+        // carries the field; a wiring-blind refresh would leave the stale
+        // seed and fail here.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        // The append-time seed is the constant provider's path ...
+        let seededRows = await vm.rows
+        XCTAssertEqual(seededRows.first?.savePath, savePath)
+        // ... and the first refresh pass adopts the status's.
+        let reported = URL(fileURLWithPath: "/tmp/lt-xctest-row-reported")
+        engine.fakeTorrent(id)?.setStatus(
+            makeFakeStatus(name: "n", savePath: reported))
+        await vm.refreshStatuses()
+        let refreshedRows = await vm.rows
+        XCTAssertEqual(refreshedRows.first?.savePath, reported)
+    }
+
     // MARK: Event wake-up + polling timer (2026-12-26 selftest trim)
 
     @MainActor

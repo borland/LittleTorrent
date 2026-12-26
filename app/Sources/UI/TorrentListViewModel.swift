@@ -142,6 +142,17 @@ struct TorrentRow: Identifiable, Equatable {
     /// (`TorrentStatus.seedCount` — a SUBSET of `peerCount`); 0 until a
     /// refresh pass has observed one.
     var seedCount: Int = 0
+    /// The directory the torrent's files live in ("Open Containing
+    /// Folder", 2026-12-27). Seeded at APPEND time from the same
+    /// `TorrentAddOptions.savePath` the engine was given (add/addMagnet/
+    /// restoreLibrary all know it — no engine-surface change was needed;
+    /// the frozen `TorrentStatus.savePath` is the same fact), and kept
+    /// fresh by the 1 s refresh pass from `TorrentStatus.savePath` — the
+    /// engine remains the source of truth. `nil` means "not known" (a row
+    /// constructed without one — tests, or a hypothetical future row
+    /// source); `OpenContainingFolder.isEnabled` derives its nil case
+    /// from exactly this.
+    var savePath: URL? = nil
 }
 
 // MARK: - View model
@@ -272,7 +283,7 @@ final class TorrentListViewModel: ObservableObject {
     func add(torrentData: Data, savePath: URL? = nil) async throws -> TorrentID {
         let options = TorrentAddOptions(savePath: savePath ?? savePathProvider())
         let id = try await engine.addTorrent(data: torrentData, options: options)
-        appendRow(id: id)
+        appendRow(id: id, savePath: options.savePath)
         // Library persistence: the record is written ONLY after the engine
         // accepted the add (same rule as the row — a failed add persists
         // nothing), with the add-time state: not paused, auto-managed (the
@@ -298,7 +309,7 @@ final class TorrentListViewModel: ObservableObject {
     func addMagnet(link: String, savePath: URL? = nil) async throws -> TorrentID {
         let options = TorrentAddOptions(savePath: savePath ?? savePathProvider())
         let id = try await engine.addMagnet(link: link, options: options)
-        appendRow(id: id)
+        appendRow(id: id, savePath: options.savePath)
         // Library persistence: same rule as `add` — the magnet link is the
         // durable re-add input, written only after the engine accepted.
         libraryStore?.upsert(TorrentLibraryRecord(
@@ -308,9 +319,16 @@ final class TorrentListViewModel: ObservableObject {
         return id
     }
 
-    private func appendRow(id: TorrentID) {
+    /// Appends the row for a successfully accepted add/restore. The save
+    /// path is carried on the row from the start ("Open Containing
+    /// Folder", 2026-12-27): every caller knows the `TorrentAddOptions.
+    /// savePath` it handed the engine, so no row is ever appended without
+    /// one (the `TorrentRow.savePath` nil case is for test-constructed
+    /// rows only — see the field's doc).
+    private func appendRow(id: TorrentID, savePath: URL) {
         guard !rows.contains(where: { $0.id == id }) else { return }
-        rows.append(TorrentRow(id: id, name: "", progress: 0.0, state: nil))
+        rows.append(TorrentRow(id: id, name: "", progress: 0.0, state: nil,
+                               savePath: savePath))
     }
 
     // MARK: Removing
@@ -609,7 +627,7 @@ final class TorrentListViewModel: ObservableObject {
                     + "without resume data) — kept in the library, skipped this launch")
                 continue
             }
-            appendRow(id: id)
+            appendRow(id: id, savePath: record.savePath)
             // State re-application (see the method doc for why each step
             // exists). Best-effort: a failed re-apply leaves the engine's
             // own restore semantics in place rather than dropping the row.
@@ -799,7 +817,14 @@ final class TorrentListViewModel: ObservableObject {
                 downloadRate: status.downloadRate,
                 uploadRate: status.uploadRate,
                 peerCount: status.peerCount,
-                seedCount: status.seedCount)))
+                seedCount: status.seedCount,
+                // "Open Containing Folder" (2026-12-27): the save path
+                // rides the same pass — the engine's `TorrentStatus.
+                // savePath` is the source of truth (the append-time seed
+                // is corrected here if the engine ever reports a
+                // different directory; nothing in the app moves torrents,
+                // so in practice this is a stable re-read).
+                savePath: status.savePath)))
         }
         // Phase 2 (FULLY SYNCHRONOUS — invariant 3): start from the CURRENT
         // rows (including anything appended or removed while phase 1 was

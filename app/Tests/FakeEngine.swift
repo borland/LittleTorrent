@@ -96,7 +96,11 @@ func makeFakeStatus(
     downloadRate: Int = 0,
     uploadRate: Int = 0,
     peerCount: Int = 0,
-    seedCount: Int = 0
+    seedCount: Int = 0,
+    // Configurable since "Open Containing Folder" (2026-12-27): the
+    // refresh pass re-reads the row's save path from the status, and the
+    // wiring test needs a value distinct from the default.
+    savePath: URL = URL(fileURLWithPath: "/tmp")
 ) -> TorrentStatus {
     TorrentStatus(
         name: name,
@@ -106,7 +110,7 @@ func makeFakeStatus(
         state: state,
         totalSize: 0,
         wantedSize: 0,
-        savePath: URL(fileURLWithPath: "/tmp"),
+        savePath: savePath,
         peerCount: peerCount,
         seedCount: seedCount,
         etaSeconds: nil,
