@@ -213,6 +213,49 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertEqual(rows.first?.state, .downloading)
     }
 
+    func testRefreshMapsRatesAndPeerCountsToRow() async throws {
+        // Column-headers requirement: the refresh pass carries the
+        // rate/peer facts from TorrentStatus onto the row — the same pass
+        // that carries name/progress/state (no separate polling path).
+        // Distinct non-zero values per field: a swapped mapping (e.g.
+        // downloadRate <-> uploadRate, peerCount <-> seedCount) fails the
+        // assertions by value.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        // A fresh row (before any refresh) carries the honest-zero
+        // defaults — the "not polled yet" side of the documented rule.
+        let rowsAtAdd = await vm.rows
+        XCTAssertEqual(rowsAtAdd.first?.downloadRate, 0)
+        XCTAssertEqual(rowsAtAdd.first?.uploadRate, 0)
+        XCTAssertEqual(rowsAtAdd.first?.peerCount, 0)
+        XCTAssertEqual(rowsAtAdd.first?.seedCount, 0)
+
+        engine.fakeTorrent(id)?.setStatus(makeFakeStatus(
+            name: "test1", progress: 0.5, state: .downloading,
+            downloadRate: 1536, uploadRate: 1_048_576,
+            peerCount: 12, seedCount: 3))
+        await vm.refreshStatuses()
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first?.downloadRate, 1536)
+        XCTAssertEqual(rows.first?.uploadRate, 1_048_576)
+        XCTAssertEqual(rows.first?.peerCount, 12)
+        XCTAssertEqual(rows.first?.seedCount, 3)
+
+        // The next pass re-reads: a rate that drops to 0 (paused/finished)
+        // is OBSERVABLE — the row is rebuilt wholesale each pass.
+        engine.fakeTorrent(id)?.setStatus(makeFakeStatus(
+            name: "test1", progress: 1.0, state: .seeding,
+            downloadRate: 0, uploadRate: 2048,
+            peerCount: 5, seedCount: 5))
+        await vm.refreshStatuses()
+        let rowsAfter = await vm.rows
+        XCTAssertEqual(rowsAfter.first?.downloadRate, 0)
+        XCTAssertEqual(rowsAfter.first?.uploadRate, 2048)
+        XCTAssertEqual(rowsAfter.first?.peerCount, 5)
+        XCTAssertEqual(rowsAfter.first?.seedCount, 5)
+    }
+
     func testRefreshDropsRowsVanishedFromSession() async throws {
         // A torrent gone from the session snapshot drops its row — the
         // membership check is the remover (there is deliberately no

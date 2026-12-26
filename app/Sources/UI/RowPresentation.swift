@@ -17,6 +17,11 @@
 //  - name fallback: "Fetching metadata…" while the torrent name is empty
 //    (metadata not yet fetched — `TorrentStatus.name` is "" then).
 //  - state labels: 1:1 from `TorrentState`.
+//  - speed text (column-headers requirement): binary-unit human-readable
+//    rates from bytes/second ("1.5 KB/s"); zero is a REAL value ("0 B/s"),
+//    the em-dash placeholder is reserved for the unknown state.
+//  - peer text (column-headers requirement): "Peers 12 (3 seeds)" —
+//    connected peers with the seeding subset in parentheses.
 //  - enablement: start/stop availability derived from `TorrentState.isActive`
 //    (TorrentStatus.swift:37–45). A `nil` state (a row whose refresh has not
 //    observed one yet — 3b) means NO enablement yet: neither Start nor Stop
@@ -68,6 +73,73 @@ enum RowPresentation {
         case .moving: return "Moving"
         }
     }
+
+    // MARK: Speeds & peer counts (column-headers requirement)
+
+    /// Status-column placeholder while no refresh pass has observed a state
+    /// (`TorrentRow.state == nil` — a row created by a successful add).
+    /// Pinned exactly (em dash U+2014 — `RowPresentationTests` asserts the
+    /// string verbatim); the same "not observed yet" semantics
+    /// `startEnabled`/`stopEnabled` already derive from a nil state.
+    static let unknownStateText = "—"
+
+    /// Human-readable download/upload rate from bytes/second.
+    ///
+    /// Decided format (pinned by `RowPresentationTests`):
+    ///  - BINARY units (1024-based, the torrent-client convention —
+    ///    qBittorrent/Transmission display this way), labeled KB/s, MB/s,
+    ///    GB/s, TB/s.
+    ///  - Below 1 KB: whole bytes, no decimal ("0 B/s", "999 B/s",
+    ///    "1023 B/s").
+    ///  - At/above 1 KB: one decimal ("1.0 KB/s", "1.5 KB/s", "1.0 MB/s").
+    ///    The en_US_POSIX locale keeps the decimal point pinned ASCII,
+    ///    exactly like `progressText`.
+    ///  - ZERO is a REAL value, rendered "0 B/s" — NOT the em-dash unknown
+    ///    placeholder. Rationale: the engine always reports a rate (0 = no
+    ///    traffic right now), and the row model cannot distinguish "engine
+    ///    says 0" from "not polled yet" — the same honest-zero choice
+    ///    `progress`'s 0.0 default already makes for a fresh row ("0.0%").
+    ///  - Negative input clamps to 0 (defensive: rates are engine facts and
+    ///    are never negative in practice; the clamp keeps the formatter
+    ///    total).
+    static func speedText(_ bytesPerSecond: Int) -> String {
+        let rate = Double(max(0, bytesPerSecond))
+        if rate < 1024.0 {
+            return String(format: "%.0f B/s",
+                           locale: Locale(identifier: "en_US_POSIX"),
+                           arguments: [rate])
+        }
+        let units = ["KB/s", "MB/s", "GB/s", "TB/s"]
+        var value = rate / 1024.0
+        var unitIndex = 0
+        while value >= 1024.0 && unitIndex < units.count - 1 {
+            value /= 1024.0
+            unitIndex += 1
+        }
+        return String(format: "%.1f %@",
+                       locale: Locale(identifier: "en_US_POSIX"),
+                       arguments: [value, units[unitIndex]])
+    }
+
+    /// Connected-peer readout: "Peers \(peerCount) (\(seedCount) seeds)".
+    ///
+    /// Data semantics (frozen `TorrentStatus` docs + libtorrent):
+    /// `peerCount` is ALL connected peers and `seedCount` is the SUBSET of
+    /// those that are seeds — so "Peers 12 (3 seeds)" reads "12 connected,
+    /// 3 of them seeding". Zero states render the real zeros ("Peers 0
+    /// (0 seeds)") — same honest-zero rationale as `speedText`; the
+    /// em-dash placeholder is reserved for the genuinely-unknown state
+    /// (`TorrentRow.state == nil`). Negative inputs clamp to 0 (defensive).
+    ///
+    /// Inconsistent input (`seedCount > peerCount`) renders AS REPORTED —
+    /// it cannot come from the engine (the frozen `TorrentStatus` docs
+    /// define `seedCount` as the seeding SUBSET of `peerCount`), and
+    /// clamping the seed count to the peer count would FABRICATE a fact
+    /// the engine did not report. Rendering the inconsistency is the
+    /// honest readout (`RowPresentationTests` pins this decision).
+    static func peerText(seedCount: Int, peerCount: Int) -> String {
+        "Peers \(max(0, peerCount)) (\(max(0, seedCount)) seeds)"
+    }
 }
 
 // MARK: - Row presentation
@@ -81,6 +153,28 @@ extension TorrentRow {
 
     /// State label, or `nil` while no refresh has observed a state.
     var stateLabel: String? { state.map(RowPresentation.stateLabel) }
+
+    /// Status-column text: the state label, or the em-dash placeholder
+    /// while no refresh has observed a state (column-headers requirement —
+    /// the Status column always shows SOMETHING; `nil` is an unknown, not
+    /// a blank).
+    var statusText: String { stateLabel ?? RowPresentation.unknownStateText }
+
+    /// Download-speed readout with the down-arrow glyph ("↓ 1.5 KB/s").
+    /// The glyph lives HERE (presentation composition), not in
+    /// `speedText` — the formatter stays a pure rate format, and the row
+    /// wiring is what pins arrow-to-field pairing (a swapped arrow fails
+    /// `RowPresentationTests`' wiring probe).
+    var downSpeedText: String { "↓ " + RowPresentation.speedText(downloadRate) }
+
+    /// Upload-speed readout with the up-arrow glyph ("↑ 1.5 KB/s").
+    var upSpeedText: String { "↑ " + RowPresentation.speedText(uploadRate) }
+
+    /// Connected peers/seeds readout ("Peers 12 (3 seeds)") — see
+    /// `RowPresentation.peerText` for the data semantics and zero states.
+    var peerSeedText: String {
+        RowPresentation.peerText(seedCount: seedCount, peerCount: peerCount)
+    }
 
     /// Whether Start is available: the torrent is NOT active. A `nil` state
     /// (no refresh has observed one yet) means no enablement — NOT "paused",

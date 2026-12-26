@@ -26,24 +26,30 @@ enum FakeEngineError: Error {
 // MARK: - Status factory
 
 /// A `TorrentStatus` with inert defaults for the fields the app layer does
-/// not read; `name`/`progress`/`state` are the three the view model maps
-/// onto rows.
+/// not read; `name`/`progress`/`state` are the fields the view model maps
+/// onto rows, and the rate/peer fields (column-headers requirement) join
+/// them as configurable inputs — the defaults stay 0 so every pre-existing
+/// call site keeps compiling and asserting the zero states.
 func makeFakeStatus(
     name: String = "",
     progress: Double = 0.0,
-    state: TorrentState = .queued
+    state: TorrentState = .queued,
+    downloadRate: Int = 0,
+    uploadRate: Int = 0,
+    peerCount: Int = 0,
+    seedCount: Int = 0
 ) -> TorrentStatus {
     TorrentStatus(
         name: name,
         progress: progress,
-        downloadRate: 0,
-        uploadRate: 0,
+        downloadRate: downloadRate,
+        uploadRate: uploadRate,
         state: state,
         totalSize: 0,
         wantedSize: 0,
         savePath: URL(fileURLWithPath: "/tmp"),
-        peerCount: 0,
-        seedCount: 0,
+        peerCount: peerCount,
+        seedCount: seedCount,
         etaSeconds: nil,
         availability: 0.0,
         queuePosition: 0,

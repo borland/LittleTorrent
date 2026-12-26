@@ -105,6 +105,15 @@ enum TorrentListError: Error {
 // MARK: - Row
 
 /// One row of the torrent list: raw engine facts, nothing derived.
+///
+/// The rate/peer fields (column-headers requirement) carry the SAME raw
+/// facts `TorrentStatus` already exposes (`downloadRate`, `uploadRate`,
+/// `peerCount`, `seedCount` — no engine-surface change was needed). They
+/// default to 0 so every pre-existing memberwise construction site (tests,
+/// `appendRow`) keeps compiling: like `progress`'s 0.0 default, 0 means
+/// "no refresh pass has observed a value yet" OR "the engine reports zero"
+/// — the row model does not distinguish the two, matching how the existing
+/// fields behave for a fresh row.
 struct TorrentRow: Identifiable, Equatable {
     /// Engine-owned torrent id (lowercase-hex info-hash string).
     var id: TorrentID
@@ -117,6 +126,19 @@ struct TorrentRow: Identifiable, Equatable {
     /// Current lifecycle state, or `nil` until a refresh pass has observed
     /// one (a row created by a successful add has no status facts yet).
     var state: TorrentState?
+    /// Current download speed in bytes/second (`TorrentStatus.downloadRate`);
+    /// 0 until a refresh pass has observed one.
+    var downloadRate: Int = 0
+    /// Current upload speed in bytes/second (`TorrentStatus.uploadRate`);
+    /// 0 until a refresh pass has observed one.
+    var uploadRate: Int = 0
+    /// Peers currently connected (`TorrentStatus.peerCount`); 0 until a
+    /// refresh pass has observed one.
+    var peerCount: Int = 0
+    /// Of the connected peers, the ones that are seeds
+    /// (`TorrentStatus.seedCount` — a SUBSET of `peerCount`); 0 until a
+    /// refresh pass has observed one.
+    var seedCount: Int = 0
 }
 
 // MARK: - View model
@@ -705,7 +727,15 @@ final class TorrentListViewModel: ObservableObject {
             }
             updated.append(TorrentRow(
                 id: row.id, name: status.name,
-                progress: status.progress, state: status.state))
+                progress: status.progress, state: status.state,
+                // Column-headers requirement: the rate/peer facts ride the
+                // same 1 s refresh pass as name/progress/state — the row is
+                // rebuilt wholesale each pass, so a rate change is visible
+                // on the next tick (no separate polling path).
+                downloadRate: status.downloadRate,
+                uploadRate: status.uploadRate,
+                peerCount: status.peerCount,
+                seedCount: status.seedCount))
         }
         rows = updated
         // Prune the selection to surviving rows (improvement 2): a torrent

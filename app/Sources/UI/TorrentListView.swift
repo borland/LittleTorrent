@@ -15,7 +15,11 @@
 // progress BAR (ProgressView — piece 5c's requirement) and the progress
 // TEXT NUMBER (progressText) as the readout beside it (the verified 3c
 // formatter is NOT discarded — the bar is the requirement, the number is
-// the readout). The List iterates the view model's derived `visibleRows`
+// the readout). The column-headers requirement adds a sticky Name | Status
+// | Progress header above the list (widths shared with the rows via
+// `TorrentListColumns`) and a per-row caption line with the download/upload
+// speeds and the connected peer/seed counts (formatters: RowPresentation).
+// The List iterates the view model's derived `visibleRows`
 // (5b's filter/sort pipeline — `rows` stays raw add-order for the AE
 // surface, resolution 7); toolbar controls bind name/status/sort through
 // the 5b setters, and dropped `.torrent` files route through the same GUI
@@ -68,12 +72,62 @@ struct TorrentListContainerView: View {
     }
 }
 
+// MARK: - Column layout (column-headers requirement)
+
+/// The column metrics shared EXACTLY by `TorrentListHeaderView` and
+/// `TorrentRowView`, so the sticky header's labels line up with the row
+/// columns below it. ONE source of truth for the widths — a header that
+/// drifted from the row layout would mislabel every column.
+///
+/// Width rationale (window minWidth is 480): the three requirement columns
+/// are Name (flexible, truncating), Status (96 pt, truncating — the longest
+/// label "Checking resume data" exceeds any reasonable fixed width, so tail
+/// truncation is the honest compromise) and Progress (80 pt bar + 48 pt
+/// monospaced % text). The speeds and peer/seed counts live in a SECOND
+/// caption line inside each row (see `TorrentRowView`) rather than extra
+/// columns: the requirement names exactly three columns, and a caption line
+/// keeps the row readable at 480 pt (fixed widths there total ~330 pt,
+/// leaving ~130+ pt for the name — additional fixed columns would squeeze
+/// the name to near nothing at the minimum width).
+///
+/// `headerHorizontalPadding` is the single tuning knob for the header's
+/// horizontal offset: the List's rows carry their own internal insets that
+/// this file cannot measure headlessly (screenshot capture is not available
+/// to automated checks). If the header is observed visually offset from
+/// the row columns, adjust THIS constant — the column widths themselves
+/// stay shared.
+private enum TorrentListColumns {
+    /// HStack spacing between columns, shared by header and rows.
+    static let spacing: CGFloat = 8
+    /// Status column width (pt).
+    static let statusWidth: CGFloat = 96
+    /// Progress bar width (pt) inside the Progress column.
+    static let progressBarWidth: CGFloat = 80
+    /// Progress % text width (pt) inside the Progress column — fits
+    /// "100.0%" in monospaced digits with margin.
+    static let progressTextWidth: CGFloat = 48
+    /// Spacing between the bar and the % text inside the Progress column.
+    static let progressInnerSpacing: CGFloat = 4
+    /// The Progress column's total width (bar + inner spacing + text).
+    static var progressColumnWidth: CGFloat {
+        progressBarWidth + progressInnerSpacing + progressTextWidth
+    }
+    /// Horizontal padding applied to the header HStack (see the type doc).
+    static let headerHorizontalPadding: CGFloat = 0
+    /// Horizontal spacing between the caption-line items (speeds, peers)
+    /// inside a row.
+    static let captionSpacing: CGFloat = 12
+}
+
 // MARK: - Torrent list
 
 /// The torrent list: one row per torrent (name + progress bar + progress
-/// text), toolbar filter/sort controls bound through the 5b setters
-/// (piece 5c), a toolbar "+" add menu (decision 3), `.torrent`
-/// drag-and-drop (piece 5c), and a per-row context menu (decision 4).
+/// text), a sticky COLUMN HEADER above the list (column-headers
+/// requirement: Name | Status | Progress — `TorrentListHeaderView`, widths
+/// shared with the rows via `TorrentListColumns`), toolbar filter/sort
+/// controls bound through the 5b setters (piece 5c), a toolbar "+" add menu
+/// (decision 3), `.torrent` drag-and-drop (piece 5c), and a per-row context
+/// menu (decision 4).
 /// The List iterates `viewModel.visibleRows` — the DERIVED, filtered and
 /// sorted display list (resolution 7: `rows` itself stays raw add-order
 /// for the AE `list`/`count` surface).
@@ -223,6 +277,17 @@ struct TorrentListView: View {
             )
         ) {
             Button("OK") { actionError = nil }
+        }
+        // Column-headers requirement: the sticky header sits ABOVE the
+        // scrolling list content via `.safeAreaInset(edge: .top)` — the
+        // List stays the root view (its selection / context-menu /
+        // drag-and-drop / toolbar wiring is untouched), and the header
+        // never scrolls away. The header labels use the SAME column
+        // metrics as the rows (`TorrentListColumns`) — see that type's
+        // doc for the width rationale and the alignment tuning knob.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            TorrentListHeaderView()
+            Divider()
         }
     }
 
@@ -424,25 +489,106 @@ struct TorrentListView: View {
     }
 }
 
+// MARK: - Column header
+
+/// The sticky column header (column-headers requirement): Name | Status |
+/// Progress, with the SAME column metrics as `TorrentRowView`'s main line
+/// (`TorrentListColumns` — one source of truth, so the labels cannot drift
+/// from the columns they name). Caption-sized secondary text: it reads as
+/// chrome, not content. Rendered above the List via the view's
+/// `.safeAreaInset(edge: .top)`.
+///
+/// The header shows ONLY the three requirement columns — the speeds and
+/// peer/seed counts live in each row's caption line (see `TorrentRowView`),
+/// deliberately not extra columns (width rationale: `TorrentListColumns`).
+private struct TorrentListHeaderView: View {
+    var body: some View {
+        HStack(spacing: TorrentListColumns.spacing) {
+            // Name: the flexible column — matches the row's flexible name
+            // frame exactly (maxWidth .infinity, leading).
+            Text("Name")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            // Status: fixed width, leading — matches the row's status cell.
+            Text("Status")
+                .frame(
+                    width: TorrentListColumns.statusWidth,
+                    alignment: .leading)
+            // Progress: fixed width (bar + % text) — matches the row's
+            // progress cell.
+            Text("Progress")
+                .frame(
+                    width: TorrentListColumns.progressColumnWidth,
+                    alignment: .leading)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 4)
+        .padding(.horizontal, TorrentListColumns.headerHorizontalPadding)
+    }
+}
+
 // MARK: - Row
 
-/// One list row: the torrent's display name, a progress BAR (piece 5c's
-/// requirement), and the progress TEXT readout beside it — the verified 3c
-/// `progressText` formatter is NOT discarded (the bar is the requirement,
-/// the number is the readout).
+/// One list row (column-headers requirement): the main line carries the
+/// three named columns — the torrent's display NAME, a STATUS text cell,
+/// and the progress BAR (piece 5c's requirement) with its progress TEXT
+/// readout beside it (the verified 3c `progressText` formatter is NOT
+/// discarded — the bar is the requirement, the number is the readout).
+///
+/// A secondary CAPTION line under the main line carries the speeds and
+/// peer/seed counts ("↓ 1.5 KB/s  ↑ 340.0 KB/s  Peers 12 (3 seeds)") —
+/// the requirement's "also" data, kept out of the three named columns so
+/// they stay exactly as asked and the row stays readable at the 480 pt
+/// window minWidth (see `TorrentListColumns`' width rationale). All
+/// readouts go through the pure `RowPresentation` formatters — the view
+/// holds no formatting logic of its own.
 struct TorrentRowView: View {
     let row: TorrentRow
 
     var body: some View {
-        HStack {
-            Text(row.displayName)
-            Spacer()
-            // `TorrentRow.progress` is the engine's 0.0...1.0 fraction —
-            // exactly ProgressView(value:)'s domain (total defaults to 1.0).
-            ProgressView(value: row.progress)
-                .frame(width: 120)
-            Text(row.progressText)
-                .monospacedDigit()
+        VStack(alignment: .leading, spacing: 2) {
+            // Main line: the three requirement columns, widths shared with
+            // the header (`TorrentListColumns`).
+            HStack(spacing: TorrentListColumns.spacing) {
+                Text(row.displayName)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(row.statusText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(
+                        width: TorrentListColumns.statusWidth,
+                        alignment: .leading)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: TorrentListColumns.progressInnerSpacing) {
+                    // `TorrentRow.progress` is the engine's 0.0...1.0
+                    // fraction — exactly ProgressView(value:)'s domain
+                    // (total defaults to 1.0).
+                    ProgressView(value: row.progress)
+                        .frame(width: TorrentListColumns.progressBarWidth)
+                    Text(row.progressText)
+                        .monospacedDigit()
+                        .frame(
+                            width: TorrentListColumns.progressTextWidth,
+                            alignment: .trailing)
+                }
+                .frame(
+                    width: TorrentListColumns.progressColumnWidth,
+                    alignment: .leading)
+            }
+            // Caption line: speeds + peer/seed counts (the requirement's
+            // "also see" data). Monospaced digits keep the rate columns
+            // from jittering as values change on the 1 s refresh.
+            HStack(spacing: TorrentListColumns.captionSpacing) {
+                Text(row.downSpeedText)
+                Text(row.upSpeedText)
+                Text(row.peerSeedText)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .lineLimit(1)
         }
     }
 }
