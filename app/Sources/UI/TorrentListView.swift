@@ -24,6 +24,21 @@
 // surface, resolution 7); toolbar controls bind name/status/sort through
 // the 5b setters, and dropped `.torrent` files route through the same GUI
 // add rule as the toolbar menu (piece 5c).
+//
+// Minor Aesthetics (improvements.md, 2026-12-27) adds three chrome pieces
+// around that list, all thin over pure app-layer logic:
+//  - the "Blank Canvas" fix — a `ContentUnavailableView` OVERLAY on the
+//    List when nothing is visible, in the two honest cases (library empty
+//    vs filters matching nothing — `EmptyListState`, LibraryTotals.swift);
+//  - status PILLS — the Status column's text becomes a small colored
+//    Label (SF Symbol + tint from the pure `StatusPill` mapping,
+//    StatusPill.swift; the nil-state row keeps the em-dash text);
+//  - the status-bar FOOTER below the List (`TorrentStatusFooter`) —
+//    whole-library speed totals + active-torrent count, fed from
+//    `viewModel.globalTotals` (the GLOBAL seam: rows, never visibleRows —
+//    the user's "irrespective of any filters" tweak).
+// The app accent (`.tint`) is applied at the main scene's content
+// (LittleTorrentApp.swift / Theme.swift).
 
 import AppKit
 import SwiftUI
@@ -83,7 +98,12 @@ struct TorrentListContainerView: View {
 /// are Name (flexible, truncating), Status (96 pt, truncating — the longest
 /// label "Checking resume data" exceeds any reasonable fixed width, so tail
 /// truncation is the honest compromise) and Progress (80 pt bar + 48 pt
-/// monospaced % text). The speeds and peer/seed counts live in a SECOND
+/// monospaced % text). The status PILLS (Minor Aesthetics, 2026-12-27)
+/// reuse this SAME width and truncation contract — the header label and
+/// the pill share the column by construction; no width change was needed
+/// (the named short labels — Downloading/Seeding/Paused — fit 96 pt
+/// beside their symbol; the long ones truncate exactly as the plain text
+/// did). The speeds and peer/seed counts live in a SECOND
 /// caption line inside each row (see `TorrentRowView`) rather than extra
 /// columns: the requirement names exactly three columns, and a caption line
 /// keeps the row readable at 480 pt (fixed widths there total ~330 pt,
@@ -172,10 +192,20 @@ struct TorrentListView: View {
         // header + Divider lay out below the window toolbar, the List stays
         // the scrolling surface (its selection / context-menu / drop /
         // toolbar wiring untouched) and the header never scrolls away.
+        //
+        // Minor Aesthetics (2026-12-27) extends the same explicit stacking
+        // at the BOTTOM: a Divider + `TorrentStatusFooter` below the List —
+        // the same deterministic-composition reasoning as the header band
+        // applies (no safe-area inset on either end). The footer reads
+        // `viewModel.globalTotals` — the GLOBAL seam (rows, never
+        // visibleRows; the user's "irrespective of any filters" tweak,
+        // documented at the seam in TorrentListViewModel.swift).
         VStack(spacing: 0) {
             TorrentListHeaderView()
             Divider()
             torrentList
+            Divider()
+            TorrentStatusFooter(totals: viewModel.globalTotals)
         }
         .sheet(isPresented: $showsMagnetSheet) {
             MagnetLinkSheet { link in
@@ -357,6 +387,56 @@ struct TorrentListView: View {
             leading: TorrentListColumns.contentHorizontalPadding,
             bottom: 2,
             trailing: TorrentListColumns.contentHorizontalPadding))
+        // Minor Aesthetics' "Blank Canvas" fix (improvements.md
+        // 2026-12-27): an OVERLAY — not a replacement of the List — so the
+        // List keeps everything the empty state must not lose: the toolbar
+        // items (filters, "+", Properties — toolbar content is collected
+        // from the view HIERARCHY, so replacing the List would drop them),
+        // the `.dropDestination` (drag a .torrent onto the empty area and
+        // it still adds), and the selection wiring. The overlay is passive
+        // except for its own button; with zero visible rows there is
+        // nothing behind it to intercept.
+        .overlay {
+            if let emptyState = viewModel.emptyListState {
+                emptyStateView(emptyState)
+            }
+        }
+    }
+
+    /// The "Blank Canvas" fix's two honest cases (Minor Aesthetics), kept
+    /// DISTINCT by `EmptyListState` (LibraryTotals.swift — the view model's
+    /// `emptyListState` seam classifies; this view holds no logic):
+    ///  - `.libraryEmpty` — nothing added yet: the onboarding case, with
+    ///    the add action (the same GUI add rule as the toolbar "+").
+    ///  - `.noFilterMatch` — the filters hide every torrent: the
+    ///    search-misses case (the standard macOS pattern — Mail/Finder
+    ///    distinguish "no items" from "no matches"), with the clear-
+    ///    filters action through the 5b setters (never direct assignment).
+    @ViewBuilder
+    private func emptyStateView(_ state: EmptyListState) -> some View {
+        switch state {
+        case .libraryEmpty:
+            ContentUnavailableView {
+                Label("Nothing Downloaded Yet", systemImage: "tray")
+            } description: {
+                Text("Add a torrent file or magnet link to start "
+                   + "downloading — or drop a .torrent file here.")
+            } actions: {
+                Button("Add Torrent File…") { addTorrentFiles() }
+            }
+        case .noFilterMatch:
+            ContentUnavailableView {
+                Label("No Matching Torrents",
+                      systemImage: "line.3.horizontal.decrease.circle")
+            } description: {
+                Text("No torrents match the current name or status filter.")
+            } actions: {
+                Button("Clear Filters") {
+                    viewModel.setNameFilter("")
+                    viewModel.setStatusFilter(.all)
+                }
+            }
+        }
     }
 
     /// Runs a view-model operation and surfaces a failure as the alert.
@@ -576,8 +656,10 @@ private struct TorrentListHeaderView: View {
 // MARK: - Row
 
 /// One list row (column-headers requirement): the main line carries the
-/// three named columns — the torrent's display NAME, a STATUS text cell,
-/// and the progress BAR (piece 5c's requirement) with its progress TEXT
+/// three named columns — the torrent's display NAME, a STATUS cell (a
+/// colored LABEL pill since Minor Aesthetics, 2026-12-27 — `StatusPill`
+/// mapping; the nil-state row keeps the plain em-dash text), and the
+/// progress BAR (piece 5c's requirement) with its progress TEXT
 /// readout beside it (the verified 3c `progressText` formatter is NOT
 /// discarded — the bar is the requirement, the number is the readout).
 ///
@@ -600,13 +682,37 @@ struct TorrentRowView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(row.statusText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(
-                        width: TorrentListColumns.statusWidth,
-                        alignment: .leading)
-                    .foregroundStyle(.secondary)
+                // Status pill (Minor Aesthetics, 2026-12-27): a small
+                // colored Label — the SF Symbol + tint come from the pure
+                // `StatusPill` mapping (StatusPill.swift; every state
+                // covered, the user's three named mappings included), the
+                // text stays the house `stateLabel`. The tint colors the
+                // WHOLE label (the "colored Label" reading of the
+                // requirement); for `.secondary` pills that reproduces the
+                // pre-pill quiet look. The nil-state row (no refresh has
+                // observed one yet) keeps the plain em-dash text — an
+                // unknown is not a guess (StatusPill.swift's file header).
+                // Width/truncation contract UNCHANGED: the pill reuses the
+                // same 96 pt column and tail truncation the plain text had
+                // (the column-width rationale in `TorrentListColumns` —
+                // "Checking resume data" already truncated by design).
+                if let pill = row.statusPill {
+                    Label(row.statusText, systemImage: pill.systemImage)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(
+                            width: TorrentListColumns.statusWidth,
+                            alignment: .leading)
+                        .foregroundStyle(pill.tint.color)
+                } else {
+                    Text(row.statusText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(
+                            width: TorrentListColumns.statusWidth,
+                            alignment: .leading)
+                        .foregroundStyle(.secondary)
+                }
                 HStack(spacing: TorrentListColumns.progressInnerSpacing) {
                     // `TorrentRow.progress` is the engine's 0.0...1.0
                     // fraction — exactly ProgressView(value:)'s domain
@@ -636,6 +742,56 @@ struct TorrentRowView: View {
             .monospacedDigit()
             .lineLimit(1)
         }
+    }
+}
+
+// MARK: - Status footer (Minor Aesthetics status bar)
+
+/// The subtle status bar/footer at the bottom of the window (Minor
+/// Aesthetics, improvements.md 2026-12-27): total download/upload speed
+/// and the number of active torrents.
+///
+/// 🔴 GLOBAL STATE — the user's explicit tweak: "this status bar should
+/// always show the global state, irrespective of any filters applied to the
+/// table." The view is THIN over `LibraryTotals` and receives its values
+/// from `viewModel.globalTotals` — the view model's seam that reads `rows`
+/// (the FULL library), NEVER `visibleRows` (TorrentListViewModel.swift
+/// documents the seam; `LibraryTotalsTests` pins the filter-independence).
+/// The display strings (glyph + `RowPresentation.speedText`, pluralized
+/// active count) are pure `LibraryTotals` computed properties — the view
+/// holds no formatting logic.
+///
+/// "Subtle" styling (documented decisions): caption typography over
+/// secondary foreground (the same chrome reading as the header band),
+/// monospaced digits so the rates do not jitter on the 1 s refresh, a
+/// Divider above (the same band composition as the header), and the
+/// speeds LEFT / active count RIGHT — the standard torrent-client status
+/// bar arrangement (Transmission/qBittorrent). The footer shows ALWAYS —
+/// an empty library reads the honest zeros ("↓ 0 B/s ↑ 0 B/s, 0 active
+/// torrents"), the same honest-zero discipline as the row captions (it is
+/// a readout of the global state, not per-row content).
+private struct TorrentStatusFooter: View {
+    /// The whole-library totals (see the type doc's global-state note —
+    /// fed from `viewModel.globalTotals`, never the filtered list).
+    let totals: LibraryTotals
+
+    var body: some View {
+        HStack(spacing: TorrentListColumns.captionSpacing) {
+            Text(totals.downSpeedText)
+            Text(totals.upSpeedText)
+            // The active count right-aligns against the window's trailing
+            // edge; the speeds stay leading (the status-bar arrangement
+            // above). minLength keeps the pair from colliding at the 480 pt
+            // minWidth.
+            Spacer(minLength: TorrentListColumns.captionSpacing)
+            Text(totals.activeText)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .lineLimit(1)
+        .padding(.vertical, 6)
+        .padding(.horizontal, TorrentListColumns.contentHorizontalPadding)
     }
 }
 

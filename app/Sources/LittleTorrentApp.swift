@@ -54,7 +54,19 @@ struct LittleTorrentApp: App {
         // to this content — that combination starves the AppKit delegate
         // (characterization v4c/v4d).
         Window("LittleTorrent", id: "main") {
-            TorrentListContainerView()
+            // Minor Aesthetics (improvements.md 2026-12-27): the brand
+            // accent — the user's teal/green (#0E8F7B light / #25C7A8
+            // dark), defined as an appearance-adaptive color set in
+            // app/Assets.xcassets (AccentColor.colorset; exact hex pinned
+            // by ThemeTests). APPLICATION POINT (documented decision):
+            // `.tint` is a VIEW modifier — SwiftUI has no scene- or
+            // app-level accent API — so the accent is applied to the MAIN
+            // scene's content here (list, progress bars, selection, the
+            // downloading pill via Theme.accent). The Properties and
+            // Settings scenes keep the system accent — a deliberate scope
+            // limit (recorded residual; extending is one `.tint` line per
+            // scene). See Theme.swift.
+            TorrentListContainerView().tint(Theme.accent)
         }
         // Properties sub-window (Properties requirement, 2026-12-26): a
         // SINGLE window whose content follows the torrent whose properties

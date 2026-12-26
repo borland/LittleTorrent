@@ -434,6 +434,35 @@ final class TorrentListViewModel: ObservableObject {
         return RowSorting.sorted(filtered, by: rowSort)
     }
 
+    // MARK: Global library totals + empty-state classification
+    // (Minor Aesthetics, improvements.md 2026-12-27)
+
+    /// 🔴 GLOBAL STATE — the status-bar/footer's aggregates, from the user's
+    /// explicit tweak: "this status bar should always show the global state,
+    /// irrespective of any filters applied to the table." This seam reads
+    /// `rows` — the FULL library — and NEVER `visibleRows` (the filtered
+    /// display list). The name is deliberate: `globalTotals`, not `totals`,
+    /// so a future reader cannot mistake it for a per-view computation.
+    /// `LibraryTotalsTests.testGlobalTotalsIgnoreNameAndStatusFilters` is
+    /// the mutation pin: rewiring this to `visibleRows` fails that test by
+    /// name. The math itself is the pure `LibraryAggregates.totals(for:)`
+    /// (LibraryTotals.swift — its header records the same seam rule).
+    var globalTotals: LibraryTotals {
+        LibraryAggregates.totals(for: rows)
+    }
+
+    /// Which empty-state chrome the list area shows (Minor Aesthetics'
+    /// "Blank Canvas" fix), or nil when the visible list has content:
+    /// `.libraryEmpty` (nothing added yet) vs `.noFilterMatch` (the filters
+    /// hide every torrent) — the two honest cases, kept distinct by
+    /// `EmptyListState.classify` over the REAL derived counts. The view
+    /// (TorrentListView.swift) renders the matching ContentUnavailableView;
+    /// it holds no classification logic of its own.
+    var emptyListState: EmptyListState? {
+        EmptyListState.classify(
+            rowsCount: rows.count, visibleCount: visibleRows.count)
+    }
+
     // MARK: Start / stop (piece 3c)
 
     /// Starts a torrent: the engine's `resume()`.
