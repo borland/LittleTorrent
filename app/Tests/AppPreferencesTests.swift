@@ -90,6 +90,10 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertEqual(loaded.nameFilter, "", "default nameFilter must be empty")
         XCTAssertEqual(loaded.statusFilter, .all, "default statusFilter must be .all")
         XCTAssertEqual(loaded.rowSort, .none, "default rowSort must be .none")
+        // Sleep prevention (enhancement, 2026-12-27): the default is
+        // `.never` — a power-management behavior change is opt-in.
+        XCTAssertEqual(loaded.sleepPreventionMode, .never,
+                       "default sleepPreventionMode must be .never (opt-in)")
     }
 
     // MARK: round-trips
@@ -118,6 +122,9 @@ final class AppPreferencesTests: XCTestCase {
         let store = PreferencesStore(defaults: defaults)
         var original = AppPreferences(
             saveLocation: .folder(URL(fileURLWithPath: "/Users/tester/☃ my downloads")),
+            // Sleep prevention (enhancement, 2026-12-27) joins the
+            // every-field sweep: a distinctive non-default mode.
+            sleepPreventionMode: .downloadingOrSeeding,
             nameFilter: "mörkeys ☃",
             statusFilter: .seeding,
             rowSort: .progress)
@@ -130,6 +137,8 @@ final class AppPreferencesTests: XCTestCase {
 
         let loaded = store.load()
         XCTAssertEqual(loaded.saveLocation, original.saveLocation, "saveLocation")
+        XCTAssertEqual(loaded.sleepPreventionMode, original.sleepPreventionMode,
+                       "sleepPreventionMode")
         XCTAssertEqual(loaded.nameFilter, original.nameFilter, "nameFilter")
         XCTAssertEqual(loaded.statusFilter, original.statusFilter, "statusFilter")
         XCTAssertEqual(loaded.rowSort, original.rowSort, "rowSort")
@@ -145,12 +154,17 @@ final class AppPreferencesTests: XCTestCase {
                                   rowSort: .name))
         defaults.set("not-a-valid-raw-value", forKey: "statusFilter")
         defaults.set(Data("garbage-not-json".utf8), forKey: "saveLocation")
+        // Sleep prevention (enhancement, 2026-12-27) joins the per-field
+        // degrade sweep: a corrupt mode raw value.
+        defaults.set("sleep-when-you-feel-like-it", forKey: "sleepPreventionMode")
 
         let loaded = store.load()
         XCTAssertEqual(loaded.statusFilter, .all,
                        "a corrupt statusFilter must degrade to the default")
         XCTAssertEqual(loaded.saveLocation, AppPreferences.defaultSaveLocation,
                        "a corrupt saveLocation must degrade to the default")
+        XCTAssertEqual(loaded.sleepPreventionMode, .never,
+                       "a corrupt sleepPreventionMode must degrade to the default")
         XCTAssertEqual(loaded.nameFilter, "keep-me",
                        "a corrupt key must not affect the other fields")
         XCTAssertEqual(loaded.rowSort, .name,

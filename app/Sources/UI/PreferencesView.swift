@@ -44,6 +44,8 @@ struct PreferencesView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     SaveLocationSection(model: holder.model)
                     Divider()
+                    SleepPreventionSection(model: holder.model)
+                    Divider()
                     DefaultHandlerSection()
                 }
             } else {
@@ -148,6 +150,48 @@ private struct SaveLocationSection: View {
             Task { @MainActor in
                 model.update(saveLocation: .folder(url))
             }
+        }
+    }
+}
+
+// MARK: - Sleep-prevention section (enhancement, 2026-12-27)
+
+/// The "Prevent sleep" combo: the requirement's three option strings,
+/// verbatim (`SleepPreventionMode.menuLabel` — pinned string-for-string by
+/// SleepPreventionTests). A MENU-style picker — the requirement says
+/// "combobox". Every change goes through
+/// `PreferencesModel.update(sleepPreventionMode:)` — the window's owned
+/// field, merge-on-write (the toolbar's filter/sort fields and the list
+/// view's column widths are never touched by this window).
+///
+/// What the setting DOES (SleepPrevention.swift): a process-wide watcher
+/// holds an NSProcessInfo activity assertion — `[.background,
+/// .idleSystemSleepDisabled]`, the minimum combination that keeps the
+/// SYSTEM awake — while the selected condition holds over the FULL library
+/// (display filters never affect it), with the main window closed included.
+/// The DISPLAY may still sleep: the requirement asks to keep the computer
+/// awake, not the screen (the SDK's separate idle-DISPLAY bit is
+/// deliberately not set — see SystemSleepAssertionRunner's citation).
+private struct SleepPreventionSection: View {
+    @ObservedObject var model: PreferencesModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Prevent sleep")
+                .font(.headline)
+            Picker("Prevent sleep:", selection: Binding(
+                get: { model.preferences.sleepPreventionMode },
+                set: { model.update(sleepPreventionMode: $0) })) {
+                ForEach(SleepPreventionMode.allCases, id: \.self) { mode in
+                    Text(mode.menuLabel).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+            Text("While enabled, the computer stays awake per the selected "
+                + "condition — even with the window closed. The display may "
+                + "still sleep.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         }
     }
 }

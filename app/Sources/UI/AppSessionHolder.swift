@@ -99,6 +99,16 @@ final class AppSessionHolder: ObservableObject {
     /// succeeds; the hook is a no-op on nil (nothing to persist).
     private var environment: AppEnvironment?
 
+    /// The sleep-prevention watcher (enhancement, 2026-12-27), or nil when
+    /// not wired: the test path (the F12 guard in `bootstrap` — a
+    /// test-driven torrent must never mutate the test process's power-
+    /// management state) or the holder-nil case. Retained for the PROCESS
+    /// LIFETIME like the rest of the session: the assertion must survive
+    /// the main window closing (req-1's windowless-download semantics —
+    /// see SleepPreventionController's doc). Released on the quit path by
+    /// `persistForTermination` (no-op on nil).
+    private var sleepController: SleepPreventionController?
+
     init(
         environmentFactory: @escaping @MainActor () throws -> AppEnvironment = {
             try AppEnvironment()
@@ -216,6 +226,28 @@ final class AppSessionHolder: ObservableObject {
             if !PreferencesHolder.isTestPath {
                 await model.restoreLibrary()
             }
+            // Sleep prevention (enhancement, 2026-12-27): the PROCESS-WIDE
+            // watcher (SleepPrevention.swift) — retained here for the
+            // process lifetime so the assertion survives the main window
+            // closing (downloads keep running windowless, req-1). Wired
+            // AFTER the restore above: `start()`'s synchronous first
+            // evaluation then sees the RESTORED library, so a relaunch with
+            // downloading torrents holds the assertion immediately.
+            // 🔴 GUARDED OFF THE TEST PATH (the same F12 discipline as the
+            // restore guard above): a hosted XCTest run launches the REAL
+            // app, so a test-driven torrent must never begin a real system
+            // activity assertion in the test process. The watcher's logic
+            // is unit-tested directly (SleepPreventionTests) with a
+            // recording fake runner instead.
+            if !PreferencesHolder.isTestPath, let holder {
+                let controller = SleepPreventionController(
+                    viewModel: model,
+                    preferencesModel: holder.model,
+                    keeper: SleepAssertionKeeper(
+                        runner: SystemSleepAssertionRunner()))
+                controller.start()
+                sleepController = controller
+            }
             // Retain the environment for persistForTermination (session-
             // state save at quit). Set only after the model is fully live.
             self.environment = environment
@@ -250,6 +282,12 @@ final class AppSessionHolder: ObservableObject {
     /// With no view model (bootstrap never ran or failed) there is nothing
     /// to persist — an immediate no-op.
     func persistForTermination() async {
+        // Sleep prevention (enhancement, 2026-12-27): release the
+        // activity assertion at quit — the SDK header's rule ("be sure not
+        // to forget to end activities that disable sleep") made explicit,
+        // though the process exit would drop it anyway. No-op when the
+        // watcher was never wired (test path / failed bootstrap).
+        sleepController?.detach()
         guard let model = viewModel else { return }
         await model.persistTorrentStates()
         if let environment {

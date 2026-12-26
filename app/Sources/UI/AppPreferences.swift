@@ -167,6 +167,87 @@ enum RowSort: String, Codable {
     }
 }
 
+// MARK: - Sleep prevention
+
+/// When the computer should be kept awake while the app's torrents work
+/// (enhancement, 2026-12-27: "Add a setting to prevent the computer from
+/// sleeping while <downloading>"). The setting's MECHANICS (the process-wide
+/// watcher, the NSProcessInfo activity assertion, the lifecycle) live in
+/// SleepPrevention.swift; this enum is the persisted choice and its
+/// per-torrent-state predicate.
+///
+/// The raw values are the persisted form (UserDefaults), so they are
+/// stable strings — renaming one orphans the stored value (the field falls
+/// back to its default on the next load), the same rule as
+/// `TorrentStatusFilter`.
+enum SleepPreventionMode: String, Codable, CaseIterable {
+    /// Never hold a sleep-prevention assertion. The DEFAULT — a power-
+    /// management behavior change is opt-in (an upgrade must never silently
+    /// alter when the user's computer sleeps).
+    case never = "never"
+    /// Prevent sleep while at least one torrent matches the "downloading"
+    /// mapping below.
+    case downloading = "downloading"
+    /// Prevent sleep while at least one torrent is downloading OR seeding.
+    case downloadingOrSeeding = "downloadingOrSeeding"
+
+    /// The user-facing picker label for each mode — the requirement's three
+    /// option strings VERBATIM (the settings combo renders these; pinned
+    /// string-for-string by SleepPreventionTests
+    /// testMenuLabelsAreTheUsersVerbatimSet, so ANY rewording fails).
+    var menuLabel: String {
+        switch self {
+        case .never:
+            return "Don't prevent sleep"
+        case .downloading:
+            return "Downloading: Prevent sleep while at least one torrent "
+                + "is in the downloading state"
+        case .downloadingOrSeeding:
+            return "Downloading or Seeding"
+        }
+    }
+
+    /// Whether a torrent in `state` keeps the computer awake under this mode.
+    ///
+    /// 🔴 STATE-MAPPING DECISION (documented, 2026-12-27): "downloading"
+    /// means the app is ACTIVELY WORKING toward completed downloads —
+    /// `.downloading` PLUS the transitional states `.checking`,
+    /// `.checkingResumeData`, `.fetchingMetadata`, `.allocating`, and
+    /// `.moving` — i.e. `TorrentState.isActive` MINUS `.seeding`. Why not
+    /// the literal single case: system sleep pauses the disk I/O and
+    /// network work those states are doing (a re-check or a file move can
+    /// run for minutes), and the user's intent — keep the computer awake
+    /// while downloading — targets the app's active work, not one enum
+    /// case; a machine that slept mid-re-check is exactly the interruption
+    /// the setting exists to prevent. `.seeding` is excluded HERE because
+    /// the requirement's option list explicitly separates downloading from
+    /// seeding (the third option covers it).
+    ///
+    /// `.paused` and `.queued` do no work — sleep interrupts nothing — and
+    /// a NIL state (no refresh pass has observed one yet) is no fact: the
+    /// F4 discipline (unknown is not a guess), the same rule as the status
+    /// filter and the footer's active count.
+    ///
+    /// `.downloadingOrSeeding` is EXACTLY `TorrentState.isActive` — the
+    /// established "touches the network or disk" predicate
+    /// (Engine/TorrentStatus.swift), the same one the footer's active count
+    /// and the toolbar's Active filter ride on, so the setting's two modes
+    /// cannot drift from the app's other state semantics.
+    func preventsSleep(for state: TorrentState?) -> Bool {
+        guard let state else {
+            return false
+        }
+        switch self {
+        case .never:
+            return false
+        case .downloading:
+            return state.isActive && state != .seeding
+        case .downloadingOrSeeding:
+            return state.isActive
+        }
+    }
+}
+
 // MARK: - Preferences
 
 /// The user's persisted preferences (breakdown-5.md §5a).
@@ -179,6 +260,15 @@ struct AppPreferences: Codable, Equatable {
     /// Where new torrents save. Default: the user's Downloads folder,
     /// resolved nil-safe with the home-dir fallback (F9).
     var saveLocation: SaveLocation = AppPreferences.defaultSaveLocation
+
+    /// When to hold the sleep-prevention assertion (enhancement,
+    /// 2026-12-27). Default `.never` — power-management behavior is opt-in.
+    /// Owned by the PREFERENCES WINDOW (via
+    /// `PreferencesModel.update(sleepPreventionMode:)`, the same
+    /// merge-on-write owned-field rule as `saveLocation` — the window owns
+    /// BOTH fields; the toolbar owns the three filter/sort fields and the
+    /// list view owns the column widths, all disjoint, all merge-on-write).
+    var sleepPreventionMode: SleepPreventionMode = .never
 
     /// Case-insensitive substring filter on the display name. Default:
     /// empty (matches all).
@@ -194,8 +284,8 @@ struct AppPreferences: Codable, Equatable {
     /// The torrent list's resizable column widths (UI bug fix,
     /// 2026-12-27). Owned by the LIST VIEW's drag dividers (the toolbar
     /// owns the three filter/sort fields, the preferences window owns
-    /// `saveLocation` — a THIRD disjoint holder under the same
-    /// merge-on-write rule: every writer loads the store's current state,
+    /// `saveLocation` and `sleepPreventionMode` — a THIRD disjoint holder
+    /// under the same merge-on-write rule: every writer loads the store's current state,
     /// applies only its owned field, and saves the merged result, so a
     /// width drag never clobbers a filter and vice versa). Persisted as
     /// TWO keys (one per width — the per-field degrade rule applies: a
@@ -234,6 +324,10 @@ struct PreferencesStore {
     /// default on the next load).
     private enum Key {
         static let saveLocation = "saveLocation" // Data: JSON of SaveLocation
+        // Sleep prevention (enhancement, 2026-12-27): one key per field like
+        // everything else — a corrupt/missing key degrades exactly this
+        // field to `.never`, the other fields survive.
+        static let sleepPreventionMode = "sleepPreventionMode" // String: rawValue
         static let nameFilter = "nameFilter" // String
         static let statusFilter = "statusFilter" // String: rawValue
         static let rowSort = "rowSort" // String: rawValue
@@ -255,6 +349,13 @@ struct PreferencesStore {
         if let data = defaults.data(forKey: Key.saveLocation),
            let location = try? JSONDecoder().decode(SaveLocation.self, from: data) {
             preferences.saveLocation = location
+        }
+        // Sleep prevention (enhancement, 2026-12-27): a missing or corrupt
+        // key degrades exactly this field to `.never` (the opt-in default);
+        // the other fields load normally — the per-key rule.
+        if let raw = defaults.string(forKey: Key.sleepPreventionMode),
+           let mode = SleepPreventionMode(rawValue: raw) {
+            preferences.sleepPreventionMode = mode
         }
         if let name = defaults.string(forKey: Key.nameFilter) {
             preferences.nameFilter = name
@@ -291,6 +392,8 @@ struct PreferencesStore {
         if let data = try? JSONEncoder().encode(preferences.saveLocation) {
             defaults.set(data, forKey: Key.saveLocation)
         }
+        defaults.set(preferences.sleepPreventionMode.rawValue,
+                     forKey: Key.sleepPreventionMode)
         defaults.set(preferences.nameFilter, forKey: Key.nameFilter)
         defaults.set(preferences.statusFilter.rawValue, forKey: Key.statusFilter)
         defaults.set(preferences.rowSort.rawValue, forKey: Key.rowSort)
@@ -346,10 +449,10 @@ final class PreferencesModel: ObservableObject {
     ///
     /// 🔴 WHOLE-STRUCT WRITE (piece 5d): every field is written from the
     /// passed value, so a caller holding a STALE copy clobbers the fields
-    /// it did not mean to change. In the two-holder GUI the toolbar owns
+    /// it did not mean to change. In the GUI the toolbar owns
     /// `nameFilter`/`statusFilter`/`rowSort` and the preferences window
-    /// owns `saveLocation` — the production caller (PreferencesView) uses
-    /// the owned-field mutation `update(saveLocation:)` below, and this
+    /// owns `saveLocation` + `sleepPreventionMode` — the production caller
+    /// (PreferencesView) uses the owned-field mutations below, and this
     /// whole-struct form is exercised by tests (single holder, where a
     /// clobber is impossible) only. Documented hazard; the pinning test
     /// `testWindowAndToolbarChangesNeverClobberEachOther` proves the
@@ -371,14 +474,34 @@ final class PreferencesModel: ObservableObject {
     /// model's `preferences` and the view model's seeded
     /// `persistedPreferences` — are converged views, each refreshed from
     /// the merged state on its own writes. Each holder owns disjoint
-    /// fields (window → `saveLocation`; toolbar → the three filter/sort
-    /// fields) and every write merges against the store's current state;
-    /// both holders are @MainActor, so there is no true concurrency.
-    /// Pinned by `testWindowAndToolbarChangesNeverClobberEachOther`: a
-    /// mutation that clobbers FAILS that test by name.
+    /// fields (window → `saveLocation` + `sleepPreventionMode`; toolbar →
+    /// the three filter/sort fields; list view → the column widths) and
+    /// every write merges against the store's current state; all holders
+    /// are @MainActor, so there is no true concurrency. Pinned by
+    /// `testWindowAndToolbarChangesNeverClobberEachOther`: a mutation that
+    /// clobbers FAILS that test by name.
     func update(saveLocation: SaveLocation) {
         var merged = store.load()
         merged.saveLocation = saveLocation
+        self.preferences = merged
+        store.save(merged)
+    }
+
+    /// The preferences window's OWNED-FIELD mutation for the sleep-
+    /// prevention setting (enhancement, 2026-12-27): IDENTICAL
+    /// merge-on-write contract to `update(saveLocation:)` — the window
+    /// owns BOTH of its fields, so this changes `sleepPreventionMode`
+    /// ONLY and preserves everything else (including `saveLocation`, the
+    /// window's other field, and the toolbar's/list view's fields) from
+    /// the store's current state. Pinned by SleepPreventionTests
+    /// testSleepModeChangeNeverClobbersOtherHolders.
+    ///
+    /// The sleep-prevention watcher (SleepPrevention.swift) observes this
+    /// model's published `preferences` — a picker change takes effect on
+    /// the watcher's next ~1 s evaluation, with no window required.
+    func update(sleepPreventionMode: SleepPreventionMode) {
+        var merged = store.load()
+        merged.sleepPreventionMode = sleepPreventionMode
         self.preferences = merged
         store.save(merged)
     }
