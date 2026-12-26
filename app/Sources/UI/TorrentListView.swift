@@ -90,12 +90,12 @@ struct TorrentListContainerView: View {
 /// leaving ~130+ pt for the name — additional fixed columns would squeeze
 /// the name to near nothing at the minimum width).
 ///
-/// `headerHorizontalPadding` is the single tuning knob for the header's
-/// horizontal offset: the List's rows carry their own internal insets that
-/// this file cannot measure headlessly (screenshot capture is not available
-/// to automated checks). If the header is observed visually offset from
-/// the row columns, adjust THIS constant — the column widths themselves
-/// stay shared.
+/// Horizontal breathing room is `contentHorizontalPadding`, applied BOTH to
+/// the header band (directly) and to the rows (via `listRowInsets`), so the
+/// header labels sit over their columns BY CONSTRUCTION — the alignment no
+/// longer depends on an unmeasurable platform-default row inset (the pre-fix
+/// design's `headerHorizontalPadding` knob guessed at that inset and the
+/// header rendered flush at x=0; see the UI-glitch fix, 2026-12-26).
 private enum TorrentListColumns {
     /// HStack spacing between columns, shared by header and rows.
     static let spacing: CGFloat = 8
@@ -112,8 +112,10 @@ private enum TorrentListColumns {
     static var progressColumnWidth: CGFloat {
         progressBarWidth + progressInnerSpacing + progressTextWidth
     }
-    /// Horizontal padding applied to the header HStack (see the type doc).
-    static let headerHorizontalPadding: CGFloat = 0
+    /// Horizontal padding shared by the header band and the list rows (see
+    /// the type doc): the header pads itself by it, the rows carry it via
+    /// `listRowInsets` — ONE value keeps the labels over their columns.
+    static let contentHorizontalPadding: CGFloat = 12
     /// Horizontal spacing between the caption-line items (speeds, peers)
     /// inside a row.
     static let captionSpacing: CGFloat = 12
@@ -160,13 +162,46 @@ struct TorrentListView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        // Piece 5c: the List iterates the view model's derived `visibleRows`
-        // (always fresh — the three @Published filter/sort properties drive
-        // re-renders). NEVER `rows` here: `rows` stays raw add-order so the
-        // AE surface is unaffected by the display filters (resolution 7).
-        // Improvement 2: the selection binding makes rows selectable
-        // (multi-select included) and routes selection changes to the view
-        // model, which prunes the set to surviving rows itself.
+        // Column-header band: an explicit VStack ABOVE the List — NOT
+        // `.safeAreaInset(edge: .top)` as before (UI-glitch fix,
+        // 2026-12-26 / lt-glitch-1.png): the safe-area-inset composition
+        // misplaced the header on the user's macOS build — the header text
+        // rendered across a full-width hairline at the top of the
+        // list/toolbar boundary (the "line through the text") and the band
+        // crowded the toolbar. Explicit stacking is deterministic: the
+        // header + Divider lay out below the window toolbar, the List stays
+        // the scrolling surface (its selection / context-menu / drop /
+        // toolbar wiring untouched) and the header never scrolls away.
+        VStack(spacing: 0) {
+            TorrentListHeaderView()
+            Divider()
+            torrentList
+        }
+        .sheet(isPresented: $showsMagnetSheet) {
+            MagnetLinkSheet { link in
+                addMagnetGUI(link)
+            }
+        }
+        .alert(
+            actionError ?? "LittleTorrent",
+            isPresented: Binding(
+                get: { actionError != nil },
+                set: { if !$0 { actionError = nil } }
+            )
+        ) {
+            Button("OK") { actionError = nil }
+        }
+    }
+
+    /// The torrent List itself: Piece 5c — it iterates the view model's
+    /// derived `visibleRows` (always fresh — the three @Published
+    /// filter/sort properties drive re-renders). NEVER `rows` here: `rows`
+    /// stays raw add-order so the AE surface is unaffected by the display
+    /// filters (resolution 7).
+    /// Improvement 2: the selection binding makes rows selectable
+    /// (multi-select included) and routes selection changes to the view
+    /// model, which prunes the set to surviving rows itself.
+    private var torrentList: some View {
         List(viewModel.visibleRows, selection: selectionBinding) { row in
             TorrentRowView(row: row)
                 .contextMenu {
@@ -313,31 +348,15 @@ struct TorrentListView: View {
                 .disabled(toolbarPropertiesTarget == nil)
             }
         }
-        .sheet(isPresented: $showsMagnetSheet) {
-            MagnetLinkSheet { link in
-                addMagnetGUI(link)
-            }
-        }
-        .alert(
-            actionError ?? "LittleTorrent",
-            isPresented: Binding(
-                get: { actionError != nil },
-                set: { if !$0 { actionError = nil } }
-            )
-        ) {
-            Button("OK") { actionError = nil }
-        }
-        // Column-headers requirement: the sticky header sits ABOVE the
-        // scrolling list content via `.safeAreaInset(edge: .top)` — the
-        // List stays the root view (its selection / context-menu /
-        // drag-and-drop / toolbar wiring is untouched), and the header
-        // never scrolls away. The header labels use the SAME column
-        // metrics as the rows (`TorrentListColumns`) — see that type's
-        // doc for the width rationale and the alignment tuning knob.
-        .safeAreaInset(edge: .top, spacing: 0) {
-            TorrentListHeaderView()
-            Divider()
-        }
+        // Rows carry the SAME horizontal padding as the header band
+        // (`TorrentListColumns.contentHorizontalPadding`) so the header
+        // labels sit exactly over their columns — the row insets are owned
+        // explicitly here instead of guessed from platform defaults.
+        .listRowInsets(EdgeInsets(
+            top: 2,
+            leading: TorrentListColumns.contentHorizontalPadding,
+            bottom: 2,
+            trailing: TorrentListColumns.contentHorizontalPadding))
     }
 
     /// Runs a view-model operation and surfaces a failure as the alert.
@@ -521,8 +540,9 @@ struct TorrentListView: View {
 /// Progress, with the SAME column metrics as `TorrentRowView`'s main line
 /// (`TorrentListColumns` — one source of truth, so the labels cannot drift
 /// from the columns they name). Caption-sized secondary text: it reads as
-/// chrome, not content. Rendered above the List via the view's
-/// `.safeAreaInset(edge: .top)`.
+/// chrome, not content. Rendered as the first element of the explicit
+/// header band above the List (see `TorrentListView.body`'s composition
+/// comment for why the band is a VStack, not a safe-area inset).
 ///
 /// The header shows ONLY the three requirement columns — the speeds and
 /// peer/seed counts live in each row's caption line (see `TorrentRowView`),
@@ -548,8 +568,8 @@ private struct TorrentListHeaderView: View {
         }
         .font(.caption)
         .foregroundStyle(.secondary)
-        .padding(.vertical, 4)
-        .padding(.horizontal, TorrentListColumns.headerHorizontalPadding)
+        .padding(.vertical, 6)
+        .padding(.horizontal, TorrentListColumns.contentHorizontalPadding)
     }
 }
 
