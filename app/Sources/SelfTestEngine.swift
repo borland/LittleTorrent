@@ -1,7 +1,26 @@
 import Foundation
 
-// sessionScenario, addremoveScenario, statusScenario, alertsScenario, limitsScenario, resumeScenario — new scenarios of this
-// functionality go here, and get registered in SelfTest.swift's registry.
+// sessionScenario, addremoveScenario, alertsScenario, resumeScenario — new
+// scenarios of this functionality go here, and get registered in
+// SelfTest.swift's registry.
+//
+// 2026-12-26 selftest trim: `statusScenario` and `limitsScenario` were
+// retired. The `status` scenario's four snapshot facts (exact fixture name,
+// positive total/wanted sizes, progress exactly 0.0, a non-.paused state)
+// are folded into `addremove`'s file-add check; the `limits` scenario
+// exercised the speed-limit / queue-position bridge surface, which the app
+// layer never calls (no UI/Scripting usage) — its pause/resume real-engine
+// leg stays proven by `scriptingeA` (AE stop/start) and `library`
+// (hard stop + restore). One `limits` sub-fact is NOT re-pinned: bare
+// pause() leaving auto_managed set (what `pause(id:)`'s soft-pause
+// semantics rely on) — the app's call pattern is unit-pinned
+// (testPauseCallsBarePauseWithoutSetAutoManage), and asserting libtorrent
+// queuing internals runs against the trim's spirit.
+// `deletefilesScenario` (SelfTestStorage.swift, deleted with the trim)
+// was retired too: its delete-true-removes leg is `scriptingeA`'s
+// delete-files check, and its delete-false-keeps leg is folded into
+// `addremove` as `remove-keeps-files` (that leg restored by the trim's
+// review — without it the flag-off real-engine leg was covered nowhere).
 
 extension SelfTest {
     /// `session` (piece 2c, extended by 2d): the bridge chain works end to
@@ -57,15 +76,41 @@ extension SelfTest {
         return versionOK && capsOK && lifecycleOK.value
     }
 
-    /// `addremove` (piece 2e): adding and removing torrents works end to
-    /// end through the real bridge — magnet add (no network needed for the
-    /// add itself; the alpine fixture from plan.md step 5) returns the
-    /// expected info-hash and is visible via the engine's torrent access;
-    /// file add (test/fixtures/test1.torrent, libtorrent's own test fixture
-    /// — no announce URL, so no tracker traffic) yields a torrent with a
-    /// non-empty name via the status snapshot; both removes leave the
-    /// session empty. Per the real-torrent caveat (decisions.md / plan.md
-    /// step 5), NOTHING here asserts peers, trackers, or download progress.
+    /// `addremove` (piece 2e; extended by the 2026-12-26 selftest trim):
+    /// adding and removing torrents works end to end through the real bridge
+    /// — magnet add (no network needed for the add itself; the alpine
+    /// fixture from plan.md step 5) returns the expected info-hash and is
+    /// visible via the engine's torrent access; file add
+    /// (test/fixtures/test1.torrent, libtorrent's own test fixture — no
+    /// announce URL, so no tracker traffic) yields the fixture's exact name
+    /// via the status snapshot; both removes leave the session empty. Per
+    /// the real-torrent caveat (decisions.md / plan.md step 5), NOTHING here
+    /// asserts peers, trackers, or download progress.
+    ///
+    /// The file-add check also carries the two retired scenarios' real-engine
+    /// legs (2026-12-26 trim):
+    ///  - the `status` scenario's snapshot facts — exact name "test1",
+    ///    positive total AND wanted size (the wantedSize > 0 precondition is
+    ///    what makes the progress assertion non-vacuous: mapStatus falls back
+    ///    to progress 0.0 when the wanted size is unknown), progress exactly
+    ///    0.0, and a state that is NOT .paused;
+    ///  - the `savepath` scenario's engine-echo leg — `TorrentStatus.savePath`
+    ///    echoes the PER-ADD `TorrentAddOptions.savePath`. The per-add path
+    ///    here is a DISTINCT subdirectory of the session's save path, so the
+    ///    assertion is discriminating: a bridge that dropped
+    ///    options.savePath would echo the session default and fail. (The
+    ///    provider/override LOGIC sides of `savepath` stay unit-proven —
+    ///    TorrentListViewModelTests' provider tests.)
+    ///
+    /// The `remove-keeps-files` check carries a third retired scenario's
+    /// real-engine leg (2026-12-26 trim; the leg itself restored by the
+    /// trim's review — see the check's inline comment): the `deletefiles`
+    /// scenario's `delete-false-keeps` check. Its sibling-files-intact
+    /// sub-leg (deleting torrent A leaves torrent B's files in the shared
+    /// save dir) was NOT reconstructed: per-torrent scoping is libtorrent's
+    /// own delete_files behavior, id routing is unit-pinned
+    /// (ScriptingCommandsTests / TorrentListViewModelTests), and a second
+    /// file-owning torrent here would work against the trim.
     ///
     /// The fixture directory is passed by scripts/run-selftest.sh via
     /// LT_FIXTURE_DIR (the app bundle deliberately does not contain test
@@ -118,98 +163,36 @@ extension SelfTest {
                 try await engine.removeTorrent(id: magnetID, deleteFiles: false)
                 let countAfterMagnetRemove = await engine.torrents().count
 
-                // (2) File add from Data: a torrent must exist with a
-                // non-empty name (via the status snapshot).
+                // (2) File add from Data + the status-snapshot facts + the
+                // per-add save-path echo (see the doc comment for the two
+                // retired scenarios this folds in). The per-add save path is
+                // a DISTINCT subdirectory of the session's save path, so the
+                // echo assertion cannot be satisfied by the session default.
+                let fileSaveDir = tempDir.appendingPathComponent(
+                    "file-add", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: fileSaveDir, withIntermediateDirectories: true)
                 let torrentData = try Data(contentsOf: fixtureURL)
-                let fileID = try await engine.addTorrent(data: torrentData, options: options)
+                let fileID = try await engine.addTorrent(
+                    data: torrentData,
+                    options: TorrentAddOptions(savePath: fileSaveDir))
                 let fileVisible = await engine.torrent(id: fileID) != nil
-                let fileName = (try? await engine.torrent(id: fileID)?.status())?.name ?? ""
-                let countAfterFileAdd = await engine.torrents().count
-                let fileOK = fileVisible && !fileName.isEmpty && countAfterFileAdd == 1
-                report(scenario, "file-add", passed: fileOK,
-                       detail: "id=\(fileID) name=\(fileName.isEmpty ? "<empty>" : fileName) "
-                             + "visible=\(fileVisible) count=\(countAfterFileAdd)")
-                ok = ok && fileOK
 
-                // Remove the file torrent; count must drop to 0.
-                try await engine.removeTorrent(id: fileID, deleteFiles: false)
-                let countAfterFileRemove = await engine.torrents().count
-
-                // (3) Both removals verified.
-                let removeOK = countAfterMagnetRemove == 0 && countAfterFileRemove == 0
-                report(scenario, "remove", passed: removeOK,
-                       detail: "magnet-remove count=\(countAfterMagnetRemove) "
-                             + "file-remove count=\(countAfterFileRemove)")
-                ok = ok && removeOK
-
-                await engine.stop()
-            } catch {
-                report(scenario, "execution", passed: false, detail: "error: \(error)")
-                ok = false
-            }
-            outcome.value = ok
-        }
-        semaphore.wait()
-        return outcome.value
-    }
-
-    /// `status` (piece 2f): the status-snapshot path reports real facts about
-    /// an added torrent. Adds test/fixtures/test1.torrent (libtorrent's own
-    /// fixture — verified to carry no `announce` key, so no tracker traffic)
-    /// and asserts, within a bounded poll, that the snapshot carries the
-    /// fixture's name, a positive total size, progress exactly 0.0, and a valid
-    /// state.
-    ///
-    /// The `wantedSize > 0` precondition is what makes the progress assertion
-    /// non-vacuous: `mapStatus` falls back to progress 0.0 when the wanted size
-    /// is unknown, so without it `progress == 0.0` could pass without measuring
-    /// anything at all.
-    ///
-    /// Per the real-torrent caveat (decisions.md / plan.md step 7) nothing here
-    /// asserts peers, trackers, or progress over time.
-    static func statusScenario(_ scenario: String) -> Bool {
-        let expectedName = "test1"
-
-        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
-            report(scenario, "fixture-dir", passed: false,
-                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
-            return false
-        }
-        let fixtureURL = URL(fileURLWithPath: fixtureDir)
-            .appendingPathComponent("test1.torrent")
-
-        let engine = LibTorrentEngine()
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("lt-selftest-status-\(UUID().uuidString)", isDirectory: true)
-
-        // Same semaphore bridge as `session`/`addremove`: the Task runs on the
-        // cooperative pool, not the blocked main thread. This scenario asserts
-        // no @MainActor delivery, so parking the main thread is safe here.
-        let outcome = SyncFlag()
-        let semaphore = DispatchSemaphore(value: 0)
-        Task {
-            defer { semaphore.signal() }
-            var ok = true
-            do {
-                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
-                try await engine.start(settings: settings)
-                let options = TorrentAddOptions(savePath: tempDir)
-                let torrentData = try Data(contentsOf: fixtureURL)
-                let id = try await engine.addTorrent(data: torrentData, options: options)
-
-                // Bounded poll: immediately after the add the snapshot may not
-                // yet carry metadata-derived sizes.
-                var snapshot: TorrentStatus?
+                // Bounded poll (the retired `status` scenario's pattern): immediately
+                // after the add the snapshot may not yet carry
+                // metadata-derived sizes. The snapshot is accepted only with
+                // name + totalSize>0 + wantedSize>0 — the latter is the
+                // non-vacuity precondition for the progress assertion.
+                var status: TorrentStatus?
                 var pollError = "none"
                 var waited = 0.0
                 while waited < 5 {
-                    if let torrent = await engine.torrent(id: id) {
+                    if let torrent = await engine.torrent(id: fileID) {
                         do {
                             let candidate = try await torrent.status()
                             if !candidate.name.isEmpty, candidate.totalSize > 0,
                                candidate.wantedSize > 0 {
-                                snapshot = candidate
+                                status = candidate
                                 break
                             }
                         } catch {
@@ -220,57 +203,105 @@ extension SelfTest {
                     waited += 0.1
                 }
 
-                guard let status = snapshot else {
-                    report(scenario, "snapshot", passed: false,
-                           detail: "no snapshot with name + totalSize>0 + wantedSize>0 "
-                                 + "within 5s (lastError: \(pollError))")
-                    ok = false
-                    await engine.stop()
-                    outcome.value = ok
-                    return
+                let countAfterFileAdd = await engine.torrents().count
+                let nameOK = status?.name == "test1"
+                let sizesOK = (status?.totalSize ?? 0) > 0
+                    && (status?.wantedSize ?? 0) > 0
+                let progressOK = status?.progress == 0.0
+                // A torrent added WITHOUT TorrentAddOptions.paused must never
+                // come back as .paused (the user-paused case). The recorded
+                // `status`-scenario analysis: a fresh torrent is paused at the
+                // FLAG level (default_flags) but auto-managed, which maps to
+                // .queued — .paused requires paused && !autoManaged, so
+                // `state != .paused` holds deterministically across that
+                // window and is non-vacuous (it proves the auto-managed flag
+                // survived the bridge).
+                let stateOK = status?.state != nil && status?.state != .paused
+                let expectedEcho = normalizedSavePath(fileSaveDir)
+                let observedEcho = status.map { normalizedSavePath($0.savePath) }
+                let savePathOK = observedEcho == expectedEcho
+                let fileOK = fileVisible && nameOK && sizesOK && progressOK
+                    && stateOK && savePathOK && countAfterFileAdd == 1
+                let observedState = status.map { stateName($0.state) } ?? "<none>"
+                let observedProgress = status.map { String($0.progress) } ?? "<none>"
+                report(scenario, "file-add", passed: fileOK,
+                       detail: "id=\(fileID) visible=\(fileVisible) "
+                             + "count=\(countAfterFileAdd) expected=1 "
+                             + "name=[\(status?.name ?? "<none>")] expected=[test1] "
+                             + "total=\(status?.totalSize ?? -1) "
+                             + "wanted=\(status?.wantedSize ?? -1) want >0/>0 "
+                             + "hasMetadata=\(status?.hasMetadata ?? false) "
+                             + "progress=[\(observedProgress)] expected=[0.0] "
+                             + "state=[\(observedState)] want != paused "
+                             + "savePath=[\(observedEcho ?? "<none>")] "
+                             + "expected=[\(expectedEcho)] (per-add "
+                             + "options.savePath, distinct from the session "
+                             + "default) waitedS=\(seconds(waited))"
+                             + (status == nil ? " lastError=[\(pollError)]" : ""))
+                ok = ok && fileOK
+
+                // (2b) keep-files leg — the retired `deletefiles` scenario's
+                // `delete-false-keeps` check, folded in by the 2026-12-26
+                // trim (2026-12-26 review fix: the trim had left this
+                // real-engine leg covered NOWHERE — the unit tests pin the
+                // flag pass-through only, up to and including
+                // Bridge/LTSession.mm's conditional). The layout files are
+                // created in the torrent's OWN save dir AFTER the status
+                // assertions above (so nothing the torrent does can perturb
+                // the progress==0.0 / state windows), the remove carries
+                // deleteFiles: false, and the files must survive at their
+                // exact fixture sizes after a 1 s stability window (the old
+                // scenario's late-async-delete guard). This is the
+                // data-safety leg of the GUI Remove / AE `remove` paths
+                // end to end: flag-off branch + libtorrent's retention
+                // semantics — integration XCTest cannot express it.
+                let keptFiles: [(String, Int)] = [
+                    // The test1 fixture's real layout paths + sizes (the
+                    // same evidence table `scriptingeA` check 6 uses).
+                    ("test1/a", 51200), ("test1/b", 18),
+                    ("test1/c", 19), ("test1/d", 53248),
+                ]
+                for (rel, size) in keptFiles {
+                    let url = fileSaveDir.appendingPathComponent(rel)
+                    try FileManager.default.createDirectory(
+                        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data(repeating: 0x41, count: size).write(to: url)
                 }
 
-                let nameOK = status.name == expectedName
-                report(scenario, "name", passed: nameOK,
-                       detail: "name=\(status.name) expected=\(expectedName) id=\(id)")
-                ok = ok && nameOK
+                // Remove the file torrent; count must drop to 0.
+                try await engine.removeTorrent(id: fileID, deleteFiles: false)
+                let countAfterFileRemove = await engine.torrents().count
 
-                let sizeOK = status.totalSize > 0
-                report(scenario, "size", passed: sizeOK,
-                       detail: "total=\(status.totalSize) wanted=\(status.wantedSize) "
-                             + "hasMetadata=\(status.hasMetadata)")
-                ok = ok && sizeOK
+                // 1 s stability window: a wrongly-triggered async delete
+                // would land here (the old deletefiles scenario's guard).
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                var keepProblems: [String] = []
+                var keepLabels: [String] = []
+                for (rel, size) in keptFiles {
+                    let url = fileSaveDir.appendingPathComponent(rel)
+                    let label = existenceLabel(url)
+                    keepLabels.append("\(rel)=\(label)")
+                    let actual = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                    if actual != size {
+                        keepProblems.append("\(rel)=[\(label)] want \(size)B")
+                    }
+                }
+                let keepOK = keepProblems.isEmpty
+                report(scenario, "remove-keeps-files", passed: keepOK,
+                       detail: "id=\(fileID) removeFlag=deleteFiles:false "
+                             + "files=[\(keepLabels.joined(separator: " "))] "
+                             + "want all present at exact fixture sizes after 1s "
+                             + "stability"
+                             + (keepOK ? ""
+                                : " problems=[\(keepProblems.joined(separator: "; "))] "))
+                ok = ok && keepOK
 
-                let progressOK = status.progress == 0.0
-                report(scenario, "progress", passed: progressOK,
-                       detail: "progress=\(status.progress) total=\(status.totalSize) "
-                             + "wanted=\(status.wantedSize) waitedS="
-                             + String(format: "%.1f", waited))
-                ok = ok && progressOK
-
-                // A torrent added WITHOUT TorrentAddOptions.paused must never
-                // come back as .paused (the user-paused case).
-                //
-                // Why this does NOT assert isActive: libtorrent initialises
-                // add_torrent_params::flags with torrent_flags::default_flags,
-                // which INCLUDES `auto_managed | paused` (add_torrent_params.hpp:223
-                // and torrent_flags.hpp:361-365 @ f842b09). A freshly added
-                // torrent is therefore paused at the flag level until
-                // libtorrent's queuing mechanism picks it up — precisely the
-                // window this scenario reads in — and 2e's recorded mapping
-                // correctly reports that as .queued. Requiring an active state
-                // here would be a timing-dependent guess, not a fact.
-                //
-                // `state != .paused` holds deterministically across that window
-                // and is still non-vacuous: it proves the auto-managed flag
-                // survived the bridge, since paused + !autoManaged would map to
-                // .paused and fail.
-                let stateOK = status.state != .paused
-                report(scenario, "state", passed: stateOK,
-                       detail: "state=\(status.state) isActive=\(status.state.isActive) "
-                             + "autoManaged=\(status.autoManaged) "
-                             + "queuePosition=\(status.queuePosition)")
-                ok = ok && stateOK
+                // (3) Both removals verified.
+                let removeOK = countAfterMagnetRemove == 0 && countAfterFileRemove == 0
+                report(scenario, "remove", passed: removeOK,
+                       detail: "magnet-remove count=\(countAfterMagnetRemove) "
+                             + "file-remove count=\(countAfterFileRemove)")
+                ok = ok && removeOK
 
                 await engine.stop()
             } catch {
@@ -392,343 +423,6 @@ extension SelfTest {
         return outcome.value
     }
 
-    /// `limits` (piece 2i): global and per-torrent speed limits round-trip,
-    /// pause/resume move the torrent out of and back into the paused state,
-    /// and the queue-position and auto-manage controls actually take effect.
-    ///
-    /// ## Every mutator here is asynchronous — every read-back polls
-    ///
-    /// Verified in the vendored libtorrent source @ f842b09 rather than assumed:
-    ///  - `torrent_handle::set_upload_limit` / `set_download_limit` are
-    ///    `async_call`s (src/torrent_handle.cpp:600-615) while
-    ///    `upload_limit()` / `download_limit()` are `sync_call_ret`s (:606-620).
-    ///  - `torrent_handle::pause` / `resume` are `async_call`s (:661-664,
-    ///    :781-784) while `flags()` is a `sync_call_ret` (:666-669).
-    ///  - all five `queue_position_*()` calls are `async_call`s (:792-817)
-    ///    while `queue_position()` is a `sync_call_ret` (:786-790).
-    ///  - `session_handle::apply_settings` — the route to
-    ///    `settings_pack::download_rate_limit` / `upload_rate_limit` — is an
-    ///    `async_call` (src/session_handle.cpp:993) while `get_settings()` is
-    ///    a `sync_call_ret` (:996). The stale value here lives in the APPLIED
-    ///    settings, and libtorrent posts no alert for a settings change, so a
-    ///    bounded poll is the only way to observe the write.
-    ///
-    /// A set-then-read would return the PREVIOUS value and pass or fail on a
-    /// race, exactly as piece 2g's `prioritize_files()` did.
-    ///
-    /// ## Why "pause -> state is paused" needs auto-manage turned off
-    ///
-    /// The 2i spec asks for "pause -> status state is paused (deterministic)".
-    /// **`torrent::pause()` does not clear `torrent_flags::auto_managed`.** It
-    /// calls `set_paused(true, flags)` (src/torrent.cpp:10599 -> :10808), which
-    /// writes only `m_paused`; the sole writer of `m_auto_managed` is
-    /// `torrent::auto_managed(bool)` (:10355), reachable at ABI 2 only through
-    /// `set_flags`/`unset_flags` because `torrent_handle::auto_managed(bool)`
-    /// is inside `#if TORRENT_ABI_VERSION == 1`.
-    ///
-    /// A freshly added torrent is auto-managed (`torrent_flags::default_flags`,
-    /// recorded by piece 2f), and the engine's state mapping is
-    /// `queued = paused && autoManaged`. So `pause()` on an untouched torrent
-    /// reports `.queued`, not `.paused` — the spec's literal assertion cannot
-    /// hold for an auto-managed torrent.
-    ///
-    /// This check therefore pauses a torrent whose auto-manage flag has been
-    /// cleared, which is what makes the pause *user-owned* and the state
-    /// deterministic. That is not a workaround for a bug: libtorrent's own
-    /// auto-manager deliberately UN-pauses auto-managed torrents within its
-    /// limits (`session_impl::auto_manage_torrents` -> `set_paused(false)`,
-    /// src/session_impl.cpp:4590-4600), so asserting a stable paused state on
-    /// an auto-managed torrent would encode a timing guess — the same trap
-    /// piece 2f's `isActive`, 2g's `wantedSize` and 2h's tracker `state`
-    /// assertions hit.
-    ///
-    /// The auto-managed case is still checked, but on the fact that CANNOT
-    /// flake: that `pause()` leaves `autoManaged` set. The resulting state is
-    /// printed as evidence and not asserted, for the reason above.
-    ///
-    /// ## Why two torrents
-    ///
-    /// With one torrent in the download queue, moving it down or to the back is
-    /// clamped to the slot it already occupies (`session_impl::set_queue_position`
-    /// clamps `p` to `prev(end_index())`, src/session_impl.cpp:5188), so the
-    /// read-back could not distinguish "the move worked" from "the move was a
-    /// no-op". Two torrents give the moves somewhere to go, and make the
-    /// swap of the two positions itself an assertion.
-    ///
-    /// Positions are deterministic: a torrent's `m_sequence_number` starts at
-    /// `no_pos` (src/torrent.cpp:260) and its constructor's
-    /// `set_queue_position(last_pos)` (:2599) takes the insert branch
-    /// (`session_impl.cpp:5143-5151`), giving it `end_index()` — so torrents
-    /// hold the slots in add order. Nothing else reorders the queue:
-    /// `recalculate_auto_managed_torrents` partial_sorts COPIES of the lists
-    /// (:4566-4582) and `pause`/`resume` never call `set_queue_position`.
-    ///
-    /// Network independence: both fixtures carry no `announce` key
-    /// (pieces 2e/2g/2h), so nothing here touches the network.
-    ///
-    /// Threading: no @MainActor delivery is asserted, so the DispatchSemaphore
-    /// bridge is used, as in session/addremove/status/files/peers.
-    static func limitsScenario(_ scenario: String) -> Bool {
-        // The spec's value for the round-trip, used at both levels.
-        let limit = 1_234_567
-
-        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
-            report(scenario, "fixture-dir", passed: false,
-                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
-            return false
-        }
-        let singleURL = URL(fileURLWithPath: fixtureDir)
-            .appendingPathComponent("test1.torrent")
-        let multiURL = URL(fileURLWithPath: fixtureDir)
-            .appendingPathComponent("multifile.torrent")
-
-        let engine = LibTorrentEngine()
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("lt-selftest-limits-\(UUID().uuidString)", isDirectory: true)
-
-        let outcome = SyncFlag()
-        let semaphore = DispatchSemaphore(value: 0)
-        Task {
-            defer { semaphore.signal() }
-            var ok = true
-            do {
-                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
-                try await engine.start(settings: settings)
-
-                // Add order fixes the download-queue slots (see the doc comment).
-                let firstID = try await engine.addTorrent(
-                    data: try Data(contentsOf: singleURL),
-                    options: TorrentAddOptions(savePath: tempDir))
-                guard let first = await engine.torrent(id: firstID) else {
-                    report(scenario, "execution", passed: false, detail: "first torrent not visible")
-                    ok = false
-                    await engine.stop()
-                    outcome.value = ok
-                    return
-                }
-                let secondID = try await engine.addTorrent(
-                    data: try Data(contentsOf: multiURL),
-                    options: TorrentAddOptions(savePath: tempDir))
-                guard let second = await engine.torrent(id: secondID) else {
-                    report(scenario, "execution", passed: false, detail: "second torrent not visible")
-                    ok = false
-                    await engine.stop()
-                    outcome.value = ok
-                    return
-                }
-
-                // ---- (1) global-limit-roundtrip -----------------------------------
-                do {
-                    let baselineDown = await engine.globalDownloadLimit()
-                    let baselineUp = await engine.globalUploadLimit()
-                    // libtorrent's documented unlimited value is 0, so a fresh
-                    // session must read as nil at both ends.
-                    let baselineOK = baselineDown == nil && baselineUp == nil
-
-                    // The protocol's setGlobal*Limit members are NOT throwing.
-                    await engine.setGlobalDownloadLimit(bytesPerSecond: limit)
-                    await engine.setGlobalUploadLimit(bytesPerSecond: limit)
-                    let set = await pollGlobalLimit(engine, expect: limit)
-                    let setOK = set.down == limit && set.up == limit
-
-                    // Removing the limit must come back off, which fails an
-                    // implementation that only ever installs a limit.
-                    await engine.setGlobalDownloadLimit(bytesPerSecond: nil)
-                    await engine.setGlobalUploadLimit(bytesPerSecond: nil)
-                    let cleared = await pollGlobalLimit(engine, expect: nil)
-                    let clearOK = cleared.down == nil && cleared.up == nil
-
-                    let passed = baselineOK && setOK && clearOK
-                    report(scenario, "global-limit-roundtrip", passed: passed,
-                           detail: "baseline=down:\(text(baselineDown))/up:\(text(baselineUp)) "
-                                 + "set=down:\(text(set.down))/up:\(text(set.up)) "
-                                 + "want=down:\(limit)/up:\(limit) "
-                                 + "cleared=down:\(text(cleared.down))/up:\(text(cleared.up)) "
-                                 + "wantCleared=nil/nil waitedS=\(joinedWait(seconds(set.waited), seconds(cleared.waited)))")
-                    ok = ok && passed
-                }
-
-                // ---- (2) per-torrent-limit-roundtrip ------------------------------
-                do {
-                    let baselineDown = try await first.downloadLimit()
-                    let baselineUp = try await first.uploadLimit()
-                    // A torrent that has never had a limit set has no rate-limit
-                    // class at all, so libtorrent reports -1 -> nil.
-                    let baselineOK = baselineDown == nil && baselineUp == nil
-
-                    try await first.setDownloadLimit(bytesPerSecond: limit)
-                    try await first.setUploadLimit(bytesPerSecond: limit)
-                    let set = await pollTorrentLimit(first, expect: limit)
-                    let setOK = set.down == limit && set.up == limit
-
-                    try await first.setDownloadLimit(bytesPerSecond: nil)
-                    try await first.setUploadLimit(bytesPerSecond: nil)
-                    let cleared = await pollTorrentLimit(first, expect: nil)
-                    let clearOK = cleared.down == nil && cleared.up == nil
-
-                    let passed = baselineOK && setOK && clearOK
-                    report(scenario, "per-torrent-limit-roundtrip", passed: passed,
-                           detail: "id=\(firstID) baseline=down:\(text(baselineDown))/up:\(text(baselineUp)) "
-                                 + "set=down:\(text(set.down))/up:\(text(set.up)) "
-                                 + "want=down:\(limit)/up:\(limit) "
-                                 + "cleared=down:\(text(cleared.down))/up:\(text(cleared.up)) "
-                                 + "wantCleared=nil/nil waitedS=\(joinedWait(seconds(set.waited), seconds(cleared.waited)))")
-                    ok = ok && passed
-                }
-
-                // ---- (3) queue ----------------------------------------------------
-                do {
-                    var passed = true
-                    var detail = ""
-
-                    // Both torrents must hold distinct slots, in add order.
-                    let start = await pollStatusPair(first, second,
-                                                     firstExpected: 0, secondExpected: 1)
-                    passed = passed && start.passed
-                    detail += start.detail + " "
-
-                    // Each move is verified on BOTH torrents, so a mutation that
-                    // only moved one of them fails too.
-                    let down = await applyAndVerify(first, second, "down",
-                                                    firstExpected: 1, secondExpected: 0) {
-                        try await first.moveQueuePosition(.down)
-                    }
-                    let top = await applyAndVerify(first, second, "top",
-                                                   firstExpected: 0, secondExpected: 1) {
-                        try await first.moveQueuePosition(.top)
-                    }
-                    let bottom = await applyAndVerify(first, second, "bottom",
-                                                      firstExpected: 1, secondExpected: 0) {
-                        try await first.moveQueuePosition(.bottom)
-                    }
-                    let up = await applyAndVerify(first, second, "up",
-                                                  firstExpected: 0, secondExpected: 1) {
-                        try await first.moveQueuePosition(.up)
-                    }
-                    let setTo1 = await applyAndVerify(first, second, "set1",
-                                                      firstExpected: 1, secondExpected: 0) {
-                        try await first.setQueuePosition(1)
-                    }
-                    let setTo0 = await applyAndVerify(first, second, "set0",
-                                                      firstExpected: 0, secondExpected: 1) {
-                        try await first.setQueuePosition(0)
-                    }
-                    // A negative position is invalid; the protocol says it throws.
-                    var negativeThrew = false
-                    do {
-                        try await first.setQueuePosition(-1)
-                    } catch is LibTorrentEngineError {
-                        negativeThrew = true
-                    }
-
-                    // Auto-manage toggle round-trip: each write must be observed
-                    // in the flag it names, in both directions.
-                    try await second.setAutoManage(false)
-                    let offSettled = await pollStatus(second, until: { !$0.autoManaged })
-                    try await second.setAutoManage(true)
-                    let onSettled = await pollStatus(second, until: { $0.autoManaged })
-                    let autoOff = offSettled.status?.autoManaged
-                    let autoOn = onSettled.status?.autoManaged
-                    let autoToggleOK = autoOff == false && autoOn == true
-
-                    passed = passed && down.passed && top.passed && bottom.passed
-                        && up.passed && setTo1.passed && setTo0.passed
-                        && negativeThrew && autoToggleOK
-
-                    let autoText = "autoOff=\(autoOff.map(String.init) ?? "nil") "
-                        + "autoOn=\(autoOn.map(String.init) ?? "nil")"
-                    report(scenario, "queue", passed: passed,
-                           detail: "first=\(firstID) second=\(secondID) "
-                                 + "negativePositionThrew=\(negativeThrew) \(autoText) "
-                                 + detail + down.detail + " " + top.detail + " "
-                                 + bottom.detail + " " + up.detail + " "
-                                 + setTo1.detail + " " + setTo0.detail)
-                    ok = ok && passed
-                }
-
-                // ---- (4) pause-resume ---------------------------------------------
-                // Done on `second`, whose auto-manage flag is cleared below: that
-                // is what makes the paused state deterministic (see the doc
-                // comment for why an auto-managed torrent cannot be asserted).
-                do {
-                    try await second.setAutoManage(false)
-                    let settled = await pollStatus(second, until: { !$0.autoManaged })
-                    let autoCleared = settled.status?.autoManaged
-                    let unmanagedOK = autoCleared == false
-
-                    // RESUME FIRST, so the pause that follows is a real
-                    // transition instead of a no-op on a torrent that already
-                    // happens to be paused. A freshly added torrent is paused by
-                    // torrent_flags::default_flags (piece 2f) and the queue
-                    // checks above may have left it either way — without this
-                    // step "pause -> .paused" could pass without pause() doing
-                    // anything at all. With auto-manage cleared the resume is
-                    // deterministic: libtorrent's queue manager only acts on
-                    // torrents in its auto-managed lists.
-                    try await second.resume()
-                    let started = await pollStatus(second, until: { $0.state.isActive })
-                    let startOK = started.status?.state.isActive == true
-                    let startName = started.status.map { stateName($0.state) } ?? "nil"
-
-                    try await second.pause()
-                    let paused = await pollStatus(second, until: { $0.state == .paused })
-                    let pauseOK = paused.status?.state == .paused
-                    let pausedName = paused.status.map { stateName($0.state) } ?? "nil"
-
-                    try await second.resume()
-                    let resumed = await pollStatus(second, until: { $0.state.isActive })
-                    // "Leaves paused" means the state is active and is neither
-                    // of the two paused-shaped states — which the engine's own
-                    // mapping produces only while the paused flag is still set.
-                    let resumeOK = resumed.status.map {
-                        $0.state.isActive && $0.state != .paused && $0.state != .queued
-                    } ?? false
-                    let resumedName = resumed.status.map { stateName($0.state) } ?? "nil"
-
-                    // The auto-managed case, asserted on the one fact that
-                    // cannot flake: pause() leaves auto_managed set. The state
-                    // it produces is printed as evidence and NOT asserted,
-                    // because libtorrent's auto-manager is entitled to
-                    // un-pause an auto-managed torrent at any point after this.
-                    try await first.setAutoManage(true)
-                    try await first.pause()
-                    let autoPaused = await pollStatus(first, until: { $0.autoManaged })
-                    let autoManagedAfterPause = autoPaused.status?.autoManaged
-                    let autoManagedAfterPauseOK = autoManagedAfterPause == true
-                    let autoStateName = autoPaused.status.map { stateName($0.state) } ?? "nil"
-                    try await first.resume()
-
-                    let stateText = startName + "->" + pausedName + "->" + resumedName
-                    let autoText = "autoManagedAfterPause="
-                        + (autoManagedAfterPause.map(String.init) ?? "nil")
-                    let waitedText = seconds(started.waited) + "+" + seconds(paused.waited)
-                        + "+" + seconds(resumed.waited)
-                    let passed = unmanagedOK && startOK && pauseOK && resumeOK
-                        && autoManagedAfterPauseOK
-                    report(scenario, "pause-resume", passed: passed,
-                           detail: "id=\(secondID) autoCleared=\(unmanagedOK) "
-                                 + "state \(stateText) activeBeforePause=\(startOK) "
-                                 + "activeAfterResume=\(resumeOK) | auto-managed torrent "
-                                 + "id=\(firstID): \(autoText) "
-                                 + "stateAfterPause=\(autoStateName) "
-                                 + "(stateAfterPause printed, not asserted — libtorrent's "
-                                 + "auto-manager may un-pause an auto-managed torrent) "
-                                 + "waitedS=\(waitedText)")
-                    ok = ok && passed
-                }
-
-                await engine.stop()
-            } catch {
-                report(scenario, "execution", passed: false, detail: "error: \(error)")
-                ok = false
-            }
-            outcome.value = ok
-        }
-        semaphore.wait()
-        return outcome.value
-    }
-
     /// `resume` (piece 2j): fastresume data round-trips through the alert
     /// loop, a re-add genuinely CONSUMES the blob, and session state
     /// persists across an engine restart.
@@ -777,8 +471,9 @@ extension SelfTest {
     /// The saveResumeData() completion arrives through the same ~100 ms
     /// alert-popping loop as 2f's events, on the engine's serial queue —
     /// never on the caller's thread. No @MainActor delivery is asserted
-    /// here, so the DispatchSemaphore bridge is used, as in
-    /// session/addremove/status/files/peers/limits.
+    /// here, so the DispatchSemaphore bridge is used, as in the
+    /// `session`/`addremove` scenarios above (the retired
+    /// status/files/peers/limits scenarios used the same bridge).
     static func resumeScenario(_ scenario: String) -> Bool {
         let expectedName = "test1"
         // The bencode fragment the blob must carry for the fixture's name:

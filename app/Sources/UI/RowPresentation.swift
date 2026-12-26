@@ -7,7 +7,8 @@
 // These are PURE presentation formatters — no engine, no window, no state.
 // They are unit-tested in XCTest (`app/Tests/RowPresentationTests.swift` —
 // the 2026-12-24 XCTest migration moved the `uistate` selftest scenario's
-// pure `formatters` check here), which is the point of keeping them separate
+// pure `formatters` check here; the scenario was retired entirely by the
+// 2026-12-26 selftest trim), which is the point of keeping them separate
 // from the view model (breakdown-3.md decision 7):
 //  - progress text: one-decimal percentage (0.0 -> "0.0%", 0.4242 -> "42.4%",
 //    1.0 -> "100.0%"). The fixed en_US_POSIX locale keeps the decimal point
@@ -31,8 +32,9 @@ import Foundation
 /// deterministic — unit-testable without a window or an engine.
 enum RowPresentation {
     /// Name shown while the torrent's name is empty (metadata not yet
-    /// fetched). Pinned exactly, ellipsis included — the `uistate` scenario
-    /// asserts the string verbatim.
+    /// fetched). Pinned exactly, ellipsis included — `RowPresentationTests`
+    /// asserts the string verbatim (formerly the retired `uistate`
+    /// scenario).
     static let fetchingMetadataName = "Fetching metadata…"
 
     /// One-decimal percentage: `0.0 -> "0.0%"`, `0.4242 -> "42.4%"`,
@@ -82,9 +84,9 @@ extension TorrentRow {
 
     /// Whether Start is available: the torrent is NOT active. A `nil` state
     /// (no refresh has observed one yet) means no enablement — NOT "paused",
-    /// NOT "active" (3b's raw-fact note; the `uistate` scenario's fresh-row
-    /// check pins this). `.queued` reads Start-available — correct per
-    /// decision 7.
+    /// NOT "active" (3b's raw-fact note; `RowPresentationTests`' fresh-row
+    /// test pins this — formerly the retired `uistate` scenario).
+    /// `.queued` reads Start-available — correct per decision 7.
     var startEnabled: Bool { state.map { !$0.isActive } ?? false }
 
     /// Whether Stop is available: the torrent IS active. A `nil` state means

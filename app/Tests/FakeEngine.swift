@@ -166,7 +166,10 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
 /// start/stop counts (improvement 1: AppSessionHolderTests proves the
 /// composition-root bootstrap runs the session start AT MOST ONCE). The
 /// global-limit/persistence surface is inert (the view model and executor
-/// never touch it).
+/// never touch it). The 2026-12-26 selftest trim added two more recorded
+/// surfaces: the last `start(settings:)` value (the composition root's
+/// settings-flow proof) and the registered event handler with a
+/// `deliverEvent(_:)` control (the view model's event wake-up proof).
 final class FakeEngine: TorrentEngine, @unchecked Sendable {
 
     let engineInfo = EngineInfo(engineID: "fake-engine", versionString: "0.0.0")
@@ -196,6 +199,16 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     private var storedStopCount = 0
     // The quit-path session-state save (AppSessionHolder.persistForTermination).
     private var storedSaveSessionStateCount = 0
+    // The settings the session was last started with (2026-12-26 selftest
+    // trim): AppEnvironmentTests proves the composition root's
+    // settings-construction path flows the injected directories into
+    // start(settings:) — the recorded value is the proof.
+    private var storedLastStartSettings: SessionSettings?
+    // The registered event handler (2026-12-26 selftest trim): the view
+    // model's event wake-up test delivers a synthesized event through the
+    // handler attach() registered — the real libtorrent alert loop's side
+    // stays in the `alerts` selftest scenario.
+    private var storedEventHandler: EngineEventHandler?
 
     // MARK: Lifecycle recording (improvement 1)
 
@@ -285,6 +298,28 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         return storedSaveSessionStateCount
     }
 
+    /// The settings the most recent `start(settings:)` received (nil if the
+    /// session was never started) — the composition-root settings-flow proof
+    /// (AppEnvironmentTests; 2026-12-26 selftest trim).
+    var lastStartSettings: SessionSettings? {
+        lock.lock(); defer { lock.unlock() }
+        return storedLastStartSettings
+    }
+
+    /// Delivers a synthesized engine event through the handler most recently
+    /// registered via `setEventHandler(_:)` — ON THE MAIN ACTOR, matching the
+    /// protocol's threading contract ("the handler is invoked on the main
+    /// actor"). The test-side stand-in for the real alert loop's delivery;
+    /// no handler registered is a no-op (the view model's wake-up test fails
+    /// if `attach()` never registered one — the absence is the failure).
+    @MainActor
+    func deliverEvent(_ event: EngineEvent) {
+        lock.lock()
+        let handler = storedEventHandler
+        lock.unlock()
+        handler?(event)
+    }
+
     /// Makes adds that CARRY resume data fail (the restore-fallback test
     /// control; see the stored field's doc).
     func setFailAddsCarryingResumeData(_ fail: Bool) {
@@ -294,12 +329,17 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     // MARK: TorrentEngine protocol
 
     func start(settings: SessionSettings) async throws {
-        lock.lock(); storedStartCount += 1; lock.unlock()
+        lock.lock()
+        storedStartCount += 1
+        storedLastStartSettings = settings
+        lock.unlock()
     }
     func stop() async {
         lock.lock(); storedStopCount += 1; lock.unlock()
     }
-    func setEventHandler(_ handler: EngineEventHandler?) async {}
+    func setEventHandler(_ handler: EngineEventHandler?) async {
+        lock.lock(); storedEventHandler = handler; lock.unlock()
+    }
 
     func addTorrent(data: Data, options: TorrentAddOptions) async throws -> TorrentID {
         lock.lock()

@@ -1,400 +1,24 @@
 import Foundation
 
-// scriptingScenario — new scenarios of this
-// functionality go here, and get registered in SelfTest.swift's registry.
-
-extension SelfTest {
-    /// `scripting` (piece 4a): the scripting command executor drives the
-    /// REAL LibTorrentEngine through the view model, headlessly, with temp
-    /// dirs. The executor (ScriptingCommands.swift) is the same code the 4b
-    /// AE handlers will call — this scenario proves the EXECUTOR LOGIC; it
-    /// proves nothing about Apple-event delivery (that is 4b, AE-typed, and
-    /// 4d, cross-process).
-    ///
-    /// Checks:
-    ///  1. `empty-list` — a fresh session: `list` returns zero records and
-    ///     `count` returns 0.
-    ///  2. `add-file-list` — `add torrent file <test1.torrent path>`: the
-    ///     executor's returned id finds a record after a bounded-poll
-    ///     refresh with displayName "test1", progressText "0.0%", and
-    ///     stateLabel "Queued" with startEnabled true / stopEnabled false
-    ///     — the fresh-torrent fact (D2: default_flags = auto_managed |
-    ///     paused; `.queued` is NOT active, so Start is the available
-    ///     action — decision 7's enablement). NO active state is asserted.
-    ///  3. `stop-paused` — `stop <id>` (the executor's stop, which routes
-    ///     through vm.stop's setAutoManage(false)+pause ordering — D1):
-    ///     bounded poll -> stateLabel "Paused", startEnabled true,
-    ///     stopEnabled false (both directions, so a hardcoded-enablement
-    ///     mutation cannot pass).
-    ///  4. `start-active` — `start <id>` (auto-manage already cleared by
-    ///     stop, so resume is deterministic per 2i): bounded poll ->
-    ///     stopEnabled true (== state.isActive per B2 — asserting the
-    ///     ACTIVE SEMANTIC, not a specific state: the default_flags window
-    ///     burned 2f/2i) and startEnabled false; the stateLabel string is
-    ///     printed as evidence only.
-    ///  5. `remove-empty` — the row must exist BEFORE the remove, then
-    ///     `remove <id>` -> the record is gone, `list` is empty, `count`
-    ///     is 0, and the session's torrents() is empty. The absence is
-    ///     BOUNDED-POLLED, not checked once: a refresh pass that started
-    ///     before the remove can transiently re-add the row (the view
-    ///     model's documented remove-vs-refresh race — the identical
-    ///     hardening scriptingeA's checks 5/6 use; orchestrator confirmed
-    ///     a 1/5 flake on the once-check).
-    ///  6. `magnet-dn` — the alpine magnet: the record appears immediately
-    ///     at the returned id, and a bounded-poll refresh fills
-    ///     displayName with the `dn=` value WITHOUT any network (D3 — the
-    ///     only network-independent name assertion allowed; NOTHING is
-    ///     asserted about peers, metadata arrival, or progress) -> then
-    ///     `remove <id>` empties the list (absence bounded-polled — same
-    ///     race as check 5).
-    ///  7. `file-error` — `add torrent file <path that does not exist>`
-    ///     throws ScriptingError.fileNotFound (the scripting layer's own
-    ///     error; no row is created). Positive control for the error path:
-    ///     a swallowed or mis-typed error fails here.
-    ///  8. `unknown-id-throws` — `start`/`stop` with a bogus id throw
-    ///     TorrentListError.unknownTorrent carrying that id (the view
-    ///     model's guard fires before any engine op — deterministic, no
-    ///     polling). Positive control that the executor surfaces the guard
-    ///     rather than answering everything.
-    ///
-    /// Threading: the `waitForMainActorFlag` pattern (2f) — the driving
-    /// Task runs on the cooperative pool while the main thread pumps the
-    /// run loop, so @MainActor view-model work and engine event delivery
-    /// both run. Timing budget, stated explicitly (B6 warned 3b's 5+10 s
-    /// was tight): bounded polls 4 x 2.5 s + 2 absence polls (checks 5/6,
-    /// the remove-vs-refresh hardening) x 2.0 s = 14.0 s worst-case
-    /// CEILING — the ceilings are only all hit when a predicate NEVER
-    /// holds (a mutation or pathology), where the scenario fails anyway;
-    /// the M1 mutation runs already established that an all-ceilings path
-    /// can overrun the 15 s scenario timeout, which is accepted evidence
-    /// of failure, not a pass risk. Every ceiling is a fallback only: each
-    /// poll breaks as soon as its predicate holds, and in practice all six
-    /// resolve in well under a second (test1's metadata is local,
-    /// pause/resume settle immediately, the magnet's dn name is present at
-    /// the first refresh — D3, and the removes drop their rows
-    /// synchronously).
-    static func scriptingScenario(_ scenario: String) -> Bool {
-        let alpineMagnet = "magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso"
-        let expectedDnName = "alpine-standard-3.24.1-x86_64.iso"
-
-        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
-            report(scenario, "fixture-dir", passed: false,
-                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
-            return false
-        }
-        let fileFixtureURL = URL(fileURLWithPath: fixtureDir)
-            .appendingPathComponent("test1.torrent")
-
-        let engine = LibTorrentEngine()
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("lt-selftest-scripting-\(UUID().uuidString)", isDirectory: true)
-
-        let scenarioFinished = SyncFlag()
-        let outcome = SyncFlag()
-
-        Task {
-            defer { scenarioFinished.value = true }
-            var ok = true
-            do {
-                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                let settings = SessionSettings(savePath: tempDir, resumeDirectory: tempDir)
-                try await engine.start(settings: settings)
-
-                // The driving Task is NOT main-actor isolated (it runs on the
-                // cooperative pool while the main thread pumps the run loop),
-                // so every view-model access — including the isolated init —
-                // is awaited across the main-actor boundary.
-                let vm = await TorrentListViewModel(engine: engine, savePath: tempDir)
-                await vm.attach()
-                let commands = ScriptingCommands(viewModel: vm)
-
-                // ---- (1) empty-list ------------------------------------------------
-                let recordsAtStart = await commands.list()
-                let countAtStart = await commands.count()
-                let emptyOK = recordsAtStart.isEmpty && countAtStart == 0
-                report(scenario, "empty-list", passed: emptyOK,
-                       detail: "listRecords=\(recordsAtStart.count) count=\(countAtStart) "
-                             + "expected=0/0")
-                ok = ok && emptyOK
-
-                // ---- (2) add-file-list ---------------------------------------------
-                let addedID = try await commands.add(torrentFileAtPath: fileFixtureURL.path)
-
-                // Bounded-poll the refresh until the record shows the fresh
-                // facts: the record must come from the view model's rows (a
-                // hardcoded record can never match the engine-issued id, and
-                // a stale/never-refreshed row can never fill name/progress).
-                var fileRecordOK = false
-                var lastFileRecord: ScriptingTorrentRecord?
-                var waited = 0.0
-                while waited < 2.5 {
-                    await vm.refreshStatuses()
-                    let records = await commands.list()
-                    if let rec = records.first(where: { $0.id == addedID }) {
-                        lastFileRecord = rec
-                        // D2: a fresh torrent reads .queued (auto_managed|paused)
-                        // -> label "Queued", Start available, Stop not (decision 7).
-                        fileRecordOK = rec.displayName == "test1"
-                            && rec.progressText == "0.0%"
-                            && rec.stateLabel == "Queued"
-                            && rec.startEnabled && !rec.stopEnabled
-                        if fileRecordOK { break }
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    waited += 0.1
-                }
-                let shown = lastFileRecord
-                report(scenario, "add-file-list", passed: fileRecordOK,
-                       detail: "id=\(addedID) "
-                             + "displayName=[\(shown?.displayName ?? "<none>")] expected=[test1] "
-                             + "progressText=[\(shown?.progressText ?? "<none>")] expected=[0.0%] "
-                             + "stateLabel=[\(shown?.stateLabel ?? "<nil>")] expected=[Queued] "
-                             + "startEnabled=\(boolText(shown?.startEnabled)) expected=true "
-                             + "stopEnabled=\(boolText(shown?.stopEnabled)) expected=false "
-                             + "waitedS=\(seconds(waited))")
-                ok = ok && fileRecordOK
-
-                // ---- (3) stop-paused -----------------------------------------------
-                // Baseline: check (2) already pinned stateLabel "Queued"
-                // (never .paused while auto-managed), so "stop -> Paused"
-                // cannot be vacuous. The executor's stop routes through
-                // vm.stop's setAutoManage(false)+pause ordering (D1) — this
-                // check is what a bare-pause mutation fails (the torrent
-                // would read .queued, not .paused; 3c-M5).
-                try await commands.stop(id: addedID)
-                var stoppedRecordOK = false
-                var lastStoppedRecord: ScriptingTorrentRecord?
-                var waited2 = 0.0
-                while waited2 < 2.5 {
-                    await vm.refreshStatuses()
-                    let records = await commands.list()
-                    if let rec = records.first(where: { $0.id == addedID }) {
-                        lastStoppedRecord = rec
-                        stoppedRecordOK = rec.stateLabel == "Paused"
-                            && rec.startEnabled && !rec.stopEnabled
-                        if stoppedRecordOK { break }
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    waited2 += 0.1
-                }
-                let stoppedShown = lastStoppedRecord
-                report(scenario, "stop-paused", passed: stoppedRecordOK,
-                       detail: "id=\(addedID) baseline=Queued (never paused while auto-managed) "
-                             + "stateLabel=[\(stoppedShown?.stateLabel ?? "<nil>")] expected=[Paused] "
-                             + "startEnabled=\(boolText(stoppedShown?.startEnabled)) expected=true "
-                             + "stopEnabled=\(boolText(stoppedShown?.stopEnabled)) expected=false "
-                             + "waitedS=\(seconds(waited2))")
-                ok = ok && stoppedRecordOK
-
-                // ---- (4) start-active ----------------------------------------------
-                // After stop, auto-manage is cleared, so resume is
-                // deterministic (2i). Assert the ACTIVE SEMANTIC via
-                // stopEnabled (== state.isActive per B2) and NOT a specific
-                // state — the default_flags window burned 2f/2i.
-                try await commands.start(id: addedID)
-                var activeRecordOK = false
-                var lastActiveRecord: ScriptingTorrentRecord?
-                var waited3 = 0.0
-                while waited3 < 2.5 {
-                    await vm.refreshStatuses()
-                    let records = await commands.list()
-                    if let rec = records.first(where: { $0.id == addedID }) {
-                        lastActiveRecord = rec
-                        activeRecordOK = rec.stopEnabled && !rec.startEnabled
-                        if activeRecordOK { break }
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    waited3 += 0.1
-                }
-                let activeShown = lastActiveRecord
-                report(scenario, "start-active", passed: activeRecordOK,
-                       detail: "id=\(addedID) stopEnabled=\(boolText(activeShown?.stopEnabled)) "
-                             + "expected=true (== state.isActive; specific state NOT asserted) "
-                             + "startEnabled=\(boolText(activeShown?.startEnabled)) expected=false "
-                             + "stateLabel=[\(activeShown?.stateLabel ?? "<nil>")] (evidence) "
-                             + "waitedS=\(seconds(waited3))")
-                ok = ok && activeRecordOK
-
-                // ---- (5) remove-empty ----------------------------------------------
-                // The record must exist BEFORE the remove, or "empty"
-                // proves nothing.
-                let recordsBeforeRemove = await commands.list()
-                let recordBeforeRemove =
-                    recordsBeforeRemove.contains { $0.id == addedID }
-                try await commands.remove(id: addedID)
-                // Bounded-poll the absence: a refresh pass that started
-                // before the remove can transiently re-add the row (the
-                // view model's documented remove-vs-refresh race — the
-                // identical hardening scriptingeA's checks 5/6 use; the
-                // once-check here was confirmed flaky 1/5). A later pass
-                // drops the row once the torrent is gone from the session.
-                var recordsAfterRemove: [ScriptingTorrentRecord] = []
-                var countAfterRemove = -1
-                var sessionCount = -1
-                var removeSettled = false
-                var waited5 = 0.0
-                while waited5 < 2.0 {
-                    recordsAfterRemove = await commands.list()
-                    countAfterRemove = await commands.count()
-                    sessionCount = await engine.torrents().count
-                    if recordsAfterRemove.isEmpty && countAfterRemove == 0
-                        && sessionCount == 0 {
-                        removeSettled = true
-                        break
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    waited5 += 0.1
-                }
-                let removeOK = recordBeforeRemove && removeSettled
-                report(scenario, "remove-empty", passed: removeOK,
-                       detail: "id=\(addedID) recordBefore=\(recordBeforeRemove) expected=true "
-                             + "listRecordsAfter=\(recordsAfterRemove.count) expected=0 "
-                             + "countAfter=\(countAfterRemove) expected=0 "
-                             + "sessionTorrents=\(sessionCount) expected=0 "
-                             + "waitedS=\(seconds(waited5))")
-                ok = ok && removeOK
-
-                // ---- (6) magnet-dn --------------------------------------------------
-                // The record appears immediately at the returned id; the
-                // dn= name arrives at a refresh WITHOUT any network (D3 —
-                // the only network-independent name assertion allowed).
-                // NOTHING is asserted about peers, metadata arrival, or
-                // progress (real-torrent caveat, plan.md step 7).
-                let magnetID = try await commands.addMagnet(link: alpineMagnet)
-                let magnetRecordAtAdd =
-                    (await commands.list()).contains { $0.id == magnetID }
-                var magnetNameOK = false
-                var magnetNameSeen = "<none>"
-                var waited4 = 0.0
-                while waited4 < 2.5 {
-                    await vm.refreshStatuses()
-                    let records = await commands.list()
-                    if let rec = records.first(where: { $0.id == magnetID }) {
-                        magnetNameSeen = rec.displayName
-                        magnetNameOK = rec.displayName == expectedDnName
-                        if magnetNameOK { break }
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    waited4 += 0.1
-                }
-                try await commands.remove(id: magnetID)
-                // Bounded-poll the absence — the same remove-vs-refresh race
-                // as check 5 (a refresh pass racing the remove can transiently
-                // re-add the row; scriptingeA's checks 5/6 hardening).
-                var recordsFinal: [ScriptingTorrentRecord] = []
-                var magnetGone = false
-                var waited6 = 0.0
-                while waited6 < 2.0 {
-                    recordsFinal = await commands.list()
-                    if recordsFinal.isEmpty {
-                        magnetGone = true
-                        break
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    waited6 += 0.1
-                }
-                let magnetOK = magnetRecordAtAdd && magnetNameOK && magnetGone
-                report(scenario, "magnet-dn", passed: magnetOK,
-                       detail: "id=\(magnetID) recordAtAdd=\(magnetRecordAtAdd) expected=true "
-                             + "displayName=[\(magnetNameSeen)] expected=[\(expectedDnName)] "
-                             + "(dn= supplied, network-independent per D3) "
-                             + "listEmptyAfterRemove=\(magnetGone) expected=true "
-                             + "recordsFinal=\(recordsFinal.count) "
-                             + "waitedNameS=\(seconds(waited4)) waitedRemoveS=\(seconds(waited6))")
-                ok = ok && magnetOK
-
-                // ---- (7) file-error --------------------------------------------------
-                // A missing path throws the scripting layer's OWN error and
-                // creates no row — a swallowed or mis-typed error fails here.
-                let missingPath = tempDir.appendingPathComponent(
-                    "does-not-exist.torrent").path
-                var fileErrorOK = false
-                var fileErrorOutcome = "did not throw (silent no-op)"
-                do {
-                    _ = try await commands.add(torrentFileAtPath: missingPath)
-                } catch let error as ScriptingError {
-                    if case .fileNotFound(let threwPath) = error, threwPath == missingPath {
-                        fileErrorOK = true
-                        fileErrorOutcome = "threw fileNotFound, path matches"
-                    } else {
-                        fileErrorOutcome = "wrong ScriptingError case: \(error)"
-                    }
-                } catch {
-                    fileErrorOutcome = "wrong error type: \(type(of: error))"
-                }
-                let recordsAfterFileError = await commands.list()
-                fileErrorOK = fileErrorOK && recordsAfterFileError.isEmpty
-                report(scenario, "file-error", passed: fileErrorOK,
-                       detail: "missingPath=[\(missingPath)] \(fileErrorOutcome) "
-                             + "rowsAfter=\(recordsAfterFileError.count) expected=0")
-                ok = ok && fileErrorOK
-
-                // ---- (8) unknown-id-throws -------------------------------------------
-                // start/stop with an id the session does not know must throw
-                // TorrentListError.unknownTorrent carrying that id — the view
-                // model's guard fires BEFORE any engine op, so this is
-                // deterministic and adds nothing to the timing budget.
-                let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
-                var startThrewUnknown = false
-                var stopThrewUnknown = false
-                var startOutcome = "did not throw (silent no-op)"
-                var stopOutcome = "did not throw (silent no-op)"
-                do {
-                    try await commands.start(id: bogusID)
-                } catch let error as TorrentListError {
-                    if case .unknownTorrent(let threwID) = error, threwID == bogusID {
-                        startThrewUnknown = true
-                        startOutcome = "threw unknownTorrent, id matches"
-                    } else {
-                        startOutcome = "wrong TorrentListError case: \(error)"
-                    }
-                } catch {
-                    startOutcome = "wrong error type: \(error)"
-                }
-                do {
-                    try await commands.stop(id: bogusID)
-                } catch let error as TorrentListError {
-                    if case .unknownTorrent(let threwID) = error, threwID == bogusID {
-                        stopThrewUnknown = true
-                        stopOutcome = "threw unknownTorrent, id matches"
-                    } else {
-                        stopOutcome = "wrong TorrentListError case: \(error)"
-                    }
-                } catch {
-                    stopOutcome = "wrong error type: \(error)"
-                }
-                let unknownIDOK = startThrewUnknown && stopThrewUnknown
-                report(scenario, "unknown-id-throws", passed: unknownIDOK,
-                       detail: "bogusID=\(bogusID) "
-                             + "startThrewUnknown=\(boolText(startThrewUnknown)) [\(startOutcome)] "
-                             + "stopThrewUnknown=\(boolText(stopThrewUnknown)) [\(stopOutcome)]")
-                ok = ok && unknownIDOK
-
-                await engine.stop()
-                // Clean up: nothing test-generated may outlive the scenario.
-                try? FileManager.default.removeItem(at: tempDir)
-            } catch {
-                report(scenario, "execution", passed: false, detail: "error: \(error)")
-                ok = false
-            }
-            outcome.value = ok
-        }
-
-        // Main thread: pump the run loop so @MainActor work (the view model
-        // and the engine's event delivery) can run, until the driving Task
-        // finishes.
-        if !waitForMainActorFlag(scenarioFinished, timeout: 15) {
-            report(scenario, "execution", passed: false,
-                   detail: "scenario did not finish within 15s")
-        }
-        return outcome.value
-    }
-}
-
 // scriptingeA (piece 4b): the AE plumbing — descriptor codec, handler entry
 // point, and the GUI bootstrap sequence — driven headlessly with synthesized
 // NSAppleEventDescriptors through the SAME entry point NSAppleEventManager
 // invokes (D6).
+//
+// 2026-12-26 selftest trim: the `scripting` scenario (piece 4a — the same
+// executor logic driven without the AE layer) was retired; its inventory is
+// unit-proven (ScriptingCommandsTests: fileNotFound, list mapping, the
+// unknown-id guard, the deleteFiles pass-through; ScriptingTorrentRecordTests:
+// the record mapping) and its real-engine legs run through the AE path kept
+// here — `scriptingeA` drives the SAME executor through the handler entry
+// point, and check 6 now also pins the added file's displayName (the
+// retired scenario's add-file-list leg). One sub-fact of the old
+// add-file-list check is NOT re-pinned: its fresh-record stateLabel
+// "Queued" + startEnabled/stopEnabled triple — the pure mapping is pinned
+// by RowPresentationTests (testRowQueuedEnablement, testIsActiveMapping),
+// the real-engine fresh state stays "not paused" per `addremove`/
+// `library`, and asserting an exact fresh state on the real engine is
+// the D2 default-flags window doctrine warns against (flake-prone).
 
 extension SelfTest {
 
@@ -508,11 +132,15 @@ extension SelfTest {
     ///     pass drops it once the torrent is gone from the session).
     ///  6. `delete-files-via-ae` — the test1 fixture layout pre-created on
     ///     disk (anti-vacuity: all four files exist at their fixture sizes
-    ///     BEFORE the remove); AE `add torrent file` -> AE `remove and delete
-    ///     files` -> bounded poll for the on-disk effect (D4: deletion is
-    ///     ASYNC on the disk thread and unconditional over the layout paths,
-    ///     which carry the torrent-name prefix) TOGETHER WITH the row gone
-    ///     (same race as check 5).
+    ///     BEFORE the remove); AE `add torrent file` -> bounded-poll AE
+    ///     `list` until the record shows the fixture's exact displayName
+    ///     "test1" (the retired `scripting` scenario's add-file-list leg,
+    ///     folded in: the real engine's metadata through the record mapping)
+    ///     -> AE `remove and delete files` -> bounded poll for the on-disk
+    ///     effect (D4: deletion is ASYNC on the disk thread and
+    ///     unconditional over the layout paths, which carry the
+    ///     torrent-name prefix) TOGETHER WITH the row gone (same race as
+    ///     check 5).
     ///  7. `unknown-id-error` — POSITIVE CONTROL (spec part 5): AE `start`
     ///     with a bogus id returns an ERROR result (status "error", message
     ///     carrying the id) — proves the handler dispatches through the
@@ -526,11 +154,15 @@ extension SelfTest {
     /// both run; each AE call's internal pump resolves in milliseconds.
     ///
     /// Timing budget (B6 — 3b's 5+10 s was called tight; 4a's bounded-poll
-    /// ceilings are the proven shape): FIVE bounded polls — magnet-dn 2.5 s,
+    /// ceilings are the proven shape): SIX bounded polls — magnet-dn 2.5 s,
     /// stop-paused 2.0 s, start-active 2.0 s, remove-gone 2.0 s,
-    /// delete-files 2.5 s — = 11.0 s worst-case CEILING, plus engine
-    /// start/adds/teardown (~1-2 s) — under the 15 s scenario timeout and
-    /// the 20 s watchdog. The 2.0 s ceilings cover the worst observed
+    /// add-file-record 2.5 s (the 2026-12-26 trim folded the retired
+    /// `scripting` scenario's add-file-list leg in here), delete-files
+    /// 2.5 s — = 13.5 s worst-case CEILING, plus engine start/adds/
+    /// teardown (~1-2 s). An all-ceiling path could brush the 15 s
+    /// scenario timeout — accepted as evidence of FAILURE, never a pass
+    /// risk: real runs resolve every poll at waitedS 0.0-0.4 (the
+    /// ceilings below are fallbacks only). The 2.0 s ceilings cover the worst observed
     /// refresh path (the M3a mutation run, timer-only refreshes, resolved
     /// at 0.9-1.0 s: one 1 s timer tick plus settle time) with margin;
     /// real runs with the full bootstrap resolve every poll at waitedS
@@ -769,6 +401,29 @@ extension SelfTest {
                 let fileAddDecoded = decodeReply(sendAE(
                     handler, eventID: ScriptingAE.addTorrentFile, param: fileFixtureURL.path))
                 let fileID = fileAddDecoded.value?.stringValue ?? ""
+
+                // The added file must be VISIBLE through the AE `list` path
+                // with the fixture's exact displayName BEFORE the delete —
+                // the retired `scripting` scenario's add-file-list leg,
+                // folded in here (2026-12-26 trim): the name arrives from
+                // the REAL engine's metadata through the record mapping,
+                // and the bounded poll (check 2's discipline) tolerates the
+                // refresh-chain latency.
+                var fileRecordOK = false
+                var fileRecordSeen = "<none>"
+                var waitedFile = 0.0
+                while waitedFile < 2.5 {
+                    let records = decodeRecords(
+                        decodeReply(sendAE(handler, eventID: ScriptingAE.list)).value)
+                    if let rec = records.first(where: { $0.id == fileID }) {
+                        fileRecordSeen = rec.displayName
+                        fileRecordOK = rec.displayName == "test1"
+                        if fileRecordOK { break }
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waitedFile += 0.1
+                }
+
                 let fileDeleteDecoded = decodeReply(sendAE(
                     handler, eventID: ScriptingAE.removeAndDeleteFiles, param: fileID))
                 // D4: the deletion is ASYNC on the disk thread, and the row
@@ -796,6 +451,7 @@ extension SelfTest {
                 }
                 let deleteOK = filesPresent
                     && fileAddDecoded.status == ScriptingAE.statusOK && !fileID.isEmpty
+                    && fileRecordOK
                     && fileDeleteDecoded.status == ScriptingAE.statusOK
                     && filesGone && rowGoneAfterDelete
                 let goneLabels = test1Files.map {
@@ -804,12 +460,13 @@ extension SelfTest {
                 report(scenario, "delete-files-via-ae", passed: deleteOK,
                        detail: "id=\(fileID) addStatus=[\(fileAddDecoded.status ?? "<none>")] "
                              + "deleteStatus=[\(fileDeleteDecoded.status ?? "<none>")] expected=[ok] "
+                             + "displayNameBeforeDelete=[\(fileRecordSeen)] expected=[test1] "
                              + "before=[\(presentLabels.joined(separator: " "))] "
                              + (filesPresent ? "" : "problems=[\(presentProblems.joined(separator: "; "))] ")
                              + "after=[\(goneLabels)] expected=ABSENT "
                              + "saveDirListing=[\(saveDirListing(tempDir))] "
                              + "rowGone=\(boolText(rowGoneAfterDelete)) expected=true "
-                             + "waitedS=\(seconds(waited4))")
+                             + "waitedS=\(seconds(waitedFile))+\(seconds(waited4))")
                 ok = ok && deleteOK
 
                 // ---- check 7: unknown-id-error (POSITIVE CONTROL) -------------

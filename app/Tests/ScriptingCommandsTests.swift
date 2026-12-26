@@ -7,7 +7,9 @@ import XCTest
 // FakeEngine, with real synthesized NSAppleEventDescriptors where the AE
 // path is under test. The integration-style checks that drive the REAL
 // LibTorrentEngine through the same surface stay in the LT_SELFTEST
-// `scripting`/`scriptingeA` scenarios.
+// `scriptingeA` scenario (the 2026-12-26 trim retired the standalone
+// `scripting` scenario — its real-engine legs live in `scriptingeA`, a
+// superset).
 //
 // The handler's sync BRIDGE (main-run-loop pumping over a real session) is
 // deliberately NOT unit-tested here — that is integration behavior; the
@@ -38,8 +40,9 @@ final class ScriptingCommandsTests: XCTestCase {
                 return
             }
             // The scripting layer's OWN error, carrying the path it was
-            // addressed with (the unit form of the `scripting` scenario's
-            // file-error positive control).
+            // addressed with (the unit form of the retired `scripting`
+            // scenario's file-error positive control; that scenario's real
+            // -engine legs survive in `scriptingeA`).
             XCTAssertEqual(threwPath, missingPath)
         } catch {
             XCTFail("wrong error type: \(error)")
@@ -120,8 +123,9 @@ final class ScriptingCommandsTests: XCTestCase {
         // start/stop with an id the session does not know surface
         // TorrentListError.unknownTorrent carrying that id — the view
         // model's guard fires BEFORE any engine op (deterministic, no
-        // polling). The unit form of the `scripting` scenario's
-        // unknown-id-throws check.
+        // polling). The unit form of the retired `scripting` scenario's
+        // unknown-id-throws check (`scriptingeA`'s unknown-id-error check
+        // covers it through the real AE path).
         let (commands, _) = await makeCommands(engine: FakeEngine())
         let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
         do {

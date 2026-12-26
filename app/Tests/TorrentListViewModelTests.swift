@@ -4,10 +4,19 @@ import XCTest
 // XCTest migration task, 2026-12-24: the view model's PURE logic — the
 // unknown-id guards, the D1 stop ordering, row bookkeeping, and the refresh
 // pass's membership/status-throw behavior — driven against the in-memory
-// FakeEngine (no libtorrent, no bridge, no window). The integration-style
-// checks that drive the REAL LibTorrentEngine through the same methods stay
-// in the LT_SELFTEST `viewmodel`/`uistate` scenarios; this file pins the
-// logic those scenarios exercise, deterministically and without a session.
+// FakeEngine (no libtorrent, no bridge, no window).
+//
+// 2026-12-26 selftest trim: the `viewmodel` and `uistate` selftest scenarios
+// were retired — their check inventory is covered here (add-failure-no-row,
+// refresh row bookkeeping, remove, magnet-row, the enablement/label
+// presentation side in RowPresentationTests, unknown-id guards) or by the
+// retained real-engine scenarios (`alerts` proves the real alert loop
+// delivers events on the main actor; `library`/`scriptingeA` prove the
+// real stop/start state transitions). The two legs that were NOT yet unit
+// form moved here: the event wake-up (attach()'s handler triggers a refresh
+// — FakeEngine.deliverEvent stands in for the real delivery) and the
+// polling timer (startPolling()'s ~1 s timer fires refreshStatuses on its
+// own).
 //
 // The D1 ordering test (setAutoManage(false) THEN pause) is the unit form of
 // 3c-M5's lesson: a bare pause reads .queued and the auto-manager un-pauses
@@ -111,7 +120,7 @@ final class TorrentListViewModelTests: XCTestCase {
 
     func testAddFailureCreatesNoRow() async {
         // Guards the vacuity where a row is created BEFORE the add succeeds
-        // (the viewmodel scenario's check 1, in unit form).
+        // (the retired `viewmodel` scenario's check 1, in unit form).
         let engine = FakeEngine()
         engine.setAddError(FakeEngineError.addRejected)
         let vm = await makeViewModel(engine: engine)
@@ -228,8 +237,8 @@ final class TorrentListViewModelTests: XCTestCase {
         // The documented removal-racing-a-refresh behavior (TorrentListViewModel
         // header): a status() throw on a torrent STILL IN the session snapshot
         // leaves the row UNCHANGED — this is exactly the transient
-        // re-appearance the scripting scenario's bounded polls now tolerate
-        // (the remove-vs-refresh race). A later pass, once the torrent is gone
+        // re-appearance the AE-path scenarios' bounded polls tolerate (the
+        // remove-vs-refresh race). A later pass, once the torrent is gone
         // from the session, drops it.
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
@@ -534,6 +543,97 @@ final class TorrentListViewModelTests: XCTestCase {
         _ = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123", savePath: dirC)
         XCTAssertEqual(engine.addedSavePaths, [dirC, dirC],
                        "an explicit savePath: must win over the provider")
+    }
+
+    // MARK: Event wake-up + polling timer (2026-12-26 selftest trim)
+
+    @MainActor
+    func testEngineEventWakeUpRefreshesRowWithoutManualRefresh() async throws {
+        // The retired `viewmodel` scenario's event-wakeup check, in unit
+        // form: the handler attach() registers must TRIGGER a refresh pass
+        // when the engine delivers an event — no refreshStatuses() call
+        // anywhere in this test. FakeEngine.deliverEvent stands in for the
+        // real alert loop's main-actor delivery (the protocol's threading
+        // contract); the REAL delivery side (libtorrent's ~100 ms alert
+        // loop posting torrentAdded and hopping to @MainActor) stays in the
+        // `alerts` selftest scenario.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        await vm.attach()
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+
+        // The session now holds the torrent's facts, but the row is still
+        // FRESH (empty name, nil state) — no refresh has run. Precondition
+        // asserted: without it the wake-up could pass on a row that was
+        // already populated.
+        let rowsBeforeEvent = vm.rows
+        XCTAssertEqual(rowsBeforeEvent.count, 1)
+        XCTAssertEqual(rowsBeforeEvent.first?.name, "", "precondition: fresh row")
+        XCTAssertNil(rowsBeforeEvent.first?.state, "precondition: fresh row")
+
+        // The session's status becomes observable; ONLY the event can now
+        // carry that fact into the row.
+        engine.fakeTorrent(id)?.setStatus(
+            makeFakeStatus(name: "wakeup", progress: 0.25, state: .downloading))
+
+        // Delivery on the main actor (deliverEvent is @MainActor and calls
+        // the registered handler synchronously); the handler's refresh hops
+        // back through a Task, hence the bounded poll below.
+        engine.deliverEvent(.torrentAdded(id: id))
+
+        var refreshed = false
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if vm.rows.first?.name == "wakeup" {
+                refreshed = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(refreshed,
+                      "the attach()-registered event handler must wake a "
+                      + "refresh pass without any manual refreshStatuses() "
+                      + "call (the row is the proof)")
+        let rows = vm.rows
+        XCTAssertEqual(rows.first?.name, "wakeup")
+        XCTAssertEqual(rows.first?.progress, 0.25)
+        XCTAssertEqual(rows.first?.state, .downloading)
+    }
+
+    @MainActor
+    func testPollingTimerFiresRefreshWithoutManualCall() async throws {
+        // The retired `uistate` scenario's polling-smoke check, in STRONGER
+        // unit form: that check was crash-safety only ("timer timing is
+        // deliberately NOT asserted"); this one asserts the ~1 s timer
+        // actually fires a refresh pass — startPolling() and then NO manual
+        // refresh call anywhere. stopPolling() after a live timer covers
+        // the smoke's teardown-crash half.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        // Precondition: the row is fresh; only the timer can populate it.
+        XCTAssertEqual(vm.rows.first?.name, "")
+        engine.fakeTorrent(id)?.setStatus(
+            makeFakeStatus(name: "timed", progress: 0.5, state: .downloading))
+
+        vm.startPolling()
+        var refreshed = false
+        // The timer interval is ~1 s; the bound gives it three ticks of
+        // margin. The bound is only hit when the timer never fires (a
+        // mutation that stops scheduling it fails HERE, by name).
+        let deadline = Date().addingTimeInterval(3.5)
+        while Date() < deadline {
+            if vm.rows.first?.name == "timed" {
+                refreshed = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        vm.stopPolling()
+        XCTAssertTrue(refreshed,
+                      "the startPolling() timer must fire refreshStatuses() "
+                      + "on its own — no manual refresh was called")
+        XCTAssertEqual(vm.rows.first?.state, .downloading)
     }
 }
 

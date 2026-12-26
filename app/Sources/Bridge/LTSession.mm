@@ -1025,8 +1025,12 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         // Per-socket state. announce_entry's own message/last_error/fails are
         // ABI-1-only and TORRENT_DEPRECATED, so they are not read; at ABI 2 the
         // same facts live in announce_infohash, one per protocol version.
-        // V1 is reported because both torrents in the selftest are v1; for a
-        // hybrid torrent the v2 state would need endpoints[].info_hashes[V2].
+        // V1 is reported because every torrent in the repo's test set is v1
+        // (both fixtures lack the 3:edg v2 marker; the selftest magnets are
+        // btih-only); for a hybrid torrent the v2 state would need
+        // endpoints[].info_hashes[V2]. No retained selftest exercises
+        // trackers() — the `peers` scenario was retired by the 2026-12-26
+        // trim as a dead surface (see SelfTest.swift's header).
         if (!entry.endpoints.empty()) {
             lt::announce_infohash const& state =
                 entry.endpoints.front().info_hashes[lt::protocol_version::V1];

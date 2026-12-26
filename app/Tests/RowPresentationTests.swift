@@ -107,8 +107,9 @@ final class RowPresentationTests: XCTestCase {
 
     func testRowNilStateHasNoEnablement() {
         // nil state = "not observed yet": NO enablement — NOT "paused",
-        // NOT "active" (3b's raw-fact note; the uistate fresh-row check
-        // pinned this against the real engine, here it is pinned pure).
+        // NOT "active" (3b's raw-fact note; the retired `uistate`
+        // scenario's fresh-row check pinned this against the real engine,
+        // here it is pinned pure).
         let row = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertFalse(row.startEnabled)
         XCTAssertFalse(row.stopEnabled)
@@ -139,7 +140,8 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowProgressTextWiringAtNonTrivialValue() {
-        // The wiring probe from the uistate `formatters` check, kept:
+        // The wiring probe from the retired `uistate` scenario's
+        // `formatters` check, kept:
         // progress 0.0 cannot distinguish correct wiring from a mutation
         // that ignores progress or double-scales it.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.4242, state: .downloading)

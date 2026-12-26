@@ -59,10 +59,12 @@
 // Piece 5b adds the save-path provider and the filter/sort pipeline:
 //  - Save-path plumbing (resolution 3): the save location is an injected
 //    `savePathProvider` closure evaluated INSIDE add/addMagnet at ADD TIME —
-//    never cached at init (the `savepath` scenario's check 2 proves
-//    liveness against the real engine; 5b mutation M1 targets it). An
-//    explicit per-add `savePath:` argument overrides the provider —
-//    explicit wins, else provider (5b mutation M2 targets it). The
+//    never cached at init — `testProviderEvaluatedAtAddTimeNeverCached`
+//    pins liveness in unit form (the retired `savepath` scenario's check
+//    2; 5b mutation M1 targets it). An explicit per-add `savePath:`
+//    argument overrides the provider — explicit wins, else provider (5b
+//    mutation M2 targets it; the `addremove` selftest's per-add savePath
+//    echo proves it against the real engine). The
 //    convenience `init(engine:savePath:)` maps to a CONSTANT provider, so
 //    every pre-5b call site keeps compiling untouched (F2). "Ask each
 //    time" is honored ONLY in the GUI interactive path (5c presents
@@ -652,8 +654,12 @@ final class TorrentListViewModel: ObservableObject {
     /// on the main actor. Idempotent — calling it while already polling
     /// replaces the existing timer.
     ///
-    /// The timer is GUI-only sugar: the selftests call `refreshStatuses()`
-    /// directly and assert on bounded polls, never on timer timing.
+    /// The ~1 s interval is pinned by `testPollingTimerFiresRefreshWithoutManualCall`
+    /// (2026-12-26 selftest trim — the retired `uistate` scenario's
+    /// polling-smoke check asserted crash-safety only; the unit test asserts
+    /// the timer actually fires a refresh). Scenario code still calls
+    /// `refreshStatuses()` directly and asserts on bounded polls, never on
+    /// timer timing.
     func startPolling() {
         stopPolling()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) {

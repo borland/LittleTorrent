@@ -12,6 +12,43 @@ import Foundation
 // no-ops cannot pass. Later pieces add scenarios to `registry` below without
 // touching the launch code.
 //
+// 2026-12-26 selftest trim (improvements.md: "move anything that can be done
+// in fast XCtests over there ... only keep a small number of happy-path
+// tests"): the registry went from 16 scenarios to the 6 below. The ten
+// eliminated scenarios' checks went to one of three destinations:
+//  1. pure app-layer logic, now pinned by XCTest (app/Tests/: the view
+//     model incl. the new event-wake-up + polling-timer tests, the
+//     scripting executor + AE codec + record mapping, the library store,
+//     the composition root's directory resolution + settings
+//     construction — AppEnvironmentTests);
+//  2. a real-engine fact a retained scenario still proves (the status
+//     snapshot facts, the per-add save-path echo AND the deleteFiles:false
+//     keep-files leg folded into `addremove`; the on-disk delete semantics
+//     and the added file's displayName inside `scriptingeA`; the real
+//     remove inside `addremove`/`scriptingeA`; the AE bootstrap +
+//     start/stop inside `scriptingeA`; the quit-path persistence inside
+//     `library`);
+//  3. a DEAD bridge surface, dropped with its scenario instead of
+//     migrated — grep-verified at trim time to have NO UI/Scripting
+//     caller or type usage (positive controls: status/pause/resume/
+//     setAutoManage/saveResumeData/add/remove/torrents/torrent DO have
+//     app-layer callers): peers()/trackers() (the `peers` scenario),
+//     files() (the `files` scenario's file-count leg — filePriorities()/
+//     setFileSelection()/pieceStatus() stay exercised by `resume`'s
+//     seeding + blob-consumption legs), and the speed-limit /
+//     queue-position surface (the `limits` scenario; see the
+//     SelfTestEngine.swift header note).
+// What remains here is exactly what NEEDS the real app process / real
+// libtorrent / real AE dispatch:
+//  - session:    bridge statics (version, capabilities) + real start/stop;
+//  - addremove:  real magnet/file add + status-snapshot facts + the
+//                deleteFiles:false keep-files leg + real remove;
+//  - alerts:     the real alert loop delivering events on the main actor;
+//  - resume:     fastresume blobs, blob consumption, session-state writes;
+//  - scriptingeA: the AE surface end to end (bootstrap, list/stop/start/
+//                remove/delete-files, the error envelope);
+//  - library:    quit/restart persistence across a real engine rebuild.
+//
 // PASS lines print the asserted values, not just "ok" — a semantically wrong
 // value should be visible in the output (see step 2 executor risks in
 // breakdown-2.md).
@@ -39,148 +76,25 @@ enum SelfTest {
     private static let registry: [String: (String) -> Bool] = [
         "session": sessionScenario,
         "addremove": addremoveScenario,
-        "status": statusScenario,
         "alerts": alertsScenario,
-        "files": filesScenario,
-        "peers": peersScenario,
-        "limits": limitsScenario,
         "resume": resumeScenario,
-        "appenv": appenvScenario,
-        "viewmodel": viewmodelScenario,
-        "uistate": uistateScenario,
-        "deletefiles": deletefilesScenario,
-        "scripting": scriptingScenario,
         "scriptingeA": scriptingeAScenario,
-        "savepath": savepathScenario,
         "library": libraryScenario,
     ]
 
     // New scenarios do NOT go in this file. Put each new scenario in the
     // functional sub-file matching what it tests — SelfTestEngine /
-    // SelfTestStorage / SelfTestPeers / SelfTestAppLayer / SelfTestScripting —
-    // as an `extension SelfTest`, and register its name in the registry table
-    // above. This file holds the harness only: entry point, registry, and
-    // shared helpers.
+    // SelfTestAppLayer / SelfTestScripting — as an `extension SelfTest`, and
+    // register its name in the registry table above. This file holds the
+    // harness only: entry point, registry, and shared helpers.
+    //
+    // Before adding a scenario, ask whether it is unit-expressible: the
+    // 2026-12-26 trim moved the pure-logic scenarios to app/Tests/ (FakeEngine
+    // doubles) because slow selftest iteration slows everything else down.
+    // A scenario earns its place here only by needing the real app process,
+    // the real libtorrent, or the real AE dispatch.
 
-    // MARK: - Piece 2i scenario helpers
-
-    /// Result of one queue-move verification.
-    struct QueueCheck {
-        let passed: Bool
-        let detail: String
-    }
-
-    /// Reads a torrent's status until `predicate` holds, or the bound expires.
-    ///
-    /// Returns the LAST observed snapshot when the predicate never held, so a
-    /// FAIL line can show what was actually seen rather than just "no". The
-    /// bound matters: a mutator that never lands must fail here, not pass.
-    static func pollStatus(
-        _ torrent: any Torrent,
-        until predicate: (TorrentStatus) -> Bool,
-        timeout: TimeInterval = 4
-    ) async -> (status: TorrentStatus?, waited: Double) {
-        var waited = 0.0
-        while waited < timeout {
-            if let status = try? await torrent.status(), predicate(status) {
-                return (status, waited)
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            waited += 0.1
-        }
-        return (try? await torrent.status(), waited)
-    }
-
-    static func pollStatusPair(
-        _ first: any Torrent, _ second: any Torrent,
-        firstExpected: Int, secondExpected: Int
-    ) async -> QueueCheck {
-        let a = await pollStatus(first, until: { $0.queuePosition == firstExpected })
-        let b = await pollStatus(second, until: { $0.queuePosition == secondExpected })
-        return queueCheck(a.status, b.status,
-                          firstExpected: firstExpected, secondExpected: secondExpected,
-                          waited: a.waited + b.waited)
-    }
-
-    /// Runs one queue mutation, then requires BOTH torrents to land on the
-    /// expected slots. The mutation's own throw fails the check under its name
-    /// rather than aborting the scenario.
-    static func applyAndVerify(
-        _ first: any Torrent, _ second: any Torrent, _ label: String,
-        firstExpected: Int, secondExpected: Int,
-        _ mutation: () async throws -> Void
-    ) async -> QueueCheck {
-        do {
-            try await mutation()
-        } catch {
-            return QueueCheck(passed: false,
-                              detail: "\(label) threw: \(error)")
-        }
-        let a = await pollStatus(first, until: { $0.queuePosition == firstExpected })
-        let b = await pollStatus(second, until: { $0.queuePosition == secondExpected })
-        return queueCheck(a.status, b.status,
-                          firstExpected: firstExpected, secondExpected: secondExpected,
-                          waited: a.waited + b.waited)
-    }
-
-    static func queueCheck(
-        _ a: TorrentStatus?, _ b: TorrentStatus?,
-        firstExpected: Int, secondExpected: Int, waited: Double
-    ) -> QueueCheck {
-        let gotFirst = a?.queuePosition ?? -99
-        let gotSecond = b?.queuePosition ?? -99
-        let passed = gotFirst == firstExpected && gotSecond == secondExpected
-        let got = "[\(gotFirst),\(gotSecond)]"
-        let want = "[\(firstExpected),\(secondExpected)]"
-        let waitedText = seconds(waited)
-        return QueueCheck(
-            passed: passed,
-            detail: "pos\(got) want\(want) waitedS=\(waitedText)")
-    }
-
-    /// Polls both global limits until `expect` is observed at both, or the
-    /// bound expires.
-    static func pollGlobalLimit(
-        _ engine: LibTorrentEngine, expect: Int?, timeout: TimeInterval = 4
-    ) async -> (down: Int?, up: Int?, waited: Double) {
-        var waited = 0.0
-        while waited < timeout {
-            let down = await engine.globalDownloadLimit()
-            let up = await engine.globalUploadLimit()
-            if down == expect && up == expect {
-                return (down, up, waited)
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            waited += 0.1
-        }
-        return (await engine.globalDownloadLimit(),
-                await engine.globalUploadLimit(), waited)
-    }
-
-    /// Polls both per-torrent limits until `expect` is observed at both, or the
-    /// bound expires. A throwing query is reported as "did not settle".
-    static func pollTorrentLimit(
-        _ torrent: any Torrent, expect: Int?, timeout: TimeInterval = 4
-    ) async -> (down: Int?, up: Int?, waited: Double) {
-        var waited = 0.0
-        while waited < timeout {
-            let down = try? await torrent.downloadLimit()
-            let up = try? await torrent.uploadLimit()
-            if down == expect && up == expect {
-                return (down, up, waited)
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            waited += 0.1
-        }
-        return (try? await torrent.downloadLimit(),
-                try? await torrent.uploadLimit(), waited)
-    }
-
-    /// Renders an optional limit for a PASS line. Built outside the caller's
-    /// interpolation: Swift cannot nest one interpolation inside another.
-    static func text(_ value: Int?) -> String {
-        value.map(String.init) ?? "nil"
-    }
+    // MARK: - Shared scenario helpers
 
     /// Renders an optional Bool for a PASS line. Deliberately does NOT use
     /// `String.init(Bool)` / `.map(String.init)`: that overload resolution
@@ -195,8 +109,9 @@ enum SelfTest {
     }
 
     /// File-existence evidence for one path: "exists(<size>B)" or "ABSENT".
-    /// Used by the `deletefiles` PASS lines (piece 3d), which must print what
-    /// is actually on disk, not just an "ok".
+    /// Used by the `scriptingeA` delete-files PASS lines (piece 3d's pattern,
+    /// piece 4b's check), which must print what is actually on disk, not
+    /// just an "ok".
     static func existenceLabel(_ url: URL) -> String {
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
             return "exists(\(size)B)"
@@ -205,9 +120,9 @@ enum SelfTest {
     }
 
     /// One-line listing of a directory (files with sizes, subdirectories
-    /// one level deep) — printed evidence for the `deletefiles` checks
-    /// (piece 3d), so the on-disk shape is visible in the output rather
-    /// than assumed.
+    /// one level deep) — printed evidence for the `scriptingeA` delete-files
+    /// check (piece 3d's pattern), so the on-disk shape is visible in the
+    /// output rather than assumed.
     static func saveDirListing(_ dir: URL) -> String {
         let fm = FileManager.default
         let entries = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
@@ -232,10 +147,19 @@ enum SelfTest {
         return parts.isEmpty ? "<empty>" : parts.joined(separator: " ")
     }
 
-    /// Joins two elapsed times for a PASS line. Concatenating two formatted
-    /// numbers directly renders "0.00.0", which reads as a typo.
-    static func joinedWait(_ a: String, _ b: String) -> String {
-        a + "+" + b
+    /// Normalizes a save path for comparison: resolves symlinks (TMPDIR sits
+    /// under /var, itself a symlink to /private/var — libtorrent may echo
+    /// either form) and strips any trailing separator. BOTH sides of every
+    /// save-path assertion go through this, so the comparison is honest
+    /// without depending on libtorrent's path-echo quirks. Shared by the
+    /// `addremove` save-path-echo assertion and the `library` persist check
+    /// (piece 5b's `savepath` scenario origin).
+    static func normalizedSavePath(_ url: URL) -> String {
+        var path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        while path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
     }
 
     /// Prints a state by name so a PASS line shows the transition rather than
@@ -283,7 +207,7 @@ enum SelfTest {
     /// without capturing a mutable local (which strict concurrency forbids).
     ///
     /// Lock-guarded so the value can be polled safely across threads. The
-    /// `session`/`addremove`/`status` scenarios read it after a semaphore's
+    /// `session`/`addremove`/`resume` scenarios read it after a semaphore's
     /// happens-before edge; piece 2f's `alerts` scenario polls it from the main
     /// thread while the driving Task writes it from the cooperative pool, where
     /// there is no such edge.
