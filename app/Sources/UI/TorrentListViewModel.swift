@@ -741,39 +741,87 @@ final class TorrentListViewModel: ObservableObject {
     /// from the snapshot drops its row, and a status throw on a torrent still
     /// in the snapshot leaves the row unchanged (a later pass re-reads it, or
     /// drops it once it is gone from the session).
+    ///
+    /// 🔴 RACE INVARIANT (the 2026-12-27 intermittent "vanished magnet"
+    /// bug): this pass must NEVER drop — or fail to update — a row that a
+    /// concurrent add appended WHILE the pass was suspended at an engine
+    /// await. The pre-fix code rebuilt `rows` wholesale from its own
+    /// pass-start captures and assigned last (`rows = updated`); a row
+    /// appended mid-pass (the magnet add landing between the `torrents()`
+    /// snapshot and the final assignment) was silently squashed — and
+    /// because later passes only ever iterate `rows`, the loss was
+    /// PERMANENT until relaunch (the torrent kept downloading in the
+    /// engine; library restore brought the row back on restart). The
+    /// invariant is now structural, in three parts:
+    ///  1. Membership drops apply ONLY to rows that existed at PASS START
+    ///     (`startingRows`, captured BEFORE the `torrents()` await). A
+    ///     snapshot's silence is NOT evidence of absence for a row added
+    ///     after the snapshot was taken — its add completed after the
+    ///     snapshot, so the next pass is the one that judges it.
+    ///  2. Status updates land only on rows still PRESENT — a torrent
+    ///     removed mid-pass is never resurrected by the pass's stale
+    ///     snapshot (the mirror-image zombie hazard).
+    ///  3. The merge — reading `rows` to writing it — is fully
+    ///     SYNCHRONOUS: every engine await happens in phase 1, before the
+    ///     merge, so no add or remove can interleave with the merge itself.
+    /// Pinned deterministically by the three race tests in
+    /// TorrentListViewModelTests ("Refresh/add race" section).
     func refreshStatuses() async {
+        // Phase 0: the pass-start membership frame, captured BEFORE the
+        // snapshot await (invariant 1 — a row appended after this point is
+        // not this pass's to judge).
+        let startingRows = rows
         let sessionTorrents = await engine.torrents()
-        var updated: [TorrentRow] = []
-        updated.reserveCapacity(rows.count)
-        for row in rows {
+        // Phase 1 (async — every engine await lives HERE): fetch each
+        // pass-start row's status. A row missing from the snapshot is
+        // recorded for the drop in phase 2, not skipped silently.
+        var refreshed: [(id: TorrentID, row: TorrentRow)] = []
+        refreshed.reserveCapacity(startingRows.count)
+        for row in startingRows {
             guard sessionTorrents.keys.contains(row.id) else {
-                // Vanished from the session: drop the row.
+                // Not in the snapshot: a membership-drop CANDIDATE — but
+                // only for a row that existed at pass start (invariant 1).
                 continue
             }
             guard let torrent = sessionTorrents[row.id],
                   let status = try? await torrent.status() else {
                 // status() threw (removal racing this pass, or a transient
                 // query failure). Keep the row as-is; membership decides.
-                updated.append(row)
                 continue
             }
-            updated.append(TorrentRow(
+            refreshed.append((row.id, TorrentRow(
                 id: row.id, name: status.name,
                 progress: status.progress, state: status.state,
                 // Column-headers requirement: the rate/peer facts ride the
-                // same 1 s refresh pass as name/progress/state — the row is
-                // rebuilt wholesale each pass, so a rate change is visible
-                // on the next tick (no separate polling path).
+                // same 1 s refresh pass as name/progress/state — a rate
+                // change is visible on the next tick (no separate polling
+                // path).
                 downloadRate: status.downloadRate,
                 uploadRate: status.uploadRate,
                 peerCount: status.peerCount,
-                seedCount: status.seedCount))
+                seedCount: status.seedCount)))
         }
-        rows = updated
+        // Phase 2 (FULLY SYNCHRONOUS — invariant 3): start from the CURRENT
+        // rows (including anything appended or removed while phase 1 was
+        // suspended), apply the status updates in place (invariant 2: a row
+        // removed mid-pass is not resurrected), then apply the membership
+        // drops for pass-start rows the snapshot does not know (invariant
+        // 1). No await between the read of `rows` and this assignment.
+        var merged = rows
+        for entry in refreshed {
+            if let index = merged.firstIndex(where: { $0.id == entry.id }) {
+                merged[index] = entry.row
+            }
+            // Not present: removed mid-pass — deliberately NOT re-inserted.
+        }
+        for row in startingRows where !sessionTorrents.keys.contains(row.id) {
+            merged.removeAll { $0.id == row.id }
+        }
+        rows = merged
         // Prune the selection to surviving rows (improvement 2): a torrent
         // that vanished from the session must not stay selected.
         if !selection.isEmpty {
-            let alive = Set(updated.map(\.id))
+            let alive = Set(merged.map(\.id))
             selection = selection.intersection(alive)
         }
     }

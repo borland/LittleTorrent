@@ -685,6 +685,133 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertEqual(rows.first?.state, .downloading)
     }
 
+    // MARK: - Refresh/add race (2026-12-27 intermittent "vanished magnet" bug)
+    //
+    // The user-visible bug: opening a magnet flashed a row into the list,
+    // the row vanished PERMANENTLY (self-healing refreshes did not restore
+    // it), yet the torrent downloaded in the background and reappeared after
+    // quit+restart. Mechanism: refreshStatuses() rebuilt `rows` wholesale
+    // from its own pass-start captures and assigned last — a row appended by
+    // a concurrent add WHILE the pass was suspended at an engine await was
+    // silently squashed by that assignment, and because later passes only
+    // ever iterate `rows`, the loss was permanent until relaunch (library
+    // restore re-added it). The three tests below pin the race deterministically
+    // with the SuspensionGate seams (FakeEngine.swift); each FAILS against the
+    // pre-fix wholesale-assignment code and passes against the merge fix.
+
+    /// Bounded-poll helper: wait until `condition` holds (the gate seams are
+    /// reached), failing the test on timeout. Same poll shape as the
+    /// wake-up/timer tests; the bound is only hit when the seam is never
+    /// reached (which would mean the refresh pass never started).
+    private func waitUntil(
+        _ condition: () -> Bool, _ message: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail(message, file: file, line: line)
+    }
+
+    @MainActor
+    func testRowAddedWhileRefreshPassInFlightIsNotDropped() async throws {
+        // Interleaving A: the add lands while the pass is suspended inside a
+        // status() call. Pre-fix, the pass iterated its pass-start row
+        // capture and `rows = updated` squashed the freshly appended row —
+        // the user's "flash then disappear", permanently.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        for i in 1...3 {
+            _ = try await vm.add(torrentData: Data("seed-\(i)".utf8))
+        }
+        let gate = SuspensionGate()
+        defer { gate.release() }
+        for i in 1...3 {
+            engine.fakeTorrent("fake-\(i)")?.setStatusGate(gate)
+        }
+        let pass = Task { await vm.refreshStatuses() }
+        await waitUntil({ gate.hasEntered },
+                        "precondition: the refresh pass must suspend inside status()")
+        // The add lands MID-PASS: the row appears (the user's "flash")...
+        let newID = try await vm.addMagnet(link: "magnet:?xt=urn:btih:cafebabe")
+        XCTAssertEqual(vm.rows.count, 4, "precondition: the append happened")
+        // ...and the pass, resuming with its stale captures, must NOT squash it.
+        gate.release()
+        await pass.value
+        XCTAssertEqual(vm.rows.count, 4,
+                       "the row appended mid-pass must survive the pass — "
+                       + "the vanished-magnet bug (wholesale assignment squash)")
+        XCTAssertTrue(vm.rows.contains { $0.id == newID })
+        // The next pass neither drops nor duplicates it.
+        await vm.refreshStatuses()
+        XCTAssertEqual(vm.rows.count, 4)
+        XCTAssertTrue(vm.rows.contains { $0.id == newID })
+    }
+
+    @MainActor
+    func testRowAddedBetweenSnapshotAndMergeSurvivesThePass() async throws {
+        // Interleaving B: the add lands while the pass is suspended INSIDE
+        // torrents() — the snapshot was already taken (predating the add)
+        // and the pass resumes holding it. Pre-fix, the membership check
+        // dropped the new row ("not in the session snapshot") and the
+        // wholesale assignment made the drop permanent. The pass-start row
+        // capture must precede the snapshot await so a row added after the
+        // snapshot is never judged by that snapshot's silence.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        for i in 1...3 {
+            _ = try await vm.add(torrentData: Data("seed-\(i)".utf8))
+        }
+        let gate = SuspensionGate()
+        defer { gate.release() }
+        engine.setSnapshotGate(gate)
+        let pass = Task { await vm.refreshStatuses() }
+        await waitUntil({ gate.hasEntered },
+                        "precondition: torrents() must suspend after its snapshot")
+        let newID = try await vm.addMagnet(link: "magnet:?xt=urn:btih:deadbeef")
+        XCTAssertEqual(vm.rows.count, 4, "precondition: the append happened")
+        gate.release()
+        await pass.value
+        XCTAssertEqual(vm.rows.count, 4,
+                       "a row added after the snapshot must not be dropped by "
+                       + "that snapshot's membership check — the vanished-magnet "
+                       + "bug (stale-snapshot drop)")
+        XCTAssertTrue(vm.rows.contains { $0.id == newID })
+    }
+
+    @MainActor
+    func testTorrentRemovedDuringRefreshPassIsNotResurrected() async throws {
+        // The mirror-image hazard of the SAME wholesale assignment: a
+        // torrent removed while the pass is in flight was still in the
+        // pass's (stale) snapshot, so the pre-fix final assignment
+        // re-inserted its row — a zombie until the next pass dropped it.
+        // The merge only updates rows that are still present.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        for i in 1...3 {
+            _ = try await vm.add(torrentData: Data("seed-\(i)".utf8))
+        }
+        let gate = SuspensionGate()
+        defer { gate.release() }
+        for i in 1...3 {
+            engine.fakeTorrent("fake-\(i)")?.setStatusGate(gate)
+        }
+        let pass = Task { await vm.refreshStatuses() }
+        await waitUntil({ gate.hasEntered },
+                        "precondition: the refresh pass must suspend inside status()")
+        let victimID: TorrentID = "fake-2"
+        try await vm.remove(id: victimID, deleteFiles: false)
+        XCTAssertEqual(vm.rows.count, 2, "precondition: the removal happened")
+        gate.release()
+        await pass.value
+        XCTAssertEqual(vm.rows.count, 2,
+                       "a torrent removed mid-pass must not be resurrected by "
+                       + "the pass's stale snapshot")
+        XCTAssertFalse(vm.rows.contains { $0.id == victimID })
+    }
+
     @MainActor
     func testPollingTimerFiresRefreshWithoutManualCall() async throws {
         // The retired `uistate` scenario's polling-smoke check, in STRONGER

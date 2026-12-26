@@ -34,6 +34,54 @@ enum FakeEngineError: Error {
     case pieceAvailabilityThrew
 }
 
+// MARK: - Suspension gate (refresh-race repro seam)
+
+/// A one-shot suspension seam for the refresh-race reproduction tests
+/// (2026-12-27 intermittent "vanished magnet" bug): `wait()` suspends the
+/// caller until `release()`; calls made AFTER release return immediately,
+/// so a gated call site (a torrent's `status()`, the engine's
+/// `torrents()`) suspends exactly the interleaving a test wants and every
+/// later call — including the next refresh pass — passes through.
+/// `hasEntered` is the test's bounded-poll signal that the seam was
+/// reached (same poll shape as the wake-up/timer tests).
+final class SuspensionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var enteredCount = 0
+
+    /// True once at least one `wait()` caller has entered.
+    var hasEntered: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return enteredCount > 0
+    }
+
+    /// Suspend until `release()`. Post-release calls return immediately.
+    func wait() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            enteredCount += 1
+            if released {
+                lock.unlock()
+                cont.resume()
+            } else {
+                waiters.append(cont)
+                lock.unlock()
+            }
+        }
+    }
+
+    /// Release every suspended (and all future) waiter. Idempotent.
+    func release() {
+        lock.lock()
+        released = true
+        let pending = waiters
+        waiters = []
+        lock.unlock()
+        for cont in pending { cont.resume() }
+    }
+}
+
 // MARK: - Status factory
 
 /// A `TorrentStatus` with inert defaults for the fields the app layer does
@@ -105,6 +153,28 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         lock.lock(); storedStatusError = error; lock.unlock()
     }
 
+    // The refresh-race repro seam (2026-12-27 vanished-magnet bug): an
+    // optional gate awaited at the TOP of status(). Armed, the first
+    // status() call suspends the caller (a refresh pass mid-flight) until
+    // the gate is released — the test interleaves an add or a remove in
+    // that window. One-shot by the gate's own semantics: released gates
+    // pass every later call through. nil (the default) = the pre-seam
+    // behavior, byte-for-byte.
+    private var storedStatusGate: SuspensionGate?
+
+    /// Arms (or disarms, nil) the status() suspension gate.
+    func setStatusGate(_ gate: SuspensionGate?) {
+        lock.lock(); storedStatusGate = gate; lock.unlock()
+    }
+
+    /// Synchronous snapshot seam for the status gate (the NSLock-in-async
+    /// discipline this file already follows: lock sections live in
+    /// synchronous helpers).
+    private func takeStatusGate() -> SuspensionGate? {
+        lock.lock(); defer { lock.unlock() }
+        return storedStatusGate
+    }
+
     /// The recorded calls, in order.
     var recordedCalls: [String] {
         lock.lock(); defer { lock.unlock() }
@@ -118,6 +188,10 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     // MARK: Torrent protocol
 
     func status() async throws -> TorrentStatus {
+        // Race-repro seam: a gated status() suspends HERE — before reading
+        // the status — so the test controls exactly when the refresh pass
+        // resumes. See the storedStatusGate doc.
+        if let gate = takeStatusGate() { await gate.wait() }
         lock.lock()
         let error = storedStatusError
         let status = storedStatus
@@ -540,10 +614,29 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         lock.unlock()
     }
 
+    // The refresh-race repro seam (2026-12-27 vanished-magnet bug), other
+    // half: an optional gate awaited by the NEXT torrents() call AFTER its
+    // snapshot is taken — the resumed call returns a snapshot that PREDATES
+    // whatever the test adds while the pass is suspended (the stale-snapshot
+    // interleaving). One-shot; nil (default) = pre-seam behavior.
+    private var storedSnapshotGate: SuspensionGate?
+
+    /// Arms (or disarms, nil) the next-call torrents() suspension gate.
+    func setSnapshotGate(_ gate: SuspensionGate?) {
+        lock.lock(); storedSnapshotGate = gate; lock.unlock()
+    }
+
     func torrents() async -> [TorrentID: any Torrent] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         var snapshot: [TorrentID: any Torrent] = [:]
         for (id, torrent) in storedTorrents { snapshot[id] = torrent }
+        let gate = storedSnapshotGate
+        storedSnapshotGate = nil // one-shot
+        lock.unlock()
+        // Suspended AFTER the snapshot: the test adds a torrent while the
+        // pass is in flight, then releases — the pass resumes holding a
+        // snapshot that predates the add.
+        if let gate { await gate.wait() }
         return snapshot
     }
 
