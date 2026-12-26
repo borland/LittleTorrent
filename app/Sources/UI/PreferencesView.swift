@@ -13,6 +13,15 @@
 // resolution). Kept minimal: this is the requirement's preferences, not
 // a settings framework.
 //
+// The licenses enhancement (2026-12-27) adds a FOURTH section (after
+// save-location, sleep-prevention, default-handler):
+// a "Licenses" button opening a sub-dialog (a .sheet — the house pattern
+// the default-handler result sheet established; "sub-dialog" reads
+// naturally as a sheet on the settings window) with the bundled
+// licenses-full.txt in a big scrollable READONLY text view (Licenses.swift
+// for the loading seam and the component-audit pointers; the sheet never
+// claims licenses it could not load).
+//
 // The default-handler requirement (2026-12-26) adds a SECOND section:
 // the "Default handler" controls — a button asking LaunchServices to
 // make LittleTorrent the default for magnet: links and .torrent files,
@@ -31,8 +40,10 @@ import SwiftUI
 // MARK: - Preferences window content
 
 /// The Settings scene's content (standard ⌘,): the save-location section
-/// bound to the shared preferences instance, plus the default-handler
-/// section (default-handler requirement).
+/// bound to the shared preferences instance, the sleep-prevention section,
+/// the default-handler section (default-handler requirement), and the
+/// licenses section (licenses enhancement — a sub-dialog sheet, no
+/// persisted field: the licenses are static bundle content).
 struct PreferencesView: View {
     var body: some View {
         // The shared instance. The Settings scene never opens on a test
@@ -47,6 +58,8 @@ struct PreferencesView: View {
                     SleepPreventionSection(model: holder.model)
                     Divider()
                     DefaultHandlerSection()
+                    Divider()
+                    LicensesSection()
                 }
             } else {
                 Text("Preferences are unavailable in this run.")
@@ -320,6 +333,97 @@ private struct DefaultHandlerReportSheet: View {
             return "The system has no default handler for this kind yet."
         case .failed(let message):
             return "The request failed: \(message)"
+        }
+    }
+}
+
+// MARK: - Licenses section (licenses enhancement, 2026-12-27)
+
+/// The "Licenses" controls: one button opening the licenses sub-dialog
+/// (a .sheet — the house pattern the default-handler result sheet
+/// established; a separate Window scene would be the Properties-style
+/// vehicle, which "sub-dialog" does not read as). NO new persisted field:
+/// the licenses are static bundle content (Licenses.swift), so this
+/// section adds nothing to the merge-on-write preferences discipline.
+private struct LicensesSection: View {
+    /// Drives the sub-dialog sheet.
+    @State private var showsLicenses = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Licenses")
+                .font(.headline)
+            Text("LittleTorrent's MIT license, plus the licenses of the "
+                + "included components (libtorrent, try_signal, Boost).")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Button("View Licenses…") {
+                showsLicenses = true
+            }
+        }
+        // The sub-dialog: big scrollable READONLY text of the bundled
+        // licenses-full.txt (or an honest "unavailable" message — never
+        // an empty view claiming to be the licenses).
+        .sheet(isPresented: $showsLicenses) {
+            LicensesSheet()
+        }
+    }
+}
+
+/// The licenses sub-dialog content. READONLY rendering: ScrollView + Text
+/// — NOT TextEditor (an editor; making it readonly needs NSTextView
+/// introspection). `.textSelection(.enabled)` makes the text selectable
+/// (a plus, trivial on macOS 27) while keeping it uneditable. The text is
+/// loaded ONCE at appear through the tested seam (LicensesText.bundledText);
+/// a nil load (missing/unreadable bundle resource) renders the honest
+/// failure message instead of an empty license view.
+private struct LicensesSheet: View {
+    /// The loaded text, or nil (load failed / resource missing). Loaded
+    /// in `.task` (once, off the render path); the sheet shows a neutral
+    /// "Loading…" state only until the load resolves — it never shows an
+    /// empty view AS the licenses.
+    @State private var text: String?
+    @State private var hasLoaded = false
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Licenses")
+                .font(.headline)
+            Group {
+                if let text {
+                    // Big scrollable readonly text view: the full bundled
+                    // licenses (ours + components), selectable.
+                    ScrollView {
+                        Text(verbatim: text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minWidth: 560, idealWidth: 640,
+                           minHeight: 420, idealHeight: 520)
+                } else if hasLoaded {
+                    // HONEST FAILURE: the resource is missing or unreadable.
+                    Text("The license text could not be loaded "
+                        + "(licenses-full.txt is missing from the app "
+                        + "bundle).")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Loading…")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .task {
+            // Load exactly once, through the tested seam.
+            text = LicensesText.bundledText()
+            hasLoaded = true
         }
     }
 }
