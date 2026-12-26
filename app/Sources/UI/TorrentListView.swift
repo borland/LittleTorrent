@@ -126,7 +126,9 @@ private enum TorrentListColumns {
 /// requirement: Name | Status | Progress — `TorrentListHeaderView`, widths
 /// shared with the rows via `TorrentListColumns`), toolbar filter/sort
 /// controls bound through the 5b setters (piece 5c), a toolbar "+" add menu
-/// (decision 3), `.torrent` drag-and-drop (piece 5c), and a per-row context
+/// (decision 3), a toolbar/context-menu Properties invocation (Properties
+/// requirement — exactly-one-selected rule, `PropertiesEnablement`),
+/// `.torrent` drag-and-drop (piece 5c), and a per-row context
 /// menu (decision 4).
 /// The List iterates `viewModel.visibleRows` — the DERIVED, filtered and
 /// sorted display list (resolution 7: `rows` itself stays raw add-order
@@ -152,6 +154,10 @@ struct TorrentListView: View {
     /// Last action failure's message, shown in an alert; nil when there is
     /// nothing to show.
     @State private var actionError: String?
+    /// Opens the Properties sub-window (Properties requirement) — the
+    /// platform scene action; the target torrent is set on the holder FIRST
+    /// (see `openProperties(for:)`).
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         // Piece 5c: the List iterates the view model's derived `visibleRows`
@@ -168,6 +174,13 @@ struct TorrentListView: View {
                     // is part of it, else just this row (standard Mac
                     // context-menu semantics — see the type doc).
                     let targets = targetRows(for: row)
+                    // The Properties target (Properties requirement): the
+                    // EXACTLY-ONE rule (PropertiesEnablement) over the same
+                    // selection-aware targets — the requirement's wording is
+                    // "When one torrent is selected", so a bulk selection
+                    // disables it (the window shows ONE torrent) and an
+                    // unselected row right-click enables it (that row alone).
+                    let propertiesTarget = PropertiesEnablement.targetID(targets)
                     // Enablement binds to the TorrentRow extension's derived
                     // properties (RowPresentation.swift) — never re-derived
                     // here. They are all false while a row's state is nil.
@@ -185,6 +198,16 @@ struct TorrentListView: View {
                         perform { try await viewModel.stop(ids: targets.map(\.id)) }
                     }
                     .disabled(!targets.contains { $0.stopEnabled })
+                    // Properties (Properties requirement): grouped with the
+                    // non-destructive actions, above the Divider that
+                    // separates removal. No ellipsis — it shows a window, it
+                    // does not ask for input.
+                    Button("Properties") {
+                        if let propertiesTarget {
+                            openProperties(for: propertiesTarget)
+                        }
+                    }
+                    .disabled(propertiesTarget == nil)
                     Divider()
                     Button("Remove") {
                         perform {
@@ -263,6 +286,28 @@ struct TorrentListView: View {
                     Image(systemName: "plus")
                 }
             }
+            // Properties (Properties requirement): declared LAST, so it
+            // renders at the rightmost end of the automatic trailing block
+            // (declaration order = visual order — the same rule the filter
+            // textbox's comment above records). CROWDING NOTE: the trailing
+            // block now packs 5 items against the 480 pt minWidth — at the
+            // minimum width macOS may collapse items into its own ⋯
+            // overflow (the platform's behavior, pre-existing-adjacent; the
+            // columns-headers requirement recorded the same observation at
+            // 4 items). Enabled only when exactly ONE torrent is selected
+            // (PropertiesEnablement — the requirement's wording), applied to
+            // the VISIBLE selection so the button never addresses a
+            // filter-hidden torrent.
+            ToolbarItem {
+                Button {
+                    if let target = toolbarPropertiesTarget {
+                        openProperties(for: target)
+                    }
+                } label: {
+                    Label("Properties", systemImage: "info.circle")
+                }
+                .disabled(toolbarPropertiesTarget == nil)
+            }
         }
         .sheet(isPresented: $showsMagnetSheet) {
             MagnetLinkSheet { link in
@@ -329,6 +374,29 @@ struct TorrentListView: View {
     private func targetRows(for row: TorrentRow) -> [TorrentRow] {
         guard viewModel.selection.contains(row.id) else { return [row] }
         return viewModel.visibleRows.filter { viewModel.selection.contains($0.id) }
+    }
+
+    // MARK: Properties invocation (Properties requirement)
+
+    /// The toolbar's Properties target: the EXACTLY-ONE rule
+    /// (PropertiesEnablement) applied to the VISIBLE selection — the same
+    /// "never address a filter-hidden torrent" discipline `targetRows(for:)`
+    /// documents for the context menu. nil (button disabled) for 0 or 2+
+    /// visible selected torrents.
+    private var toolbarPropertiesTarget: TorrentID? {
+        PropertiesEnablement.targetID(
+            viewModel.visibleRows.filter { viewModel.selection.contains($0.id) })
+    }
+
+    /// Opens (or re-fronts) the Properties sub-window for `id`: sets the
+    /// process-wide target FIRST — the window's content follows it, and a
+    /// re-invocation for the same torrent re-fronts the open window instead
+    /// of duplicating it — then asks SwiftUI to open the scene. The window
+    /// mechanics (single Window scene, why) are documented in
+    /// TorrentPropertiesView.swift's header.
+    private func openProperties(for id: TorrentID) {
+        AppSessionHolder.shared.setPropertiesTarget(id)
+        openWindow(id: TorrentPropertiesScene.id)
     }
 
     // MARK: Filter/sort control bindings (piece 5c)

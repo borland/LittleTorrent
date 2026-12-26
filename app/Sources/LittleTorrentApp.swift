@@ -14,7 +14,9 @@ import Foundation
 // the process-wide owner of the composition root's bootstrapped state
 // (engine session + view model). Closing the main window keeps the app
 // alive with its downloads running; reopening re-shows the existing state.
-// See AppSessionHolder.swift / TorrentListView.swift.
+// See AppSessionHolder.swift / TorrentListView.swift. The Properties
+// requirement (2026-12-26) adds a second scene — a single Properties
+// sub-window (see the scene's comment and TorrentPropertiesView.swift).
 @main
 struct LittleTorrentApp: App {
     // Piece 4c: the scripting Apple-event registration trigger. The
@@ -36,6 +38,23 @@ struct LittleTorrentApp: App {
     var body: some Scene {
         WindowGroup {
             TorrentListContainerView()
+        }
+        // Properties sub-window (Properties requirement, 2026-12-26): a
+        // SINGLE window whose content follows the torrent whose properties
+        // was last invoked (AppSessionHolder.propertiesTargetID — the list
+        // view sets it, then openWindow re-fronts/opens this scene). WHY a
+        // single Window and not one window per torrent: the data-driven
+        // WindowGroup(id:for:) scene is NOT in this SDK's SwiftUI surface —
+        // verified against the macOS 27.2 swiftinterface, WindowGroup and
+        // Window expose only id:/content: initializers (no data-parameterized
+        // one; openWindow(id:value:) survives with no receiving scene). The
+        // full window-mechanics decision is documented in
+        // TorrentPropertiesView.swift's header. Closing this window never
+        // quits the app (req-1's app-alive semantics live in
+        // AppSessionHolder — untouched), and the MAIN window's behavior is
+        // unchanged (its WindowGroup scene above is untouched).
+        Window("Properties", id: TorrentPropertiesScene.id) {
+            TorrentPropertiesWindowView()
         }
         // Piece 5d: the standard Settings scene (⌘,) — the preferences
         // window. It binds to the process-wide single instance

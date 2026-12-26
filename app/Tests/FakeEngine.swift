@@ -21,6 +21,12 @@ enum FakeEngineError: Error {
     case addRejected
     case removeRejected
     case statusThrew
+    /// files()' throw switch — the Properties requirement's no-metadata /
+    /// query-failure case (the real bridge returns nil and the engine
+    /// throws; TorrentPropertiesModel publishes nil files).
+    case filesThrew
+    /// pieceStatus()' throw switch — same shape as filesThrew.
+    case pieceStatusThrew
 }
 
 // MARK: - Status factory
@@ -63,7 +69,10 @@ func makeFakeStatus(
 /// A `Torrent` double: a configurable status snapshot, a status-throw
 /// switch, and a recorded call log (the ORDER of pause/setAutoManage calls
 /// is what `testStopOrdersSetAutoManageBeforePause` proves — the D1
-/// ordering, 2i/3c). Everything the app layer never calls is an inert stub.
+/// ordering, 2i/3c). The Properties requirement (2026-12-26) added
+/// configurable files()/pieceStatus() values + throw switches + call
+/// counts (TorrentPropertiesModel's per-pass queries). Everything the app
+/// layer never calls is an inert stub.
 final class FakeTorrent: Torrent, @unchecked Sendable {
     let id: TorrentID
 
@@ -143,18 +152,99 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         return blob
     }
 
+    // files() and pieceStatus() are NO LONGER inert: the Properties
+    // sub-window's model (TorrentPropertiesModel) calls both on every
+    // refresh pass. Configurable values + throw switches (the no-metadata
+    // case: the real bridge returns nil and the engine throws) + call
+    // counts (the plumbing proof). saveResumeData was the previous sole
+    // recorded exception (quit/restart persistence); these two joined it
+    // for the Properties requirement.
+    //
     // The rest of the frozen protocol: the app layer never calls these —
     // inert stubs, deliberately NOT recorded (a call here would be a view
-    // model reaching beyond its contract). saveResumeData is the ONE
-    // exception (quit/restart persistence): it is recorded above, because
-    // the quit-path snapshot must request it for every torrent.
+    // model reaching beyond its contract).
 
-    func files() async throws -> [TorrentFile] { [] }
+    private var storedFiles: [TorrentFile] = []
+    private var storedFilesError: Error?
+    private var storedFilesCallCount = 0
+    private var storedPieceStatus = TorrentPieceStatus(
+        pieceCount: 0, pieceLength: 0, havePieces: [])
+    private var storedPieceStatusError: Error?
+    private var storedPieceStatusCallCount = 0
+
+    /// The file list `files()` returns (default: empty — the inert-stub
+    /// behavior the pre-Properties tests relied on).
+    func setFiles(_ files: [TorrentFile]) {
+        lock.lock(); storedFiles = files; lock.unlock()
+    }
+
+    /// Makes `files()` throw (the no-metadata / query-failure case; nil
+    /// clears the switch).
+    func setFilesError(_ error: Error?) {
+        lock.lock(); storedFilesError = error; lock.unlock()
+    }
+
+    /// How many times `files()` was called — the Properties model's
+    /// per-pass plumbing proof.
+    var filesCallCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return storedFilesCallCount
+    }
+
+    /// The piece status `pieceStatus()` returns (default: the empty, inert
+    /// stub value).
+    func setPieceStatus(_ status: TorrentPieceStatus) {
+        lock.lock(); storedPieceStatus = status; lock.unlock()
+    }
+
+    /// Makes `pieceStatus()` throw (nil clears the switch).
+    func setPieceStatusError(_ error: Error?) {
+        lock.lock(); storedPieceStatusError = error; lock.unlock()
+    }
+
+    /// How many times `pieceStatus()` was called.
+    var pieceStatusCallCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return storedPieceStatusCallCount
+    }
+
+    // The lock sections below live in SYNCHRONOUS helpers (the record()
+    // idiom this file already uses): NSLock's lock/unlock are annotated
+    // unavailable-from-async in current SDKs, and the file's pre-existing
+    // async methods (status(), saveResumeData(), the protocol members)
+    // carry that warning — the new methods deliberately do NOT add to it.
+
+    /// Synchronous snapshot seam for files(): counts the call and copies
+    /// out the value + error switch under the lock.
+    private func takeFilesSnapshot() -> (files: [TorrentFile], error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        storedFilesCallCount += 1
+        return (storedFiles, storedFilesError)
+    }
+
+    /// Synchronous snapshot seam for pieceStatus() (same shape as above).
+    private func takePieceStatusSnapshot() -> (status: TorrentPieceStatus, error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        storedPieceStatusCallCount += 1
+        return (storedPieceStatus, storedPieceStatusError)
+    }
+
+    func files() async throws -> [TorrentFile] {
+        let snapshot = takeFilesSnapshot()
+        if let error = snapshot.error { throw error }
+        return snapshot.files
+    }
+
+    func pieceStatus() async throws -> TorrentPieceStatus {
+        let snapshot = takePieceStatusSnapshot()
+        if let error = snapshot.error { throw error }
+        return snapshot.status
+    }
+
     func filePriorities() async throws -> [FilePriority] { [] }
     func setFileSelection(indices: [Int], enabled: Bool) async throws {}
-    func pieceStatus() async throws -> TorrentPieceStatus {
-        TorrentPieceStatus(pieceCount: 0, pieceLength: 0, havePieces: [])
-    }
     func peers() async throws -> [TorrentPeer] { [] }
     func trackers() async throws -> [TorrentTracker] { [] }
     func setDownloadLimit(bytesPerSecond: Int?) async throws {}

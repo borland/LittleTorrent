@@ -47,6 +47,36 @@ final class AppSessionHolder: ObservableObject {
     /// list. Never a crash.
     @Published private(set) var startupError: String?
 
+    /// The torrent whose properties the Properties sub-window shows
+    /// (Properties requirement), or nil when no properties has been invoked
+    /// yet — including after a relaunch that restored the window (the
+    /// target is deliberately NOT persisted: a restored window shows the
+    /// honest "No torrent selected" state instead of guessing). The window's
+    /// content FOLLOWS this: invoking Properties again switches it (the
+    /// single-window mechanism and its SDK evidence are documented in
+    /// TorrentPropertiesView.swift's header). Set by the list view's
+    /// Properties actions immediately before openWindow.
+    @Published private(set) var propertiesTargetID: TorrentID?
+
+    /// Sets the Properties sub-window's target torrent. The list view calls
+    /// this right before `openWindow(id:)` — target first, then open (the
+    /// window reads the published target when it (re)renders).
+    func setPropertiesTarget(_ id: TorrentID) {
+        propertiesTargetID = id
+    }
+
+    /// The engine-side handle for `id` — the Properties sub-window's ONLY
+    /// path to per-torrent data (frozen protocol only; boundary discipline:
+    /// no concrete engine, no bridge). nil when the session is not up yet
+    /// (bootstrap incomplete — a restored window on a cold launch) or the
+    /// id is unknown (removed / never added); the properties model treats
+    /// both as `.absent` and keeps polling (self-healing — see
+    /// TorrentPropertiesModel's refresh contract).
+    func torrent(id: TorrentID) async -> (any Torrent)? {
+        guard let environment else { return nil }
+        return await environment.engine.torrent(id: id)
+    }
+
     /// The composition root factory. Injected for tests (a FakeEngine over
     /// a temp resume directory); production uses the real one.
     private let environmentFactory: @MainActor () throws -> AppEnvironment
