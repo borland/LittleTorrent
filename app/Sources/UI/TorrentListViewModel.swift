@@ -77,6 +77,14 @@
 //    proven semantics hold). The nil-state rule (F4): a nil state matches
 //    ONLY `.all` — a just-added row vanishes from every non-All filter
 //    until the first refresh; documented behavior, not a bug.
+//
+// The quit/restart persistence requirement (improvements.md 2026-12-26)
+// adds the LIBRARY mirror: an optional injected `TorrentLibraryStore`
+// (nil = persistence off, pure tests). Every add/remove/start/stop/pause
+// mutation is mirrored to the store (see the hooks at each method and
+// `restoreLibrary()`/`persistTorrentStates()` — the restore and quit-path
+// snapshot sides). The store itself, its format, and its durability story
+// live in TorrentLibrary.swift.
 
 import Combine
 import Foundation
@@ -175,16 +183,25 @@ final class TorrentListViewModel: ObservableObject {
     /// Optional — nil in pure tests (XCTest builds without a store).
     private let preferencesStore: PreferencesStore?
 
+    /// The persisted torrent library (quit/restart persistence requirement):
+    /// every add/remove/state mutation is mirrored here, and `restoreLibrary()`
+    /// re-adds the persisted list at launch. Optional — nil disables all
+    /// library persistence (pure tests, and any caller that predates the
+    /// feature); every hook below is a no-op on nil.
+    private let libraryStore: TorrentLibraryStore?
+
     init(
         engine: any TorrentEngine,
         savePathProvider: @escaping @MainActor () -> URL,
         preferences: AppPreferences = AppPreferences(),
-        preferencesStore: PreferencesStore? = nil
+        preferencesStore: PreferencesStore? = nil,
+        libraryStore: TorrentLibraryStore? = nil
     ) {
         self.engine = engine
         self.savePathProvider = savePathProvider
         self.persistedPreferences = preferences
         self.preferencesStore = preferencesStore
+        self.libraryStore = libraryStore
         self.nameFilter = preferences.nameFilter
         self.statusFilter = preferences.statusFilter
         self.rowSort = preferences.rowSort
@@ -226,10 +243,18 @@ final class TorrentListViewModel: ObservableObject {
     ///   row is created (the row is appended only after the engine accepts).
     @discardableResult
     func add(torrentData: Data, savePath: URL? = nil) async throws -> TorrentID {
-        let id = try await engine.addTorrent(
-            data: torrentData,
-            options: TorrentAddOptions(savePath: savePath ?? savePathProvider()))
+        let options = TorrentAddOptions(savePath: savePath ?? savePathProvider())
+        let id = try await engine.addTorrent(data: torrentData, options: options)
         appendRow(id: id)
+        // Library persistence: the record is written ONLY after the engine
+        // accepted the add (same rule as the row — a failed add persists
+        // nothing), with the add-time state: not paused, auto-managed (the
+        // defaults a fresh add carries). Later state changes update the
+        // record via the start/stop/pause hooks and the quit-path snapshot.
+        libraryStore?.upsert(TorrentLibraryRecord(
+            id: id, source: .torrentFile(torrentData),
+            savePath: options.savePath, name: "",
+            paused: false, autoManaged: true))
         return id
     }
 
@@ -244,10 +269,15 @@ final class TorrentListViewModel: ObservableObject {
     /// - Throws: if the link is invalid or the add fails — NO row is created.
     @discardableResult
     func addMagnet(link: String, savePath: URL? = nil) async throws -> TorrentID {
-        let id = try await engine.addMagnet(
-            link: link,
-            options: TorrentAddOptions(savePath: savePath ?? savePathProvider()))
+        let options = TorrentAddOptions(savePath: savePath ?? savePathProvider())
+        let id = try await engine.addMagnet(link: link, options: options)
         appendRow(id: id)
+        // Library persistence: same rule as `add` — the magnet link is the
+        // durable re-add input, written only after the engine accepted.
+        libraryStore?.upsert(TorrentLibraryRecord(
+            id: id, source: .magnet(link),
+            savePath: options.savePath, name: "",
+            paused: false, autoManaged: true))
         return id
     }
 
@@ -268,6 +298,11 @@ final class TorrentListViewModel: ObservableObject {
         rows.removeAll { $0.id == id }
         // A removed torrent cannot stay selected (improvement 2).
         selection.remove(id)
+        // Library persistence: the record AND the engine's resume blob go
+        // together — the list is the authority, so a removed torrent must
+        // not come back on the next launch (TorrentLibraryStore.remove's
+        // doc). Same rule as the row: only after the engine confirmed.
+        libraryStore?.remove(id: id)
     }
 
     // MARK: Bulk actions (improvement 2)
@@ -383,6 +418,10 @@ final class TorrentListViewModel: ObservableObject {
             throw TorrentListError.unknownTorrent(id)
         }
         try await torrent.resume()
+        // Library persistence: the user's start intent is mirrored the
+        // moment it lands, so an unclean exit before the next quit-path
+        // snapshot still restores the torrent as running.
+        updateLibraryRecord(id: id) { $0.paused = false }
     }
 
     /// Stops a torrent: `setAutoManage(false)` THEN `pause()` — in that
@@ -406,6 +445,12 @@ final class TorrentListViewModel: ObservableObject {
         }
         try await torrent.setAutoManage(false)
         try await torrent.pause()
+        // Library persistence: the hard-stop intent (paused AND out of the
+        // queue manager's hands) is mirrored immediately — see start(id:).
+        updateLibraryRecord(id: id) {
+            $0.paused = true
+            $0.autoManaged = false
+        }
     }
 
     /// Pauses a torrent: the BARE engine `pause()`, with NO
@@ -424,6 +469,178 @@ final class TorrentListViewModel: ObservableObject {
             throw TorrentListError.unknownTorrent(id)
         }
         try await torrent.pause()
+        // Library persistence: the soft pause is mirrored; autoManaged is
+        // deliberately NOT touched (a bare pause leaves the torrent
+        // auto-managed — the 2i/3c soft/hard distinction).
+        updateLibraryRecord(id: id) { $0.paused = true }
+    }
+
+    // MARK: Library persistence (quit/restart requirement)
+
+    /// Applies a mutation to the persisted record for `id`, if the library
+    /// store exists and knows the id. A record that is not there (a torrent
+    /// added by a store-less session, or one whose write failed) is NOT
+    /// created — these hooks only ever UPDATE, so a missing record stays
+    /// missing rather than being resurrected with half-true fields.
+    private func updateLibraryRecord(
+        id: TorrentID, _ mutate: (inout TorrentLibraryRecord) -> Void
+    ) {
+        guard let store = libraryStore else { return }
+        var records = store.load()
+        guard let index = records.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&records[index])
+        store.save(records)
+    }
+
+    /// Re-adds the persisted library at launch — the quit/restart
+    /// requirement's restore side. Called by the composition root
+    /// (AppSessionHolder.bootstrap) after the view model is attached, and
+    /// ONLY on the GUI path (the holder guards it off the test path, the
+    /// same discipline PreferencesHolder applies: a hosted test run must
+    /// never re-add the user's REAL library).
+    ///
+    /// Per record:
+    ///  - the add source is re-submitted (`.torrent` bytes or the magnet
+    ///    link) with the record's savePath, the persisted `paused` flag,
+    ///    and the engine's auto-persisted resume blob (when one exists —
+    ///    a fresh add or an unclean exit may not have one);
+    ///  - a re-add that FAILS is retried once WITHOUT the resume blob (a
+    ///    stale/corrupt blob must not cost the user the torrent — the
+    ///    engine's read_resume_data rejects what it cannot use); a record
+    ///    that fails both ways is skipped this launch and KEPT (a silently
+    ///    dropped record would lose the torrent permanently; the stderr
+    ///    line names it);
+    ///  - after a successful add: the row is appended; `autoManaged == false`
+    ///    (a hard Stop) is re-applied via setAutoManage(false); and
+    ///    `paused == false` is ENFORCED via resume() — the bridge ORs the
+    ///    paused flag from the resume blob on re-add and never clears it,
+    ///    so a blob claiming "paused" would otherwise override a record
+    ///    that says "running" (the crash-inconsistency case).
+    ///
+    /// - Returns: the number of records re-added.
+    @discardableResult
+    func restoreLibrary() async -> Int {
+        guard let store = libraryStore else { return 0 }
+        var restored = 0
+        for record in store.load() {
+            let blob = store.readResumeBlob(id: record.id)
+            let options = TorrentAddOptions(
+                savePath: record.savePath,
+                paused: record.paused,
+                resumeData: blob)
+            var addedID: TorrentID?
+            switch record.source {
+            case .torrentFile(let data):
+                addedID = try? await engine.addTorrent(data: data, options: options)
+                if addedID == nil {
+                    // Retry without the blob: the metadata itself is the
+                    // reliable identity source.
+                    var plain = options
+                    plain.resumeData = nil
+                    addedID = try? await engine.addTorrent(data: data, options: plain)
+                }
+            case .magnet(let link):
+                addedID = try? await engine.addMagnet(link: link, options: options)
+                if addedID == nil {
+                    var plain = options
+                    plain.resumeData = nil
+                    addedID = try? await engine.addMagnet(link: link, options: plain)
+                }
+            }
+            guard let id = addedID else {
+                TorrentLibraryStore.log(
+                    "record \(record.id) could not be restored (both with and "
+                    + "without resume data) — kept in the library, skipped this launch")
+                continue
+            }
+            appendRow(id: id)
+            // State re-application (see the method doc for why each step
+            // exists). Best-effort: a failed re-apply leaves the engine's
+            // own restore semantics in place rather than dropping the row.
+            if let torrent = await engine.torrent(id: id) {
+                if !record.autoManaged {
+                    try? await torrent.setAutoManage(false)
+                }
+                if !record.paused {
+                    try? await torrent.resume()
+                }
+            }
+            restored += 1
+        }
+        return restored
+    }
+
+    /// The quit-path snapshot: refreshes every record's state from the live
+    /// session, writes the library, THEN requests fresh resume blobs under
+    /// its bound (the order is load-bearing — see step 2 below).
+    /// Called by the composition root's termination hook
+    /// (AppSessionHolder.persistForTermination) — never throws. The one
+    /// stage that can be genuinely slow is the blob saves (they wait on
+    /// libtorrent alerts) — that stage is budget-bounded; the status reads
+    /// are light synchronous queries.
+    ///
+    /// Per torrent:
+    ///  - `status()` supplies name / savePath / paused (`!state.isActive`) /
+    ///    autoManaged; a torrent whose status throws (removed mid-snapshot,
+    ///    or a transient failure) keeps its previous fields — the record is
+    ///    never dropped for a status hiccup;
+    ///  - `saveResumeData()` is requested for EVERY torrent CONCURRENTLY,
+    ///    under a bounded overall budget (default 5 s): the engine's own
+    ///    per-request timeout fails a missing alert, and the bound keeps a
+    ///    non-responsive libtorrent from stalling the quit — the recorded
+    ///    pain point (Transmission's 30 s quit hang). A failed/abandoned
+    ///    save leaves the PREVIOUS blob in place (the engine writes the
+    ///    blob file only when the alert lands), so the worst case degrades
+    ///    to a stale-but-valid resume, never to a corrupt one;
+    ///  - the library file is written ONCE — after the state refresh and
+    ///    BEFORE the blob saves (one atomic write for the whole list; the
+    ///    membership/state must survive even if a blob save hangs to the
+    ///    budget and the quit proceeds without it).
+    ///
+    /// - Returns: the records as persisted (tests assert on these; the
+    ///   on-disk truth is the file they were written from).
+    @discardableResult
+    func persistTorrentStates(
+        resumeSaveBudget: TimeInterval = 5
+    ) async -> [TorrentLibraryRecord] {
+        guard let store = libraryStore else { return [] }
+        // 1. Refresh every record's state fields from live status.
+        var records = store.load()
+        for index in records.indices {
+            guard let torrent = await engine.torrent(id: records[index].id),
+                  let status = try? await torrent.status() else { continue }
+            records[index].name = status.name
+            records[index].savePath = status.savePath
+            records[index].paused = !status.state.isActive
+            records[index].autoManaged = status.autoManaged
+        }
+        // 2. Write the refreshed records BEFORE the blob saves: the list
+        //    membership/state must survive even if a blob save hangs to the
+        //    budget and the quit proceeds without it.
+        store.save(records)
+        // 3. Request fresh resume blobs concurrently under the bound.
+        //    Each child polls its own completion flag against a shared
+        //    deadline (the pattern SelfTest.waitForMainActorFlag uses, in
+        //    async form): the engine call itself may outlive the budget —
+        //    its continuation is failed by the engine's own registry
+        //    timeout — but the QUIT does not wait for it.
+        await withTaskGroup(of: Void.self) { group in
+            let deadline = Date().addingTimeInterval(resumeSaveBudget)
+            for record in records {
+                guard let torrent = await engine.torrent(id: record.id) else { continue }
+                group.addTask {
+                    let done = CompletionFlag()
+                    Task {
+                        _ = try? await torrent.saveResumeData()
+                        done.value = true
+                    }
+                    while !done.value && Date() < deadline {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
+            }
+        }
+        return records
     }
 
     // MARK: Polling (piece 3c)
@@ -491,5 +708,20 @@ final class TorrentListViewModel: ObservableObject {
             let alive = Set(updated.map(\.id))
             selection = selection.intersection(alive)
         }
+    }
+}
+
+/// A lock-guarded one-shot flag: the bounded-wait primitive
+/// `persistTorrentStates` uses to poll a saveResumeData completion against
+/// its deadline. Same pattern as SelfTest's SyncFlag (lock-guarded,
+/// `@unchecked Sendable`), defined here because the quit path must not drag
+/// in the harness's machinery.
+final class CompletionFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
     }
 }

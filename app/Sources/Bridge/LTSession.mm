@@ -469,10 +469,22 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     }
     // torrent_handle::save_resume_data() is an async_call (torrent_handle.cpp
     // @ f842b09): the blob arrives later as a save_resume_data_alert through
-    // -popAlerts, never as a return value. The default flag set is an
-    // unconditional save (no only_if_modified condition), so a request always
+    // -popAlerts, never as a return value. The flag set passed is
+    // unconditional (no only_if_modified condition), so a request always
     // produces exactly one alert — success or failure.
-    h.save_resume_data();
+    //
+    // save_info_dict embeds the info dict whenever the torrent HAS metadata
+    // (torrent.cpp write_resume_data: `valid_metadata() && (flags &
+    // torrent_handle::save_info_dict)` -> ret.ti = m_torrent_file; the flag is
+    // inert otherwise). It is load-bearing for the quit/restart path: a
+    // magnet-added torrent is re-added from its blob alone (-addMagnet ignores
+    // the URI when resumeData is present), and without an embedded info dict
+    // the re-add has an info-hash but NO metadata — the saved have_pieces has
+    // no piece count to anchor to, so progress restores as 0% and each
+    // subsequent save writes an even emptier blob. With the info dict embedded
+    // the blob is self-contained: read_resume_data rebuilds the torrent_info
+    // and the piece map applies offline.
+    h.save_resume_data(lt::torrent_handle::save_info_dict);
     return YES;
 }
 
@@ -504,6 +516,70 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
             fprintf(stderr, "LTSession: addMagnet resume data invalid: %s\n",
                     ec.message().c_str());
             return nil;
+        }
+        // Layer the magnet link UNDER the blob — the same documented pattern
+        // -addTorrentFile uses to layer the .torrent metadata (p.ti =
+        // fileParams.ti). The blob is authoritative for identity and progress;
+        // the link only fills what the blob did NOT carry:
+        //   - info-hashes/name: a blob saved before metadata arrived has no
+        //     info dict; the link's xt/dn keep the torrent joinable and
+        //     named (read_resume_data always emits "info-hash", so the
+        //     has_v1/has_v2 guards are defensive, not the live path);
+        //   - trackers + tiers / web seeds: the blob carries the trackers the
+        //     session learned (m_trackers), but a link's tr=/ws= entries are
+        //     the user's original announce list — merged in, deduped, with
+        //     tracker_tiers kept index-paired to trackers (parse_magnet_uri
+        //     resizes tiers to match trackers; appended pairs stay paired).
+        // Without this the URI would be silently dropped, and a metadata-less
+        // blob restore would have no trackers and no name to fetch metadata
+        // under. An unparseable link is logged and ignored — the blob alone
+        // is still a valid add.
+        if (uri.UTF8String != nullptr) {
+            lt::error_code mec;
+            lt::add_torrent_params link =
+                lt::parse_magnet_uri(std::string(uri.UTF8String), mec);
+            if (mec) {
+                fprintf(stderr,
+                        "LTSession: addMagnet: link unparseable alongside blob "
+                        "(%s); restoring from blob alone\n",
+                        mec.message().c_str());
+            } else {
+                if (!p.info_hashes.has_v1() && link.info_hashes.has_v1()) {
+                    p.info_hashes.v1 = link.info_hashes.v1;
+                }
+                if (!p.info_hashes.has_v2() && link.info_hashes.has_v2()) {
+                    p.info_hashes.v2 = link.info_hashes.v2;
+                }
+                if (p.name.empty()) {
+                    p.name = link.name;
+                }
+                for (std::size_t i = 0; i < link.trackers.size(); ++i) {
+                    bool duplicate = false;
+                    for (auto const& existing : p.trackers) {
+                        if (existing == link.trackers[i]) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate) {
+                        p.trackers.push_back(link.trackers[i]);
+                        p.tracker_tiers.push_back(
+                            i < link.tracker_tiers.size() ? link.tracker_tiers[i] : 0);
+                    }
+                }
+                for (auto const& seed : link.url_seeds) {
+                    bool duplicate = false;
+                    for (auto const& existing : p.url_seeds) {
+                        if (existing == seed) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate) {
+                        p.url_seeds.push_back(seed);
+                    }
+                }
+            }
         }
     } else {
         const char* uriUtf8 = uri.UTF8String;

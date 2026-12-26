@@ -110,9 +110,38 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     func resume() async throws { record("resume") }
     func setAutoManage(_ enabled: Bool) async throws { record("setAutoManage(\(enabled))") }
 
+    // The resume-data save is RECORDED (quit/restart persistence
+    // requirement): persistTorrentStates must request it for every torrent,
+    // and the tests assert the call happened. The returned blob is
+    // configurable (default empty) so restore-side tests can seed one.
+    private var storedResumeBlob = Data()
+    private var storedResumeBlobError: Error?
+
+    /// The blob `saveResumeData()` returns (default: empty).
+    func setResumeBlob(_ data: Data) {
+        lock.lock(); storedResumeBlob = data; lock.unlock()
+    }
+
+    /// Makes `saveResumeData()` throw (the failed-save degradation path).
+    func setResumeBlobError(_ error: Error?) {
+        lock.lock(); storedResumeBlobError = error; lock.unlock()
+    }
+
+    func saveResumeData() async throws -> Data {
+        record("saveResumeData")
+        lock.lock()
+        let error = storedResumeBlobError
+        let blob = storedResumeBlob
+        lock.unlock()
+        if let error { throw error }
+        return blob
+    }
+
     // The rest of the frozen protocol: the app layer never calls these —
     // inert stubs, deliberately NOT recorded (a call here would be a view
-    // model reaching beyond its contract).
+    // model reaching beyond its contract). saveResumeData is the ONE
+    // exception (quit/restart persistence): it is recorded above, because
+    // the quit-path snapshot must request it for every torrent.
 
     func files() async throws -> [TorrentFile] { [] }
     func filePriorities() async throws -> [FilePriority] { [] }
@@ -128,7 +157,6 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     func uploadLimit() async throws -> Int? { nil }
     func moveQueuePosition(_ direction: QueueDirection) async throws {}
     func setQueuePosition(_ position: Int) async throws {}
-    func saveResumeData() async throws -> Data { Data() }
 }
 
 // MARK: - FakeEngine
@@ -152,9 +180,22 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     private var storedAddedData: [Data] = []
     private var storedAddedLinks: [String] = []
     private var storedAddedSavePaths: [URL] = []
+    // Quit/restart persistence recording: the add OPTIONS' paused flag and
+    // resume blob, in add order — restoreLibrary's contract is that the
+    // persisted record's state and the engine's auto-persisted blob reach
+    // the add options.
+    private var storedAddedPaused: [Bool] = []
+    private var storedAddedResumeData: [Data?] = []
+    /// When true, adds that CARRY resume data fail (the restore-side
+    /// fallback test: a stale/corrupt blob must not cost the torrent —
+    /// restoreLibrary retries once without it). Adds without a blob
+    /// succeed, so the fallback is observable.
+    private var storedFailAddsCarryingResumeData = false
     private var storedRemovals: [(TorrentID, Bool)] = []
     private var storedStartCount = 0
     private var storedStopCount = 0
+    // The quit-path session-state save (AppSessionHolder.persistForTermination).
+    private var storedSaveSessionStateCount = 0
 
     // MARK: Lifecycle recording (improvement 1)
 
@@ -223,6 +264,33 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         return storedRemovals
     }
 
+    /// The `options.paused` values the session received via
+    /// `addTorrent`/`addMagnet`, in order (quit/restart persistence).
+    var addedPaused: [Bool] {
+        lock.lock(); defer { lock.unlock() }
+        return storedAddedPaused
+    }
+
+    /// The `options.resumeData` values the session received via
+    /// `addTorrent`/`addMagnet`, in order (nil = no blob passed).
+    var addedResumeData: [Data?] {
+        lock.lock(); defer { lock.unlock() }
+        return storedAddedResumeData
+    }
+
+    /// How many times `saveSessionState()` was called — the quit-path
+    /// session-state save (AppSessionHolder.persistForTermination).
+    var saveSessionStateCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return storedSaveSessionStateCount
+    }
+
+    /// Makes adds that CARRY resume data fail (the restore-fallback test
+    /// control; see the stored field's doc).
+    func setFailAddsCarryingResumeData(_ fail: Bool) {
+        lock.lock(); storedFailAddsCarryingResumeData = fail; lock.unlock()
+    }
+
     // MARK: TorrentEngine protocol
 
     func start(settings: SessionSettings) async throws {
@@ -236,10 +304,24 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     func addTorrent(data: Data, options: TorrentAddOptions) async throws -> TorrentID {
         lock.lock()
         if let error = storedAddError { lock.unlock(); throw error }
+        if storedFailAddsCarryingResumeData && options.resumeData != nil {
+            // The ATTEMPT is recorded before the throw — the restore-
+            // fallback test asserts on the attempt sequence (blob-carrying
+            // attempt first, blob-less retry second), including the failed
+            // one. No torrent is created for a failed add.
+            storedAddedData.append(data)
+            storedAddedSavePaths.append(options.savePath)
+            storedAddedPaused.append(options.paused)
+            storedAddedResumeData.append(options.resumeData)
+            lock.unlock()
+            throw FakeEngineError.addRejected
+        }
         addCounter += 1
         let id = "fake-\(addCounter)"
         storedAddedData.append(data)
         storedAddedSavePaths.append(options.savePath)
+        storedAddedPaused.append(options.paused)
+        storedAddedResumeData.append(options.resumeData)
         storedTorrents[id] = FakeTorrent(
             id: id, status: makeFakeStatus(name: "", progress: 0.0, state: .queued))
         lock.unlock()
@@ -249,10 +331,21 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     func addMagnet(link: String, options: TorrentAddOptions) async throws -> TorrentID {
         lock.lock()
         if let error = storedAddError { lock.unlock(); throw error }
+        if storedFailAddsCarryingResumeData && options.resumeData != nil {
+            // Same attempt-recording rule as addTorrent above.
+            storedAddedLinks.append(link)
+            storedAddedSavePaths.append(options.savePath)
+            storedAddedPaused.append(options.paused)
+            storedAddedResumeData.append(options.resumeData)
+            lock.unlock()
+            throw FakeEngineError.addRejected
+        }
         addCounter += 1
         let id = "fake-\(addCounter)"
         storedAddedLinks.append(link)
         storedAddedSavePaths.append(options.savePath)
+        storedAddedPaused.append(options.paused)
+        storedAddedResumeData.append(options.resumeData)
         storedTorrents[id] = FakeTorrent(
             id: id, status: makeFakeStatus(name: "", progress: 0.0, state: .queued))
         lock.unlock()
@@ -283,5 +376,7 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     func setGlobalUploadLimit(bytesPerSecond: Int?) async {}
     func globalDownloadLimit() async -> Int? { nil }
     func globalUploadLimit() async -> Int? { nil }
-    func saveSessionState() async throws {}
+    func saveSessionState() async throws {
+        lock.lock(); storedSaveSessionStateCount += 1; lock.unlock()
+    }
 }

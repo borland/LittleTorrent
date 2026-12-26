@@ -52,6 +52,7 @@ enum SelfTest {
         "scripting": scriptingScenario,
         "scriptingeA": scriptingeAScenario,
         "savepath": savepathScenario,
+        "library": libraryScenario,
     ]
 
     // New scenarios do NOT go in this file. Put each new scenario in the

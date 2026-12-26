@@ -309,8 +309,10 @@ final class ScriptingAEDispatchHeal: NSObject {
 /// heal beside it (improvement req 3 — the registration it fires must
 /// survive fall-through Apple events) and the standard-suite handlers
 /// beside those (improvement req 4 — ScriptingStandardAEHandler.swift).
-/// Owned by the App struct through @NSApplicationDelegateAdaptor, so its
-/// lifetime matches the app's.
+/// It also carries the QUIT path (quit/restart persistence requirement —
+/// `applicationShouldTerminate` below): the library/session-state persist
+/// before the app exits. Owned by the App struct through
+/// @NSApplicationDelegateAdaptor, so its lifetime matches the app's.
 ///
 /// GUI path only: the LT_SELFTEST dispatch in LittleTorrentApp.init exits
 /// the process during init (SelfTest.run returns Never), before launch
@@ -330,5 +332,57 @@ final class ScriptingAppDelegate: NSObject, NSApplicationDelegate {
         // AEInstallEventHandler, beside the two NSAppleEventManager-layer
         // registrations above. See ScriptingStandardAEHandler.swift.
         ScriptingStandardAEHandler.install()
+    }
+
+    /// The quit path (quit/restart persistence requirement): persists the
+    /// torrent library + session state BEFORE the app exits, so the next
+    /// launch restores the list and each torrent's state. This is the app's
+    /// REAL termination path — ⌘Q, the menu's Quit, and the Apple-event
+    /// `quit` command all funnel through NSApplication's terminate flow
+    /// into this method (verified interactively via `osascript -e 'quit
+    /// app ...'`).
+    ///
+    /// Mechanics: returning `.terminateLater` tells NSApplication to wait;
+    /// the persistence Task (bounded by construction — see
+    /// AppSessionHolder.persistForTermination and
+    /// TorrentListViewModel.persistTorrentStates' resume-save budget) runs
+    /// on the main actor, then `reply(toApplicationShouldTerminate: true)`
+    /// releases the terminate flow. The no-daemon decision's "gone the
+    /// instant you quit" still holds: the reply is the exit gate, and the
+    /// work before it is bounded (library write + concurrent resume-blob
+    /// saves under a 5 s budget + the synchronous session-state write).
+    ///
+    /// With no bootstrapped view model (bootstrap never ran or failed)
+    /// there is nothing to persist — `.terminateNow`, the pre-feature
+    /// behavior, byte for byte.
+    ///
+    /// 🔴 TEST-PATH GUARD (the PreferencesHolder F12 discipline): the guard
+    /// is `PreferencesHolder.isTestPath` — the THREE-signal detection (it
+    /// subsumes the LT_SELFTEST check applicationDidFinishLaunching uses,
+    /// and adds the two XCTest-hosted signals). A hosted XCTest run launches
+    /// the REAL app; if its termination took the persist path, the test
+    /// process would write the user's REAL persistence home (library.json +
+    /// session-state.dat in the real resume directory) — exactly what F12
+    /// forbids (the real domain stays byte-identical across test runs; the
+    /// resume directory is this feature's analogue). On ANY test path the
+    /// quit is immediate — the pre-feature behavior. The bootstrap's
+    /// restore-side guard uses the same detection; this is its quit-side
+    /// counterpart (regression-pinned by
+    /// `testApplicationShouldTerminateIsTerminateNowOnAnyTestPath`).
+    func applicationShouldTerminate(
+        _ sender: NSApplication
+    ) -> NSApplication.TerminateReply {
+        guard !PreferencesHolder.isTestPath else {
+            return .terminateNow
+        }
+        let holder = AppSessionHolder.shared
+        guard holder.viewModel != nil else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            await holder.persistForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

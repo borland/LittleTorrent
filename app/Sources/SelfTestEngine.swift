@@ -792,6 +792,17 @@ extension SelfTest {
         // the torrent has non-default file priorities — which this scenario
         // seeds by deselecting file 0 before the request.
         let priorityKeyFragment = "file_priority"
+        // The embedded-metadata pin (bridge fix, quit/restart piece):
+        // -saveResumeData passes torrent_handle::save_info_dict, so a blob
+        // saved from a torrent that HAS metadata carries the info dict —
+        // bencode `4:info` immediately followed by the dict's `d`, i.e. the
+        // fragment "4:infod". This is what makes a magnet restore
+        // self-contained: the re-add gets a piece count to anchor the saved
+        // have_pieces to, instead of an info-hash with no metadata (which
+        // restores as 0% progress). The fixture has metadata from add, so
+        // the fragment is deterministic offline; without the flag it is
+        // absent, which is the regression this pin catches.
+        let infoDictFragment = "4:infod"
 
         guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
             report(scenario, "fixture-dir", passed: false,
@@ -886,12 +897,14 @@ extension SelfTest {
                     let text = String(decoding: blob, as: UTF8.self)
                     let hasName = text.contains(nameFragment)
                     let hasPriority = text.contains(priorityKeyFragment)
-                    let blobOK = !blob.isEmpty && hasName && hasPriority
+                    let hasInfoDict = text.contains(infoDictFragment)
+                    let blobOK = !blob.isEmpty && hasName && hasPriority && hasInfoDict
                     let waitText = seconds(waited) + "+" + seconds(waited2)
                     report(scenario, "blob-nonempty", passed: blobOK,
                            detail: "id=\(torrentID) bytes=\(blob.count) "
                                  + "nameFragment(\(nameFragment))=\(hasName) "
                                  + "priorityFragment(\(priorityKeyFragment))=\(hasPriority) "
+                                 + "infoDictFragment(\(infoDictFragment))=\(hasInfoDict) "
                                  + "waitedS=\(waitText)")
                     ok = ok && blobOK
                 } catch {

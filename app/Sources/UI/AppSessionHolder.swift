@@ -62,6 +62,13 @@ final class AppSessionHolder: ObservableObject {
     /// window ran its own bootstrap).
     private var bootstrapTask: Task<Void, Never>?
 
+    /// The bootstrapped environment, retained for the process lifetime —
+    /// the quit/restart persistence requirement's termination hook
+    /// (`persistForTermination`) needs the session's engine (for
+    /// `saveSessionState()`) after bootstrap completes. Nil until bootstrap
+    /// succeeds; the hook is a no-op on nil (nothing to persist).
+    private var environment: AppEnvironment?
+
     init(
         environmentFactory: @escaping @MainActor () throws -> AppEnvironment = {
             try AppEnvironment()
@@ -155,9 +162,33 @@ final class AppSessionHolder: ObservableObject {
                         ?? AppPreferences.defaultSaveLocation.resolvedDefaultSavePath()
                 },
                 preferences: loaded,
-                preferencesStore: holder?.store)
+                preferencesStore: holder?.store,
+                // Quit/restart persistence: the library lives in the
+                // engine's resume directory (one persistence home — see
+                // TorrentLibrary.swift). Every add/remove/state mutation is
+                // mirrored here from now on.
+                libraryStore: TorrentLibraryStore(directory: environment.resumeDirectory))
             await model.attach()
             model.startPolling()
+            // Quit/restart persistence, restore side: re-add the persisted
+            // library so the list (and each torrent's state) survives the
+            // restart. 🔴 GUARDED OFF THE TEST PATH (the PreferencesHolder
+            // F12 discipline): a hosted XCTest run launches the REAL app,
+            // so an unguarded bootstrap would re-add the user's REAL
+            // library into the test process. The detection is the same
+            // three-signal one PreferencesHolder.isTestPath documents
+            // (LT_SELFTEST / XCTestBundleInjectPath / XCTestCase
+            // registered). The restore LOGIC itself is unit-tested
+            // directly (TorrentListViewModel.restoreLibrary over a temp
+            // store) and integration-tested by the `library` selftest —
+            // the guard only keeps the harness out of the user's real
+            // Application Support directory.
+            if !PreferencesHolder.isTestPath {
+                await model.restoreLibrary()
+            }
+            // Retain the environment for persistForTermination (session-
+            // state save at quit). Set only after the model is fully live.
+            self.environment = environment
             viewModel = model
             scriptingInstaller(model)
         } catch {
@@ -167,6 +198,40 @@ final class AppSessionHolder: ObservableObject {
             bootstrapTask = nil
             startupError =
                 "Could not start the torrent session: \(error.localizedDescription)"
+        }
+    }
+
+    /// The quit path (quit/restart persistence requirement): persists
+    /// everything the next launch needs, then returns. Called by the app
+    /// delegate's `applicationShouldTerminate` hook (ScriptingRegistration
+    /// .swift), which replies to NSApplication when this completes — the
+    /// app is gone the instant the reply lands, per the no-daemon decision.
+    ///
+    /// Never throws and is bounded by construction:
+    ///  - the view model's `persistTorrentStates()` writes the library
+    ///    (refreshed states) and requests fresh resume blobs under its own
+    ///    budget;
+    ///  - `saveSessionState()` is the engine's synchronous session-state
+    ///    write (settings + DHT cache — fast; a failure is logged to
+    ///    stderr, never fatal to the quit — the recorded preference
+    ///    durability finding applies: the value of the QUIT path is that
+    ///    the writes COMPLETED before exit, and a file write that returns
+    ///    has completed).
+    /// With no view model (bootstrap never ran or failed) there is nothing
+    /// to persist — an immediate no-op.
+    func persistForTermination() async {
+        guard let model = viewModel else { return }
+        await model.persistTorrentStates()
+        if let environment {
+            do {
+                try await environment.engine.saveSessionState()
+            } catch {
+                // Stderr, never fatal to the quit (the engine's own
+                // logPersistenceFailure discipline).
+                FileHandle.standardError.write(
+                    Data(("AppSessionHolder: session state could not be saved "
+                        + "at quit: \(error)\n").utf8))
+            }
         }
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import LittleTorrent
 
@@ -161,5 +162,71 @@ final class AppSessionHolderTests: XCTestCase {
         XCTAssertEqual(installed.count, 1,
                        "the AE handler handoff must happen once, with the live model")
         XCTAssertTrue(installed.first === model)
+    }
+
+    // MARK: Quit path (quit/restart persistence requirement)
+
+    func testPersistForTerminationWritesTheLibraryAndSavesSessionState() async throws {
+        // The quit-path payload: after bootstrap, the holder's termination
+        // hook must (1) write the library — asserted through a SECOND store
+        // instance over the SAME (temp) resume directory, the cross-instance
+        // durability pattern — and (2) save the session state through the
+        // retained environment's engine.
+        let engine = FakeEngine()
+        let holder = await AppSessionHolder(
+            environmentFactory: factory(engine: engine),
+            scriptingInstaller: { _ in })
+
+        await holder.startBootstrapIfNeeded()
+        let bootstrapped = await MainActor.run { holder.viewModel }
+        let model = try XCTUnwrap(bootstrapped)
+        _ = try await model.add(torrentData: Data("quit-path-bytes".utf8))
+
+        await holder.persistForTermination()
+
+        let reader = TorrentLibraryStore(directory: tempResumeDir)
+        let loaded = reader.load()
+        XCTAssertEqual(loaded.count, 1,
+                       "the quit path must persist the library into the "
+                       + "session's resume directory")
+        XCTAssertEqual(loaded.first?.source, .torrentFile(Data("quit-path-bytes".utf8)))
+        XCTAssertEqual(engine.saveSessionStateCount, 1,
+                       "the quit path must save the session state exactly once")
+    }
+
+    func testPersistForTerminationWithNoBootstrappedSessionIsANoOp() async throws {
+        // Bootstrap never ran (or failed): nothing to persist — the hook is
+        // an immediate, crash-free no-op (the terminate path replies at
+        // once; the pre-feature quit behavior).
+        struct Boom: Error {}
+        let holder = await AppSessionHolder(
+            environmentFactory: { throw Boom() },
+            scriptingInstaller: { _ in })
+
+        await holder.persistForTermination()
+
+        XCTAssertEqual(TorrentLibraryStore(directory: tempResumeDir).load().count, 0,
+                       "a no-bootstrapped quit writes nothing")
+    }
+
+    func testApplicationShouldTerminateIsTerminateNowOnAnyTestPath() async {
+        // The quit path's TEST-PATH guard (F12 — the quit-side counterpart
+        // of the bootstrap's restore guard). This process IS a test path
+        // (hosted XCTest run), so the delegate must return .terminateNow
+        // without touching the holder or scheduling any persistence — a test
+        // run must never write the user's REAL resume directory
+        // (library.json / session-state.dat). Regression pin: under an
+        // LT_SELFTEST-only guard (the pre-fix shape) this returns
+        // .terminateLater whenever the hosted app's real bootstrap has
+        // published a view model — the failure message names the guard.
+        let reply = await MainActor.run {
+            ScriptingAppDelegate().applicationShouldTerminate(NSApplication.shared)
+        }
+        XCTAssertEqual(
+            reply, .terminateNow,
+            "the termination path must be .terminateNow on ANY test path "
+            + "(PreferencesHolder.isTestPath), not just LT_SELFTEST — a "
+            + "hosted test run must never persist into the user's real "
+            + "resume directory")
     }
 }
