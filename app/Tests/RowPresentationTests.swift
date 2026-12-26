@@ -120,13 +120,34 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowQueuedEnablement() {
-        // Decision 7: .queued is not active -> Start available, Stop not.
+        // Decision 7: .queued is not active -> Start available. And
+        // (Stop-on-paused fix, 2026-12-26) Stop IS available: .queued is
+        // paused && auto-managed — a freshly added OR just soft-paused
+        // torrent — and hard-Stop is exactly the action that makes the
+        // pause stick. The pre-fix rule (stopEnabled == isActive) disabled
+        // Stop here; THIS assertion is the bug's regression pin — it fails
+        // under that mutation.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         XCTAssertTrue(row.startEnabled)
-        XCTAssertFalse(row.stopEnabled)
+        XCTAssertTrue(row.stopEnabled)
         // Improvement 2: .queued is not active -> nothing to pause either.
         XCTAssertFalse(row.pauseEnabled)
         XCTAssertEqual(row.stateLabel, "Queued")
+    }
+
+    func testRowHardStoppedEnablement() {
+        // .paused IS the hard-stopped state (paused && !autoManaged —
+        // LibTorrentTorrent.mapStatus). Stop is NOT available: it would be
+        // an idempotent no-op (setAutoManage(false) + pause on an already
+        // hard-stopped torrent). Start IS available (resume), Pause is not
+        // (nothing to pause). This pins the OTHER side of the fix:
+        // stopEnabled is "not hard-stopped", not "anything but nil" — an
+        // always-true mutation fails HERE.
+        let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .paused)
+        XCTAssertTrue(row.startEnabled)
+        XCTAssertFalse(row.stopEnabled)
+        XCTAssertFalse(row.pauseEnabled)
+        XCTAssertEqual(row.stateLabel, "Paused")
     }
 
     func testRowActiveStateEnablement() {

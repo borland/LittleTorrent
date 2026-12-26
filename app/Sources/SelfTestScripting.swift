@@ -122,7 +122,7 @@ extension SelfTest {
     ///     stop routes through vm.stop's setAutoManage(false)+pause ordering
     ///     (D1) — a bare-pause mutation reads Queued, not Paused (3c-M5).
     ///  4. `start-active-via-ae` — AE `start` -> bounded poll -> stopEnabled
-    ///     true (== state.isActive, B2 — the ACTIVE SEMANTIC, never a
+    ///     true (B2 — the ACTIVE SEMANTIC via "not hard-stopped", never a
     ///     specific state: D2's default_flags window); stateLabel printed as
     ///     evidence only.
     ///  5. `remove-gone-via-ae` — the record exists before the remove
@@ -315,8 +315,10 @@ extension SelfTest {
                 // ---- check 4: start-active-via-ae ----------------------------
                 // After stop, auto-manage is cleared, so resume is
                 // deterministic (2i). Assert the ACTIVE SEMANTIC via
-                // stopEnabled (== state.isActive per B2) and NOT a specific
-                // state — the default_flags window burned 2f/2i (D2).
+                // stopEnabled (B2 — true for every state except
+                // already-hard-stopped `.paused`; an active torrent is
+                // well within that set) and NOT a specific state — the
+                // default_flags window burned 2f/2i (D2).
                 let startDecoded = decodeReply(
                     sendAE(handler, eventID: ScriptingAE.start, param: magnetID))
                 var activeOK = false
@@ -337,7 +339,7 @@ extension SelfTest {
                 report(scenario, "start-active-via-ae", passed: startOK,
                        detail: "id=\(magnetID) startStatus=[\(startDecoded.status ?? "<none>")] expected=[ok] "
                              + "stopEnabled=\(boolText(activeRecord?.stopEnabled)) expected=true "
-                             + "(== state.isActive; specific state NOT asserted) "
+                             + "(not hard-stopped; specific state NOT asserted) "
                              + "startEnabled=\(boolText(activeRecord?.startEnabled)) expected=false "
                              + "stateLabel=[\(activeRecord?.stateLabel ?? "<nil>")] (evidence) "
                              + "waitedS=\(seconds(waited3))")

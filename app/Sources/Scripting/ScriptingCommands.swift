@@ -88,7 +88,9 @@ struct ScriptingTorrentRecord: Equatable {
     /// Whether Start is available for this row (B2: false while state is
     /// nil — "not enabled yet", NOT "paused").
     let startEnabled: Bool
-    /// Whether Stop is available for this row (B2: the row's state isActive).
+    /// Whether Stop is available for this row (B2: the row's `stopEnabled`
+    /// — every state except already-hard-stopped `.paused` and nil; the
+    /// Stop-on-paused fix, 2026-12-26).
     let stopEnabled: Bool
 
     /// Builds the record from a view-model row's derived presentation

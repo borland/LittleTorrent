@@ -343,6 +343,48 @@ final class TorrentListViewModelTests: XCTestCase {
         }
     }
 
+    // MARK: Stop-on-paused (improvements.md bug fix, 2026-12-26)
+
+    func testStopEnabledAndWorkingOnJustPausedQueuedRow() async throws {
+        // The bug's scenario end to end at the view-model layer: an
+        // ACTIVE torrent is bare-paused; libtorrent then reports it
+        // `.queued` (paused && autoManaged — the vendored current_stats_state
+        // fact, LibTorrentTorrent.mapStatus). The pre-fix enablement rule
+        // (stopEnabled == isActive) read that as "nothing to stop" and
+        // DISABLED Stop; the fix keys Stop off "not hard-stopped" instead.
+        // This test pins both halves: the row's stopEnabled is TRUE on the
+        // .queued state, and stop(id:) still applies the D1 ordering to it
+        // (setAutoManage(false) THEN pause — the hard stop makes the bare
+        // pause stick).
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        // Active, then bare-paused; the engine now reports .queued — the
+        // just-paused state libtorrent actually produces.
+        torrent.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
+                                         state: .downloading))
+        try await vm.pause(id: id)
+        torrent.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
+                                         state: .queued))
+        await vm.refreshStatuses()
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first?.state, .queued,
+                       "the just-paused torrent must read .queued")
+        XCTAssertTrue(rows.first?.stopEnabled == true,
+                      "Stop MUST be enabled on a just-paused (.queued) row — "
+                      + "the pre-fix isActive rule disabled it (the bug)")
+        XCTAssertTrue(rows.first?.startEnabled == true)
+        XCTAssertFalse(rows.first?.pauseEnabled == true,
+                       "a queued torrent has nothing to pause")
+        // And the Stop the user can now click WORKS on it: the D1 ordering,
+        // no Start-first required.
+        try await vm.stop(id: id)
+        XCTAssertEqual(torrent.recordedCalls, ["pause", "setAutoManage(false)", "pause"])
+    }
+
     // MARK: Bulk actions (improvement 2)
 
     func testBulkStartAppliesResumeToEveryID() async throws {

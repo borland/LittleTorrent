@@ -35,7 +35,10 @@
 //    `refreshStatuses()` directly and assert on bounded polls, never on
 //    timer timing.
 //  - Row enablement (start/stop availability) is presentation and lives in
-//    RowPresentation.swift, derived from `TorrentState.isActive`.
+//    RowPresentation.swift: Start/Pause derive from `TorrentState.isActive`;
+//    Stop derives from "not already hard-stopped" (`state != .paused`) — the
+//    Stop-on-paused bug fix (improvements.md, 2026-12-26): a bare pause
+//    reads `.queued` (isActive false), and Stop must still apply to it.
 //
 // Improvement 2 (multi-selection) adds:
 //  - `selection` — the published Set of selected torrent ids, set through

@@ -41,12 +41,14 @@ final class ScriptingTorrentRecordTests: XCTestCase {
 
     func testMappingFromQueuedRow() {
         // Decision 7's fresh-torrent fact: .queued -> "Queued", Start
-        // available, Stop not.
+        // available. And (Stop-on-paused fix, 2026-12-26) Stop IS
+        // available too — the AE record must carry the same corrected
+        // enablement the UI shows (B2: no AE/UI drift).
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertEqual(record.stateLabel, "Queued")
         XCTAssertTrue(record.startEnabled)
-        XCTAssertFalse(record.stopEnabled)
+        XCTAssertTrue(record.stopEnabled)
     }
 
     func testMappingUsesRowDisplayNameNotRawName() {
