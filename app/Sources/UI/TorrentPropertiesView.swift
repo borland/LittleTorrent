@@ -42,8 +42,8 @@
 //  - for ANOTHER torrent it SWITCHES the open window's content (the model
 //    is rebuilt per target via `.id(torrentID)`);
 //  - closing the window never quits the app (req-1's app-alive semantics
-//    live in AppSessionHolder — untouched); the MAIN window's behavior is
-//    unchanged (its WindowGroup scene is untouched);
+//    live in AppSessionHolder — untouched); the MAIN window keeps req-1's
+//    semantics too (its own single Window scene — LittleTorrentApp.swift);
 //  - a relaunch-restored window finds propertiesTargetID nil (the target is
 //    not persisted) and shows the honest "No torrent selected" state.
 //

@@ -9,11 +9,14 @@ import Foundation
 // GUI path. The piece 1i smoke-test version print is retired (2c): the GUI
 // path prints NOTHING — do not re-add prints.
 //
-// GUI path (3e, composition moved in improvement 1): WindowGroup shows
-// TorrentListContainerView, a thin observer of AppSessionHolder.shared —
-// the process-wide owner of the composition root's bootstrapped state
-// (engine session + view model). Closing the main window keeps the app
-// alive with its downloads running; reopening re-shows the existing state.
+// GUI path (3e, composition moved in improvement 1): a SINGLE `Window`
+// scene shows TorrentListContainerView, a thin observer of
+// AppSessionHolder.shared — the process-wide owner of the composition
+// root's bootstrapped state (engine session + view model). Closing the
+// main window keeps the app alive with its downloads running; reopening
+// re-shows the existing state. WHY a single Window and not a WindowGroup:
+// the duplicate-window-on-external-open fix (decision 2026-12-27) — see
+// the main scene's comment.
 // See AppSessionHolder.swift / TorrentListView.swift. The Properties
 // requirement (2026-12-26) adds a second scene — a single Properties
 // sub-window (see the scene's comment and TorrentPropertiesView.swift).
@@ -36,7 +39,21 @@ struct LittleTorrentApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        // Main window — a SINGLE `Window` scene (duplicate-window-on-
+        // external-open fix, USER DECISION 2026-12-27). WHY not WindowGroup:
+        // on macOS 27.3 SwiftUI creates a NEW scene for every LaunchServices
+        // open event no open scene claims, so a WindowGroup main scene
+        // spawned a duplicate window on external magnet opens; the
+        // documented `.handlesExternalEvents` claim modifier is provably
+        // inert here (characterization: 15/15 warm duplicates with any
+        // claim variant). A single Window scene absorbs those opens — the
+        // AppKit adaptor's application(_:open:) STILL receives the URL
+        // (characterization v4e), so the router/delegate/scripting paths
+        // are untouched. Accepted tradeoff: the scene is single-instance,
+        // so ⌘N multi-window is gone. DO NOT add view-level `.onOpenURL`
+        // to this content — that combination starves the AppKit delegate
+        // (characterization v4c/v4d).
+        Window("LittleTorrent", id: "main") {
             TorrentListContainerView()
         }
         // Properties sub-window (Properties requirement, 2026-12-26): a
@@ -51,8 +68,8 @@ struct LittleTorrentApp: App {
         // full window-mechanics decision is documented in
         // TorrentPropertiesView.swift's header. Closing this window never
         // quits the app (req-1's app-alive semantics live in
-        // AppSessionHolder — untouched), and the MAIN window's behavior is
-        // unchanged (its WindowGroup scene above is untouched).
+        // AppSessionHolder — untouched), and the MAIN window keeps its own
+        // single-instance scene above (req-1 semantics there unchanged).
         Window("Properties", id: TorrentPropertiesScene.id) {
             TorrentPropertiesWindowView()
         }

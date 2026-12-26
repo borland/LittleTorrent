@@ -1,5 +1,18 @@
 # LittleTorrent
 
+## Orchestrator bootstrap — read this first in a clean session
+
+You are the **orchestrator** for LittleTorrent at `/Users/orion/PersonalDev/LittleTorrent` (native macOS Swift+SwiftUI BitTorrent client, vendored libtorrent static lib). Your role is **coordination only**: you make the git commits to `main`, launch subagents for the actual work, and keep `improvements.md` (requirements backlog + loop process) and `decisions.md` (authoritative decision log) current. You do not do implementation detail work yourself. Read both files before acting; `decisions.md` governs where they conflict.
+
+**Loop per requirement in `improvements.md` — sequential, one at a time:**
+1. **Implement** — launch an implementation subagent with a precise brief: the requirement verbatim, established context from `decisions.md`, and the house verification discipline below. It self-verifies (build/XCTest/selftests); no separate verification task is launched.
+2. **Verify** — launch a verifier subagent to review the code and **implement fixes for code problems it finds** — reading the diff, fixing issues, running the app's tests. It must NOT do extra external/adversarial testing beyond that, and must not change intended functionality.
+3. **Checkpoint** — commit to `main` (message ends with `Co-Authored-By: Claude Code <noreply@anthropic.com>`), mark the requirement ✅ DONE in `improvements.md` with an evidence summary, append a `decisions.md` entry. **Reload `improvements.md` after every subagent completion** — the user edits it live.
+
+**House discipline (include in subagent briefs):** build via `xcodebuild -project app/LittleTorrent.xcodeproj -scheme LittleTorrent -derivedDataPath build/DerivedData -configuration Debug build`; XCTest via scheme `LittleTorrentTests` (baseline = the count in the newest checkpoint entry); selftests via `./scripts/run-selftest.sh <scenario>` — 6 scenarios (session, addremove, alerts, resume, scriptingeA, library). `/usr/bin/grep` only (bare grep silently fails). Positive-evidence-only reporting (every negative claim needs a positive control). Comments are contract (stale docs = finding). The `Engine/` protocol surface is frozen except authorizations recorded in `decisions.md`. F12 discipline: tests never touch the real resume dir (baseline shas recorded in decisions.md). TCC blocks agent screenshots/UI scripting — structural proof plus user-eyeball is the standard. Routine mechanical runs (builds/test sweeps) may be delegated to `qwen4-low`.
+
+---
+
 LittleTorrent is a native macOS BitTorrent client being built from scratch in **Swift + SwiftUI**. It exists because existing clients fail on two axes: Transmission (ugly UI; hangs 30+ s on quit) and qBittorrent (janky cross-platform Qt UI). The goal is a polished, first-class Mac app with a battle-tested torrent core, running as a **single self-contained in-process app** — no daemons, gone the instant you quit.
 
 This file is a **checkpoint.** Read it together with `decisions.md`.
@@ -24,7 +37,7 @@ This file is a **checkpoint.** Read it together with `decisions.md`.
 The requirements in this file were added by the user. Unlike other parts of the plan we do not decompose them; we work through them one at a time, sequentially, with this loop per requirement:
 
 1. **Implement** — launch an implementation subagent. It verifies its own work (builds, tests, done-criteria checks) as part of executing the requirement; **no separate verification task is launched**.
-2. **Review** — once implementation is done, launch a review subagent to check the code changes and **implement its fixes**.
+2. **Verify** — once implementation is done, launch a verifier subagent to review the code changes and **implement its fixes for code problems it finds**. It reads the code and may run the app's tests, but it must NOT do extra external/adversarial testing beyond that, and must not change intended functionality (user decision 2026-12-27 — see `decisions.md`).
 3. **Checkpoint** — the orchestrator commits the result to main and marks the requirement done below.
 
 New requirements may be added by the user while a subagent is running, so when one subagent completes, reload this file to see if it has changed underneath you.
@@ -128,3 +141,25 @@ When each requirement is completed, mark it done.
     - **Scalar `TorrentStatus.availability` deliberately LEFT at 0.0** (report-not-implement; reviewer verified both reasons at source): seeding torrents would read mean-0 (a lie the "0.0 when unknown" doc would render as fact), and status() is high-frequency-polled — an O(pieces) walk per poll per torrent is a real hot-path regression. Recorded as a future user decision in the model header.
     - Review PASS with ZERO behavior fixes; orchestrator then commissioned COMMENTS-ONLY precision fixes (house comment-contract rule): the "empty = before downloading has started" misdescription corrected at all 9 sites (a paused/queued torrent DOES have a picker and answers zeros — reachable empty cases are complete/seeding and seed_mode; vendored citations added), and the diff's new "Color is not Equatable" comment replaced with the real test-layering rationale (Color IS Equatable; pre-existing twin at :303 left untouched as out-of-scope). User-facing strings unchanged (positive-control grep); byte-level round-trip proof the edits touched comments only; build + full XCTest re-run green.
     - Verified: build green (only the two disclosed pre-existing warnings); XCTest **209/0** (205 + 4 non-vacuous pins); all 6 selftests exit 0 — addremove gained a real-engine `piece-availability` leg (live 7-piece marshaling proof, zero new scenarios, no meaningful wall-clock); reviewer mutations 2/2 caught (band boundary, empty→nil conflation) with sha-verified restores; resume-dir shas unchanged throughout. **User-eyeball**: rendered grid (band legibility on the plate, legend swatches, caption, light-mode yellow border) — TCC blocks agent screenshots.
+
+- ✅ **DONE 2026-12-27** — "Bug: Opening a magnet link (externally via the link handler, not using the UI) caused a second copy of the LittleTorrent main window to open. It didn't always do this though"
+    - Root cause (platform-level, proven by a 13-variant characterization): SwiftUI creates a NEW scene for external LaunchServices open events that no open scene claims; duplication happens iff a window was ALREADY open (matching "didn't always do this"). The documented `.handlesExternalEvents` claim fix is **inert on macOS 27.3** — wildcard AND specific-scheme forms both still duplicate, as does `.onOpenURL`; even a blank WindowGroup app duplicates on every warm open (full record + rep-count reconciliation in `decisions.md`). The first fix attempt (claim modifier) FAILED review empirically and was reverted.
+    - USER DECISION 2026-12-27: switch the main scene to a single `Window`. Implemented as exactly that one functional line (`Window("LittleTorrent", id: "main")` in LittleTorrentApp.swift, content verbatim, id collision-checked against the Properties scene); **no `.onOpenURL` added** — that combination starves the AppKit delegate (mutation-proven on the real app: the view handler got the exact magnet URL while the router never ran). ⌘N multi-window is gone BY DESIGN (accepted tradeoff; stale ⌘N/multi-window comments corrected in 4 more files — comments are contract).
+    - Verified on the REAL app: warm external magnet open → AE + pid-scoped CGWindowList window count STAYS 1 while the torrent is added (implementer ×3 + reviewer ×1, deterministic); cold launch via URL → exactly 1 window (race-free); req-1 fully holds (close-window → process alive windowless; Dock-reopen → same pid, state intact); all three scenes coexist (nm TupleScene proof + 6 clean launches). Build green; XCTest **209/0**; selftests 6/6 (the disclosed addremove teardown flake did not reproduce); resume-dir shas restored to baseline exactly; Engine/Bridge/EngineLibtorrent freeze diff empty. Review PASS with zero fixes (wrapped early per the user's new code-only-verifier protocol, which this review predates). **User-eyeball**: window title/appearance, ⌘N absence, Properties/Settings click-through (TCC blocks screenshots/UI scripting).
+
+- Enhancement: Create an asset catalog with the file /Users/orion/PersonalDev/LittleTorrent-Icon-512px.png and set it as the app icon. Copy that file into the catalog as appicon_256x256@2x.png. Don't make resized variants of the icon, just use that one and let macOS deal with it.
+
+- Bug: Opening a magnet link when there were three existing transfers caused it to flash in the list then dissapear. But the fourth file did actually download! Is LibTorrent holding a queue internally or something? You can change the frozen engine api surface if you need to, to fix the bug
+
+- Enhancement: Add an "Open containing folder" to the right-click menu on the list. Also add a toolbar icon representing this. Pick an appropriate SF symbol.
+
+- Enhancement: Add a setting to prevent the computer from sleeping while <combobox>. The combo should have these options
+   - Don't prevent sleep
+   - Downloading: Prevent sleep while at least one torrent is in the downloading state
+   - Downloading or Seeding
+
+- Enhancement: Set the default window width to about 25% larger than whatever it is
+
+- Enhancement: Files should download to ".part" files, which are renamed to the proper filename when 100% complete (if libtorrent doesn't already do this)
+
+- Bug: When you invoke "pause" in the context menu, the item goes to queued. When you invoke "stop" it goes to paused.

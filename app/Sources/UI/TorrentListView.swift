@@ -41,7 +41,7 @@ import UniformTypeIdentifiers
 ///
 ///  - Closing the main window tears down only the view — the holder retains
 ///    the view model and the running engine, so downloads continue.
-///  - Re-opening the window (dock icon / ⌘N) re-observes the SAME state —
+///  - Re-opening the window (dock icon) re-observes the SAME state —
 ///    torrents, progress, filter/sort — because bootstrap is idempotent.
 ///
 /// While bootstrapping a plain text placeholder is shown — it deliberately

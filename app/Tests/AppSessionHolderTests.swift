@@ -6,9 +6,9 @@ import XCTest
 // window fix's pure-logic core. `AppSessionHolder` owns the composition
 // root's bootstrapped state OUTSIDE any window, and `startBootstrapIfNeeded`
 // must be idempotent: the first caller runs the bootstrap (starting the
-// session EXACTLY ONCE), every later caller (a second window, a dock-icon
-// reopen after the last window closed) joins the same task and observes the
-// SAME published state.
+// session EXACTLY ONCE), every later caller (a dock-icon reopen after the
+// last window closed) joins the same task and observes the SAME published
+// state.
 //
 // These tests drive the holder against FakeEngine over an injected
 // environment factory (AppEnvironment's `engine:` injection point) — no

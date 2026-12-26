@@ -19,8 +19,8 @@
 // engine), so downloads keep running; reopening the window re-observes the
 // SAME state — torrents, progress, filter/sort — instead of bootstrapping
 // again. Bootstrap is idempotent: the first caller runs it, every later
-// caller (a second window, a dock-icon reopen) joins the same task and
-// observes the published state.
+// caller (a dock-icon reopen) joins the same task and observes the
+// published state.
 
 import Foundation
 
@@ -117,10 +117,10 @@ final class AppSessionHolder: ObservableObject {
     }
 
     /// Runs the composition-root bootstrap AT MOST ONCE per success. The
-    /// first caller starts it and awaits it; every later caller (a second
-    /// window via ⌘N, a dock-icon reopen after the last window closed)
-    /// joins the SAME task and returns as soon as it completes — the
-    /// published `viewModel`/`startupError` tell the windows what to show.
+    /// first caller starts it and awaits it; every later caller (a
+    /// dock-icon reopen after the last window closed) joins the SAME task
+    /// and returns as soon as it completes — the published
+    /// `viewModel`/`startupError` tell the window what to show.
     ///
     /// If a previous attempt FAILED (`bootstrapTask` reset to nil in the
     /// catch), a new caller retries — matching the pre-fix behavior where
