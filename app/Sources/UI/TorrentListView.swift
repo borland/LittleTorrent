@@ -267,10 +267,14 @@ struct TorrentListView: View {
             }
             ToolbarItem {
                 Picker("Sort", selection: rowSortBinding) {
-                    Text("Add order").tag(RowSort.none)
-                    Text("Name").tag(RowSort.name)
-                    Text("Progress").tag(RowSort.progress)
-                    Text("State").tag(RowSort.state)
+                    // Labels come from RowSort.menuLabel (AppPreferences.swift):
+                    // `.none` renders as "Added Order" — the explanatory rename
+                    // of the old "Add order" label (the mode keeps rows in add
+                    // order; the old name read like a no-op).
+                    Text(RowSort.none.menuLabel).tag(RowSort.none)
+                    Text(RowSort.name.menuLabel).tag(RowSort.name)
+                    Text(RowSort.progress.menuLabel).tag(RowSort.progress)
+                    Text(RowSort.state.menuLabel).tag(RowSort.state)
                 }
             }
             // The "+" menu (decision 3). Wrapped in a ToolbarItem: a bare

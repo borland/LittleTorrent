@@ -134,11 +134,37 @@ enum TorrentStatusFilter: String, Codable {
 /// `.none` preserves add order — the default. Filtering/sorting are
 /// display-only: AE `list`/`count` keep reading the raw `rows`
 /// (resolution 7), regardless of this setting.
+///
+/// Label-rename decision (improvements backlog: "What is 'Add Order' in
+/// the sort order dropdown? It doesn't seem to do anything"): the mode
+/// WORKS — `RowSorting.sorted(.none)` returns the rows unchanged, i.e.
+/// in insertion/add order — but the old "Add order" label read like a
+/// no-op. It is renamed to "Added Order" (via `menuLabel` below), which
+/// says what the resulting order IS. The enum case and its persisted
+/// rawValue are deliberately UNCHANGED (`.none` / `"none"`): the case
+/// name describes the sort KEY (no explicit key → insertion order), and
+/// keeping the rawValue means preferences saved before the rename
+/// round-trip with NO migration and no degrade-to-default churn
+/// (`PreferencesStore.load()` decodes "none" exactly as before).
 enum RowSort: String, Codable {
     case none = "none"
     case name = "name"
     case progress = "progress"
     case state = "state"
+
+    /// The user-facing picker label for each mode (TorrentListView's Sort
+    /// picker renders these). `.none`'s label is "Added Order" — the
+    /// explanatory rename; the other three already said what they do.
+    /// Pinned string-for-string by AppPreferencesTests
+    /// (testRowSortMenuLabelsAreTheExplanatorySet).
+    var menuLabel: String {
+        switch self {
+        case .none: return "Added Order"
+        case .name: return "Name"
+        case .progress: return "Progress"
+        case .state: return "State"
+        }
+    }
 }
 
 // MARK: - Preferences
@@ -161,7 +187,8 @@ struct AppPreferences: Codable, Equatable {
     /// Status bucket filter. Default: `.all`.
     var statusFilter: TorrentStatusFilter = .all
 
-    /// Row ordering. Default: `.none` (add order).
+    /// Row ordering. Default: `.none` (add order; picker label
+    /// "Added Order" — see the RowSort rename note above).
     var rowSort: RowSort = .none
 
     /// The F9 default save location: Downloads via

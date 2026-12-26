@@ -150,6 +150,43 @@ final class AppPreferencesTests: XCTestCase {
                        "a corrupt key must not affect the other fields")
     }
 
+    // MARK: sort labels (the "Add Order" rename)
+
+    func testRowSortMenuLabelsAreTheExplanatorySet() {
+        // The improvements requirement: the sort dropdown's `.none` entry
+        // was labeled "Add order" and read like a no-op. It is renamed to
+        // "Added Order" (the mode keeps rows in add order). The picker
+        // renders RowSort.menuLabel for every entry, so pinning the four
+        // strings here pins what the dropdown says — string-for-string,
+        // so ANY label drift (back to "Add order", or a rewording) fails.
+        XCTAssertEqual(RowSort.none.menuLabel, "Added Order",
+                       ".none must be labeled 'Added Order' (the explanatory rename)")
+        XCTAssertEqual(RowSort.name.menuLabel, "Name", ".name label drifted")
+        XCTAssertEqual(RowSort.progress.menuLabel, "Progress", ".progress label drifted")
+        XCTAssertEqual(RowSort.state.menuLabel, "State", ".state label drifted")
+    }
+
+    func testRowSortRawValueIsStableAcrossTheLabelRename() {
+        // The rename changed the LABEL only — the persisted format must be
+        // untouched: a pre-rename install's stored "none" has to decode to
+        // `.none` with no migration and no degrade-to-default, and the
+        // write side must keep emitting "none". (If the rawValue ever
+        // changes, the LOAD-side assert still passes via the default — the
+        // renamed case IS the default — so the WRITE-side rawValue assert
+        // is the load-bearing half.)
+        let store = PreferencesStore(defaults: defaults)
+
+        // Simulate the pre-rename persisted value verbatim.
+        defaults.set("none", forKey: "rowSort")
+        XCTAssertEqual(store.load().rowSort, .none,
+                       "the persisted rawValue 'none' must decode to .none (no migration)")
+
+        // The write side must keep emitting the same rawValue.
+        store.save(AppPreferences(rowSort: .none))
+        XCTAssertEqual(defaults.string(forKey: "rowSort"), "none",
+                       "saving .none must persist the rawValue 'none'")
+    }
+
     // MARK: flush durability
 
     func testFlushDurability() {

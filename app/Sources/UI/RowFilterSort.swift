@@ -44,7 +44,8 @@ enum RowFilter {
 enum RowSorting {
     /// Returns `rows` ordered by `sort`:
     ///  - `.none`     — add order, unchanged (the default; preserves today's
-    ///                  behavior and the AE `list` order).
+    ///                  behavior and the AE `list` order; the picker labels it
+    ///                  "Added Order" — RowSort.menuLabel).
     ///  - `.name`     — case-insensitive ascending by display name
     ///                  (lowercased comparison — deterministic on every
     ///                  host, unlike a locale-dependent ordering).
