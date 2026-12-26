@@ -166,8 +166,12 @@ struct TorrentListView: View {
             // write through; never property assignment). A toolbar TextField
             // rather than `.searchable`: the window has no navigation
             // container, so `.searchable` would not render (executor's
-            // latitude — breakdown-5.md §5c).
-            ToolbarItem(placement: .navigation) {
+            // latitude — breakdown-5.md §5c). The textbox carries NO explicit
+            // placement, so it joins the automatic (trailing) block of
+            // controls — declared first here, it renders immediately BEFORE
+            // the all/active/downloading status combo (improvements: right
+            // block of controls).
+            ToolbarItem {
                 TextField("Filter by name", text: nameFilterBinding)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 170)
