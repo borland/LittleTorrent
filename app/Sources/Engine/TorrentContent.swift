@@ -9,7 +9,11 @@
 struct TorrentFile: Sendable, Hashable {
     /// File index within the torrent (stable for the torrent's lifetime).
     var index: Int
-    /// File name, including any relative path within the torrent.
+    /// File name, including any relative path within the torrent. This is the
+    /// file's CURRENT name — while the engine's ".part" partial-file naming
+    /// (Enhancement, 2026-12-27) holds an incomplete file, the name carries
+    /// the ".part" suffix that is actually on disk; it reverts to the
+    /// .torrent's canonical name at completion.
     var name: String
     /// File size in bytes.
     var size: Int64

@@ -87,10 +87,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// File index within the torrent (0-based, stable for the torrent's lifetime).
 @property (nonatomic, readonly) NSInteger index;
-/// The file's path *inside the torrent* — path components joined with '/' —
-/// NOT an on-disk path. Taken from libtorrent's `file_storage::layout()`, which
-/// returns the ORIGINAL paths as the .torrent file declares them rather than
-/// libtorrent's de-duplicated or corrected ones.
+/// The file's ORIGINAL path *inside the torrent* — path components joined with
+/// '/' — NOT an on-disk path. Taken from libtorrent's `file_storage::layout()`,
+/// which returns the ORIGINAL paths as the .torrent file declares them rather
+/// than libtorrent's de-duplicated or corrected ones.
 ///
 /// Note the version-dependent shape, which is libtorrent's and is reported
 /// verbatim rather than normalised: a **v2** torrent's file tree is rooted at
@@ -98,7 +98,20 @@ NS_ASSUME_NONNULL_BEGIN
 /// extract_files2's root_dir), so its paths carry the torrent-name prefix —
 /// "someTorrent/a" — whereas a v1 torrent's paths do not ("foo/bar.txt"). Both
 /// are the torrent-relative path libtorrent itself uses on disk.
+///
+/// ".part" naming note (Enhancement, 2026-12-27): this is the CANONICAL name
+/// the .torrent declares. While the torrent is incomplete the file lives on
+/// disk under `currentName` (the same path with the engine's ".part" suffix
+/// appended); the two are equal unless a rename is recorded.
 @property (nonatomic, readonly, copy) NSString *name;
+/// The file's CURRENT path *inside the torrent* — `name` with any rename
+/// recorded through `torrent_handle::rename_file()` applied (via
+/// `torrent_handle::get_renamed_files()` + `renamed_files::file_path()`,
+/// file_storage.hpp:791). Equal to `name` when no rename is recorded — the
+/// overwhelmingly common case; it differs while the engine's ".part"
+/// partial-file naming (Enhancement, 2026-12-27) holds the file. Torrent-
+/// relative, like `name` — NOT an on-disk path.
+@property (nonatomic, readonly, copy) NSString *currentName;
 /// File size in bytes.
 @property (nonatomic, readonly) long long size;
 /// Number of bytes of this file known to be present locally, 0 ... size.
@@ -253,6 +266,12 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
     LTAlertKindSaveResumeData,
     /// save_resume_data_failed_alert — `message` carries the failure reason.
     LTAlertKindSaveResumeDataFailed,
+    /// file_rename_failed_alert — a `torrent_handle::rename_file()` request
+    /// failed on disk; `message` carries libtorrent's error reason and
+    /// `fileIndex` the file that could not be renamed (".part" naming
+    /// Enhancement, 2026-12-27 — the failure-honesty channel: the engine
+    /// reports this instead of letting a failed rename pass silently).
+    LTAlertKindFileRenameFailed,
     /// log_alert — `message` carries the log line.
     LTAlertKindLog,
     /// session_error_alert — `message` carries the diagnostic.
@@ -280,6 +299,10 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// torrent_status::state_t numeric value for -StateChanged; -1 for every other
 /// kind. The engine maps it (the same mapping LTStatus.stateRaw uses).
 @property (nonatomic, readonly) NSInteger stateRaw;
+/// The file index for -FileRenameFailed (the file that could not be renamed);
+/// -1 for every other kind. File indices are 0-based and stable for the
+/// torrent's lifetime (the same numbering LTFile.index uses).
+@property (nonatomic, readonly) NSInteger fileIndex;
 /// The serialized fast-resume blob for -SaveResumeData alerts: the bencoded
 /// resume data for the torrent — exactly the bytes libtorrent's own
 /// write_resume_data_buf() produces for the alert's params. NIL for every
@@ -309,6 +332,7 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 ///   -filesForTorrent               raw file list (LTFile)
 ///   -filePrioritiesForTorrent      raw download priorities
 ///   -setFilePrioritiesForTorrent   set every file's priority
+///   -renameFile:toName:forTorrent: rename one file (".part" naming, 2026-12-27)
 ///   -pieceInfoForTorrent           raw piece facts (LTPieceInfo)
 ///   -pieceAvailabilityForTorrent   raw per-piece availability counts
 ///   -peersForTorrent               raw peer list (LTPeer)
@@ -511,6 +535,30 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// Returns nil if the session is not running, the info-hash is unknown, or the
 /// torrent has no metadata. Note that pad files always report 0.
 - (nullable NSArray<NSNumber *> *)filePrioritiesForTorrent:(NSString *)infoHash;
+
+/// Renames one file of a torrent, via `torrent_handle::rename_file()`
+/// (torrent_handle.hpp @ f842b09:1422) — the primitive behind the engine's
+/// ".part" partial-file naming (Enhancement, 2026-12-27). `newName` is a
+/// torrent-RELATIVE path (directory components allowed; libtorrent creates
+/// missing directories and refuses to overwrite an existing target —
+/// storage_utils.cpp @ f842b09). The rename is legal at ANY torrent state
+/// (torrent.cpp:9423 gates only on session shutdown) and SUCCEEDS even when
+/// the file does not exist yet, in which case the recorded name applies to
+/// the file libtorrent will create later (storage_utils.cpp:367-378).
+///
+/// TIMING — ASYNCHRONOUS: the rename runs on libtorrent's disk thread and is
+/// recorded (and made visible through -filesForTorrent:'s `currentName`) only
+/// when it completes; a set-then-read may still report the previous name.
+/// Completion arrives as file_renamed_alert (success — dropped by
+/// -popAlerts, outside the event set) or file_rename_failed_alert (failure —
+/// reported as LTAlertKindFileRenameFailed with `message` and `fileIndex`).
+/// Callers must poll -filesForTorrent: to observe the write, exactly as for
+/// -setFilePriorities:forTorrent:.
+///
+/// Returns NO if the session is not running, the info-hash is unknown, the
+/// torrent has no metadata, `index` is out range, or `newName` is empty
+/// (rename_file's documented contract: new_name must not be empty).
+- (BOOL)renameFile:(NSInteger)index toName:(NSString *)newName forTorrent:(NSString *)infoHash;
 
 /// Sets the download priority of every file at once, via
 /// torrent_handle::prioritize_files(). `priorities` must carry exactly one entry

@@ -321,10 +321,19 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
     /// every one of its (zero) bytes is present — which is also libtorrent's own
     /// convention (torrent.cpp's deprecated `file_progress_float` sets the
     /// fraction to 1.f exactly when the file size is 0).
+    ///
+    /// ".part" naming (Enhancement, 2026-12-27): the protocol's `name` is the
+    /// file's CURRENT on-disk path (raw.currentName), not the .torrent's
+    /// canonical name — while the torrent is incomplete the file lives under a
+    /// ".part"-suffixed name and showing that is the honest answer (the
+    /// Properties window must not offer a name that does not exist on disk).
+    /// The two are equal unless a rename is recorded. The original name stays
+    /// reachable engine-side (raw.name) for the naming pass in
+    /// LibTorrentEngine.enforcePartNaming, which needs both.
     private static func mapFile(_ raw: LTFile) -> TorrentFile {
         TorrentFile(
             index: raw.index,
-            name: raw.name,
+            name: raw.currentName,
             size: raw.size,
             progress: raw.size > 0
                 ? Double(raw.downloaded) / Double(raw.size)

@@ -563,7 +563,45 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         guard !alerts.isEmpty else { return }
         var events: [EngineEvent] = []
         events.reserveCapacity(alerts.count)
+        // ".part" naming (Enhancement, 2026-12-27): the torrents this pop
+        // touched — deduped, because several alerts for one torrent routinely
+        // share a pop and the naming pass is idempotent but not free.
+        //
+        // EXCLUSION — fileRenameFailed does NOT mark its torrent touched:
+        // every file_rename_failed_alert here originates from THIS app's own
+        // enforcement attempt (-renameFile has exactly one caller,
+        // enforcePartNaming; libtorrent renames no files by itself), so
+        // including the kind would make each failed rename re-trigger the
+        // pass in the very drain that produced the failure — a self-sustaining
+        // retry loop (~10 Hz on the alert timer) of stderr spam and disk-job
+        // churn for as long as the condition holds (e.g. permission denied),
+        // with no external cause ever changing. The failure is still reported
+        // honestly (mapAlert -> EngineEvent.sessionLog + stderr). The retry
+        // contract (enforcePartNaming's doc): ANY OTHER alert for the torrent
+        // re-plans the rename from CURRENT names, so a transient failure
+        // re-applies on the next external trigger (state change, resume,
+        // re-add; completion always posts state_changed_alert) and a
+        // persistent failure logs once per external trigger, never
+        // self-sustaining. No realistic never-retried hole: a torrent whose
+        // only future alerts are rename failures is idle/paused — nothing is
+        // in flight to name — and every event that can change the rename
+        // condition (user action, restart, completion) is itself an alert.
+        //
+        // Evidence for this filter: the naming pass end-to-end (rename
+        // primitive moving files, completion rename-back, resume carrying the
+        // renames) is proven by the `addremove` and `resume` selftest legs,
+        // and the plan's rules by PartFileNamingTests; the exclusion itself
+        // is a filter over the drain loop, not unit-testable without real
+        // libtorrent alerts (the test target cannot see LTAlertKind — it
+        // lives in the app target's bridging header), so its regression
+        // safety is the gates: build + XCTest + all six selftest legs, which
+        // exercise the real alert drain and naming path.
+        var touchedIDs: Set<TorrentID> = []
         for alert in alerts {
+            let id = Self.alertTorrentID(alert)
+            if let id, torrents[id] != nil, alert.kind != .fileRenameFailed {
+                touchedIDs.insert(id)
+            }
             // Piece 2j: the two resume-data kinds are handled here rather
             // than by mapAlert — the blob must be correlated to its pending
             // request and persisted BEFORE the event is emitted, because
@@ -583,6 +621,17 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 }
             }
         }
+        // ".part" naming pass: every torrent this pop touched gets its
+        // incomplete-file names reconciled (apply ".part" while incomplete,
+        // rename back at completion). Alert-driven, NOT polled: every state
+        // transition libtorrent makes posts state_changed_alert, so
+        // completion — the moment the rename-back must happen — always
+        // arrives here; a fresh add always posts add_torrent_alert; a magnet
+        // always posts metadata_received_alert. No periodic sweep means no
+        // idle CPU cost (the 2026-12-27 idle-CPU finding).
+        for id in touchedIDs {
+            enforcePartNaming(id)
+        }
         guard !events.isEmpty, let handler = eventHandler else { return }
         // Decision 2a-Q3(b) + EngineEvent.swift: delivery is a plain
         // @MainActor handler closure, NOT an AsyncStream. One Task per pop
@@ -590,6 +639,58 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         Task { @MainActor in
             for event in events {
                 handler(event)
+            }
+        }
+    }
+
+    // MARK: - ".part" partial-file naming (Enhancement, 2026-12-27)
+
+    /// Reconciles one torrent's file names against the ".part" naming rule
+    /// (PartFileNaming — the rule, the completion predicate and the
+    /// investigation record live there).
+    ///
+    /// Runs on the engine's serial queue from drainAlerts. The pass is
+    /// IDEMPOTENT by construction: the plan is computed from the CURRENT
+    /// names libtorrent reports (which survive restarts through the resume
+    /// data's "mapped_files" — write_resume_data.cpp:204, imported at add,
+    /// torrent.cpp:2050), so re-running it on an already-correct state plans
+    /// nothing, and a pass interrupted by quit is simply re-planned on the
+    /// next trigger (any alert for the torrent OTHER than its own rename-
+    /// failure alert, at latest the next state_changed when the torrent
+    /// completes).
+    ///
+    /// Failure honesty: a rename the bridge refuses (unknown torrent, no
+    /// metadata, bad index — all programming errors here) is logged to
+    /// stderr; a rename libtorrent's disk thread FAILS (file moved/locked/
+    /// permission) arrives as file_rename_failed_alert, is reported as an
+    /// EngineEvent.sessionLog AND stderr, and is re-planned on the torrent's
+    /// NEXT EXTERNAL alert — the failure alert itself deliberately does NOT
+    /// re-trigger this pass (drainAlerts excludes it from touchedIDs), so a
+    /// persistently failing rename logs once per external trigger instead of
+    /// re-attempting ~10 times a second forever. The retry still happens
+    /// because the current name is still unrenamed, so the plan still
+    /// contains it whenever ANY other alert arrives (state change, resume,
+    /// re-add — completion always posts state_changed_alert). The torrent
+    /// keeps downloading under whatever names it has until the rename
+    /// succeeds — the data is unaffected either way; only the on-disk name
+    /// is at stake.
+    private func enforcePartNaming(_ id: TorrentID) {
+        guard let session = session else { return }
+        // Metadata-less magnet: no file names exist yet — nothing to reconcile.
+        // (metadata_received_alert re-triggers this pass when names appear.)
+        guard let status = session.status(forTorrent: id), status.hasMetadata,
+              let files = session.files(forTorrent: id) else { return }
+        let complete = PartFileNaming.isComplete(stateRaw: status.stateRaw)
+        let renames = PartFileNaming.plan(
+            originalNames: files.map { $0.name },
+            currentNames: files.map { $0.currentName },
+            complete: complete)
+        guard !renames.isEmpty else { return }
+        for rename in renames {
+            if !session.renameFile(rename.index, toName: rename.newName, forTorrent: id) {
+                Self.logPersistenceFailure(
+                    "part-naming: bridge refused rename of file \(rename.index) "
+                        + "of \(id) to \(rename.newName)")
             }
         }
     }
@@ -641,6 +742,25 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             // EngineEvent.resumeDataSaved means "generated AND persisted",
             // which mapAlert alone cannot express.
             return nil
+        case .fileRenameFailed:
+            // ".part" naming (Enhancement, 2026-12-27): a rename the disk
+            // thread could not perform. Reported — never silent — through the
+            // EXISTING diagnostic channel (EngineEvent.sessionLog; the frozen
+            // event set has no rename-specific case, and adding one for a
+            // rare failure would grow the boundary for little gain) plus
+            // stderr, matching the engine's established "no throwing channel
+            // -> stderr" pattern (logPersistenceFailure / logLimitFailure).
+            // The torrent keeps its current names; the rename is re-planned
+            // on the torrent's NEXT EXTERNAL alert — this failure alert
+            // itself does not re-trigger enforcement (drainAlerts excludes it
+            // from touchedIDs), so a persistent failure logs once per
+            // external trigger, never self-sustains (enforcePartNaming's
+            // failure-retry rule).
+            let id = alertTorrentID(alert) ?? "<unknown>"
+            let message = "file rename failed for torrent \(id)"
+                + " file \(alert.fileIndex): \(alert.message)"
+            logPersistenceFailure(message)
+            return .sessionLog(message: message)
         case .log:
             return .sessionLog(message: alert.message)
         case .sessionError:

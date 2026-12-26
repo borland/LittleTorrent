@@ -109,14 +109,22 @@ enum SelfTest {
     }
 
     /// File-existence evidence for one path: "exists(<size>B)" or "ABSENT".
-    /// Used by the `scriptingeA` delete-files PASS lines (piece 3d's pattern,
-    /// piece 4b's check), which must print what is actually on disk, not
-    /// just an "ok".
+    /// Printed by the delete-files and ".part"-naming legs' PASS lines,
+    /// which must show what is actually on disk, not just an "ok".
+    ///
+    /// `fileExists` is checked FIRST on purpose: `URL.resourceValues(forKeys:)`
+    /// can hand back a STALE cached size for a path deleted microseconds ago
+    /// (reproduced on Darwin 27.3: `removeItem` then `resourceValues` still
+    /// reports the old fileSize while `fileExists` says false), which would
+    /// print "exists(<size>B)" for a file that is not there. The ".part"
+    /// legs label immediately after their deletes, so they hit exactly this
+    /// and their evidence must not contradict their own verdicts.
     static func existenceLabel(_ url: URL) -> String {
+        guard FileManager.default.fileExists(atPath: url.path) else { return "ABSENT" }
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
             return "exists(\(size)B)"
         }
-        return FileManager.default.fileExists(atPath: url.path) ? "exists" : "ABSENT"
+        return "exists"
     }
 
     /// One-line listing of a directory (files with sizes, subdirectories

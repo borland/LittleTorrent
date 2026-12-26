@@ -41,6 +41,10 @@ namespace {
 //                  torrent_paused_alert / torrent_resumed_alert (state moves)
 //   storage     -> save_resume_data_alert        (EngineEvent.resumeDataSaved)
 //                  save_resume_data_failed_alert (EngineEvent.resumeDataFailed)
+//                  file_renamed_alert / file_rename_failed_alert (".part"
+//                  naming, 2026-12-27: success dropped, failure reported as
+//                  LTAlertKindFileRenameFailed — both are storage-category,
+//                  alert_types.hpp:353-405)
 //   error       -> resume-data failures, session_error_alert (diagnostics)
 //   session_log -> log_alert                  (EngineEvent.sessionLog)
 //
@@ -195,6 +199,7 @@ bool hasPeerFlag(lt::peer_info const& info, Flag flag)
 @interface LTFile ()
 @property (nonatomic, readwrite) NSInteger index;
 @property (nonatomic, readwrite, copy) NSString *name;
+@property (nonatomic, readwrite, copy) NSString *currentName;
 @property (nonatomic, readwrite) long long size;
 @property (nonatomic, readwrite) long long downloaded;
 @end
@@ -252,6 +257,7 @@ bool hasPeerFlag(lt::peer_info const& info, Flag flag)
 @property (nonatomic, readwrite, copy) NSString *torrentID;
 @property (nonatomic, readwrite, copy) NSString *message;
 @property (nonatomic, readwrite) NSInteger stateRaw;
+@property (nonatomic, readwrite) NSInteger fileIndex;
 @property (nonatomic, readwrite, copy, nullable) NSData *resumeData;
 @end
 
@@ -270,6 +276,9 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     out.torrentID = torrentID;
     out.message = @"";
     out.stateRaw = -1;
+    // Only -FileRenameFailed alerts ever carry a file index (".part" naming
+    // Enhancement, 2026-12-27); every other kind leaves it -1.
+    out.fileIndex = -1;
     // Only -SaveResumeData alerts ever carry a blob (piece 2j); every other
     // kind leaves it nil.
     out.resumeData = nil;
@@ -831,6 +840,13 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // call onto the torrent's thread, so it is safe from the engine's serial
     // queue.
     std::vector<std::int64_t> downloaded = h.file_progress();
+    // ".part" naming (Enhancement, 2026-12-27): the renames recorded through
+    // torrent_handle::rename_file(), so each file can also report its CURRENT
+    // torrent-relative path (get_renamed_files + renamed_files::file_path,
+    // file_storage.hpp:791 — the documented way to view the current layout).
+    // With no renames recorded (the common case) file_path() falls back to
+    // file_storage::file_path(), i.e. currentName == name.
+    lt::renamed_files const renames = h.get_renamed_files();
     NSMutableArray<LTFile*>* out = [NSMutableArray arrayWithCapacity:(NSUInteger)numFiles];
     for (int i = 0; i < numFiles; ++i) {
         lt::file_index_t const index(i);
@@ -838,6 +854,7 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
         file.index = i;
         // file_path() with no save_path is the path inside the torrent.
         file.name = makeString(fs.file_path(index));
+        file.currentName = makeString(renames.file_path(fs, index));
         file.size = static_cast<long long>(fs.file_size(index));
         // The vector is documented as one-per-file; the bounds check keeps a
         // libtorrent version drift from reading past the end.
@@ -907,6 +924,46 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // job completes (see the header's TIMING note). libtorrent's own
     // fix_priorities() clamps out-of-range values and forces pad files to 0.
     h.prioritize_files(values);
+    return YES;
+}
+
+- (BOOL)renameFile:(NSInteger)index toName:(NSString *)newName forTorrent:(NSString *)infoHash
+{
+    lt::torrent_handle h = [self handleForInfoHash:infoHash];
+    if (!h.is_valid()) {
+        return NO;
+    }
+    std::shared_ptr<const lt::torrent_info> ti = h.torrent_file();
+    if (!ti) {
+        fprintf(stderr, "LTSession: renameFile: torrent has no metadata\n");
+        return NO;
+    }
+    // Range-check here rather than letting libtorrent's assert catch it:
+    // torrent::rename_file returns silently on an out-of-range index
+    // (torrent.cpp:9429-9431 "avoid indexing fs out of bounds in release
+    // builds"), which would look like a refused write with no reason.
+    if (index < 0 || index >= ti->layout().num_files()) {
+        fprintf(stderr, "LTSession: renameFile: index %ld out of range (0..%d)\n",
+                (long)index, ti->layout().num_files() - 1);
+        return NO;
+    }
+    // rename_file's documented contract: new_name must not be empty
+    // (torrent_handle.hpp:1421).
+    if (newName.length == 0) {
+        fprintf(stderr, "LTSession: renameFile: empty new name refused\n");
+        return NO;
+    }
+    const char* utf8 = newName.UTF8String;
+    if (utf8 == nullptr) {
+        fprintf(stderr, "LTSession: renameFile: name not UTF-8 encodable\n");
+        return NO;
+    }
+    // ASYNCHRONOUS: the rename runs on libtorrent's disk thread; completion
+    // is reported by file_renamed_alert (dropped) or file_rename_failed_alert
+    // (LTAlertKindFileRenameFailed), and the new name becomes visible through
+    // -filesForTorrent:'s currentName only when the job completes (the header's
+    // TIMING note).
+    h.rename_file(lt::file_index_t(static_cast<int>(index)), std::string(utf8));
     return YES;
 }
 
@@ -1359,6 +1416,18 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
             lt::alert_cast<lt::save_resume_data_failed_alert>(alert)) {
         LTAlert* out = makeAlert(LTAlertKindSaveResumeDataFailed, hexInfoHash(a->handle));
         out.message = errorMessage(a->error);
+        return out;
+    }
+    if (lt::file_rename_failed_alert* a =
+            lt::alert_cast<lt::file_rename_failed_alert>(alert)) {
+        // ".part" naming (Enhancement, 2026-12-27): the failure-honesty
+        // channel for torrent_handle::rename_file. message() is the alert's
+        // documented accessor and carries the filesystem error reason; the
+        // file index rides fileIndex so the engine can name the file.
+        LTAlert* out = makeAlert(LTAlertKindFileRenameFailed, hexInfoHash(a->handle));
+        std::string message = a->message();
+        out.message = makeString(message);
+        out.fileIndex = static_cast<NSInteger>(static_cast<int>(a->index));
         return out;
     }
     if (lt::log_alert* a = lt::alert_cast<lt::log_alert>(alert)) {

@@ -115,6 +115,12 @@ extension SelfTest {
     /// The fixture directory is passed by scripts/run-selftest.sh via
     /// LT_FIXTURE_DIR (the app bundle deliberately does not contain test
     /// fixtures).
+    ///
+    /// A later leg (2026-12-27, ".part" naming Enhancement) adds the
+    /// REAL-engine proof of the partial-file feature — part-apply,
+    /// part-remove-deletes and part-complete — on a hand-built local
+    /// torrent (partproofTorrentData()), so it needs no fixture and no
+    /// network; see the leg's inline comment.
     static func addremoveScenario(_ scenario: String) -> Bool {
         let expectedMagnetID = "f6a86eee64d65f3f970f22f64e584dfbf3a76d84"
         let alpineMagnet = "magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso"
@@ -337,6 +343,127 @@ extension SelfTest {
                              + "file-remove count=\(countAfterFileRemove)")
                 ok = ok && removeOK
 
+                // (4) ".part" partial-file naming leg (Enhancement,
+                // 2026-12-27). The REAL-engine proof the FakeEngine doubles
+                // and the XCTest pure-logic tests cannot give: that
+                // torrent_handle::rename_file actually moves the file on
+                // disk, that the engine's alert-loop pass applies it, that
+                // remove-with-data deletes the ".part" name (libtorrent's
+                // storage deletes through the rename layer — names(),
+                // pread_storage.cpp:361), and that COMPLETION renames back.
+                //
+                // Deterministic and offline by construction: a hand-built
+                // single-file v1 torrent (partproofTorrentData(), no announce
+                // key — no tracker traffic, the test1 fixture's pattern) whose
+                // one file's content is precomputable (32768 zero bytes, one
+                // piece). Three sub-checks:
+                //  - part-apply: the data file is written under its CANONICAL
+                //    name and the torrent added PAUSED (no checking can race
+                //    the rename); the engine's pass must physically rename it
+                //    to "partproof.bin.part".
+                //  - part-remove-deletes: remove with deleteFiles:true while
+                //    the file is ".part" — the ".part" file must be deleted
+                //    (the remove-with-data interaction audit, on disk).
+                //  - part-complete: data rewritten, added paused (".part"
+                //    again), then resumed — libtorrent checks through the
+                //    rename layer, finds the valid data, goes seeding, and
+                //    the engine's pass must rename it BACK to the canonical
+                //    name at the exact fixture size.
+                let partDir = tempDir.appendingPathComponent(
+                    "part-naming", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: partDir, withIntermediateDirectories: true)
+                let partproofCanonical = partDir.appendingPathComponent("partproof.bin")
+                let partproofPartial = partDir.appendingPathComponent("partproof.bin.part")
+                let partproofContent = Data(repeating: 0x00, count: 32768)
+                let partproofData = partproofTorrentData()
+
+                // -- part-apply ------------------------------------------------
+                try partproofContent.write(to: partproofCanonical)
+                let partproofID = try await engine.addTorrent(
+                    data: partproofData,
+                    options: TorrentAddOptions(savePath: partDir, paused: true))
+                var applyWaited = 0.0
+                while applyWaited < 4,
+                      !Self.diskFileExists(partproofPartial) || Self.diskFileExists(partproofCanonical) {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    applyWaited += 0.1
+                }
+                let applyOK = Self.diskFileExists(partproofPartial)
+                    && !Self.diskFileExists(partproofCanonical)
+                report(scenario, "part-apply", passed: applyOK,
+                       detail: "id=\(partproofID) paused-add; on-disk "
+                             + "partproof.bin.part=\(existenceLabel(partproofPartial)) "
+                             + "partproof.bin=\(existenceLabel(partproofCanonical)) "
+                             + "want partial present + canonical gone "
+                             + "waitedS=\(seconds(applyWaited))")
+                ok = ok && applyOK
+
+                // -- part-remove-deletes ----------------------------------------
+                try await engine.removeTorrent(id: partproofID, deleteFiles: true)
+                var deleteWaited = 0.0
+                while deleteWaited < 3, Self.diskFileExists(partproofPartial) {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    deleteWaited += 0.1
+                }
+                // Stability window (the keep-files leg's pattern) BEFORE the
+                // report: a wrongly-triggered or LATE delete lands inside it,
+                // so the reported verdict already includes it.
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                let deleteOK = !Self.diskFileExists(partproofPartial)
+                    && !Self.diskFileExists(partproofCanonical)
+                report(scenario, "part-remove-deletes", passed: deleteOK,
+                       detail: "removeFlag=deleteFiles:true while file is .part; "
+                             + "partproof.bin.part=\(existenceLabel(partproofPartial)) "
+                             + "partproof.bin=\(existenceLabel(partproofCanonical)) "
+                             + "want both gone after 1s stability "
+                             + "waitedS=\(seconds(deleteWaited))")
+                ok = ok && deleteOK
+
+                // -- part-complete ---------------------------------------------
+                try partproofContent.write(to: partproofCanonical)
+                let partproofID2 = try await engine.addTorrent(
+                    data: partproofData,
+                    options: TorrentAddOptions(savePath: partDir, paused: true))
+                var reapplyWaited = 0.0
+                while reapplyWaited < 4, !Self.diskFileExists(partproofPartial) {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    reapplyWaited += 0.1
+                }
+                let reapplied = Self.diskFileExists(partproofPartial)
+                // Resume: libtorrent checks THROUGH the rename layer (the
+                // renamed name is what the disk jobs resolve), finds the
+                // valid data, transitions to seeding, and the engine's
+                // state-triggered pass renames back.
+                if let partproofTorrent = await engine.torrent(id: partproofID2) {
+                    try await partproofTorrent.resume()
+                }
+                var completeWaited = 0.0
+                while completeWaited < 6,
+                      !Self.diskFileExists(partproofCanonical)
+                      || Self.diskFileExists(partproofPartial) {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    completeWaited += 0.1
+                }
+                let completeSizeOK = (try? partproofCanonical
+                    .resourceValues(forKeys: [.fileSizeKey]))?.fileSize == 32768
+                let completeOK = reapplied
+                    && Self.diskFileExists(partproofCanonical)
+                    && !Self.diskFileExists(partproofPartial)
+                    && completeSizeOK
+                report(scenario, "part-complete", passed: completeOK,
+                       detail: "id=\(partproofID2) reapplied=\(reapplied) "
+                             + "then resume + check-through-rename-layer; on-disk "
+                             + "partproof.bin=\(existenceLabel(partproofCanonical)) "
+                             + "size=\((try? partproofCanonical.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(String.init) ?? "nil") "
+                             + "want 32768; partproof.bin.part=\(existenceLabel(partproofPartial)) "
+                             + "want gone; waitedS=\(seconds(completeWaited))")
+                ok = ok && completeOK
+
+                // Leave the session empty (hygiene; the counts above were
+                // captured before this torrent existed).
+                try await engine.removeTorrent(id: partproofID2, deleteFiles: false)
+
                 await engine.stop()
             } catch {
                 report(scenario, "execution", passed: false, detail: "error: \(error)")
@@ -459,9 +586,12 @@ extension SelfTest {
 
     /// `resume` (piece 2j): fastresume data round-trips through the alert
     /// loop, a re-add genuinely CONSUMES the blob, and session state
-    /// persists across an engine restart.
+    /// persists across an engine restart. A fifth check (2026-12-27,
+    /// ".part" naming Enhancement) pins the RESUME-CONSISTENCY half of the
+    /// partial-file feature: the engine's ".part" renames are visible via
+    /// files() and persist through the blob's "mapped_files" key.
     ///
-    /// ## Four checks
+    /// ## Four checks (+ the part-names-in-blob leg)
     ///  1. `blob-nonempty` — request resume data for the fixture (a
     ///     multi-file torrent: name `test1`, 4 files) and require the
     ///     delivered blob to be non-empty, to contain the fixture's
@@ -589,6 +719,27 @@ extension SelfTest {
                         waited += 0.1
                     }
 
+                    // ".part" naming (Enhancement, 2026-12-27): wait until
+                    // the engine's alert-driven pass has renamed the
+                    // fixture's files. files() reports CURRENT names
+                    // (TorrentFile.name — LibTorrentTorrent.mapFile maps
+                    // LTFile.currentName), so the ".part" suffix is
+                    // observable at the ENGINE level, not just on disk
+                    // (nothing is on disk here — the fixture has no data).
+                    // The add_torrent_alert trigger makes this near-
+                    // immediate; the bound keeps a broken trigger a failure.
+                    var partWaited = 0.0
+                    var partNames: [TorrentFile] = []
+                    while partWaited < 4 {
+                        partNames = (try? await torrent.files()) ?? []
+                        if !partNames.isEmpty,
+                           partNames.allSatisfy({ $0.name.hasSuffix(".part") }) { break }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        partWaited += 0.1
+                    }
+                    let filesPartOK = !partNames.isEmpty
+                        && partNames.allSatisfy({ $0.name.hasSuffix(".part") })
+
                     // Seed the resume state: deselect the torrent's first
                     // file. The baseline read first proves the write below
                     // changed something (the files scenario's pattern); the
@@ -636,6 +787,37 @@ extension SelfTest {
                                  + "infoDictFragment(\(infoDictFragment))=\(hasInfoDict) "
                                  + "waitedS=\(waitText)")
                     ok = ok && blobOK
+
+                    // ".part" naming leg (Enhancement, 2026-12-27): the
+                    // engine's ".part" pass has renamed the fixture's files
+                    // by the time this blob was requested (the add's
+                    // add_torrent_alert triggered it; the polls above span
+                    // several alert-loop ticks), and the renames PERSIST
+                    // through the resume data — write_resume_data.cpp:204-214
+                    // exports them under the "mapped_files" key. So the blob
+                    // must carry both the key and a ".part" name. This is the
+                    // resume-consistency proof: on re-add libtorrent imports
+                    // these (torrent.cpp:2050) and its hash-check resolves
+                    // names THROUGH them (torrent.cpp:2171), so a ".part"
+                    // file on disk still matches its resume data. (The
+                    // physical-rename and rename-back halves are proven by
+                    // `addremove`'s part-apply / part-complete legs; the
+                    // re-add consumption side is proven by check (2)'s
+                    // priority discriminator plus this fragment.)
+                    let hasMappedFiles = text.contains("mapped_files")
+                    let hasPartName = text.contains(".part")
+                    let partBlobOK = hasMappedFiles && hasPartName && filesPartOK
+                    let partNamesText = partNames.map { $0.name }.joined(separator: ",")
+                    report(scenario, "part-names-in-blob", passed: partBlobOK,
+                           detail: "id=\(torrentID) filesCurrentNames=[\(partNamesText)] "
+                                 + "allSuffixPart=\(filesPartOK) "
+                                 + "mapped_filesKey=\(hasMappedFiles) "
+                                 + "partSuffix=\(hasPartName) "
+                                 + "want all: the engine's .part renames are visible "
+                                 + "via files() and persist through resume data "
+                                 + "(write_resume_data.cpp:204) waitedS="
+                                 + seconds(partWaited))
+                    ok = ok && partBlobOK
                 } catch {
                     report(scenario, "blob-nonempty", passed: false,
                            detail: "id=\(torrentID) threw: \(error)")
@@ -789,5 +971,38 @@ extension SelfTest {
         }
         semaphore.wait()
         return outcome.value
+    }
+
+    // MARK: - ".part" naming leg helpers (Enhancement, 2026-12-27)
+
+    /// Whether a path exists on disk (the ".part" leg's observation point —
+    /// the physical rename is the proof, so the leg looks at the filesystem,
+    /// not at engine queries).
+    static func diskFileExists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// The bytes of a minimal single-file v1 `.torrent` for the ".part"
+    /// selftest leg: one file "partproof.bin", 32768 bytes of 0x00, ONE piece
+    /// of 32768, no announce key (no tracker traffic — the test1 fixture's
+    /// pattern, so the leg is deterministic and offline).
+    ///
+    /// The piece hash is the SHA-1 of 32768 zero bytes, precomputed on this
+    /// host with `dd if=/dev/zero bs=32768 count=1 | shasum -a 1` =
+    /// 5188431849b4613152fd7bdba6a3ff0a4fd6424b (the bytes below, in order).
+    /// Bencode dict keys must be sorted: "length" < "name" < "piece length" <
+    /// "pieces" (the space 0x20 in "piece length" sorts before 's' 0x73, so
+    /// "piece length" precedes "pieces"). Structure: d 4:info d <info> e e.
+    static func partproofTorrentData() -> Data {
+        let sha1OfZeros: [UInt8] = [
+            0x51, 0x88, 0x43, 0x18, 0x49, 0xb4, 0x61, 0x31, 0x52, 0xfd,
+            0x7b, 0xdb, 0xa6, 0xa3, 0xff, 0x0a, 0x4f, 0xd6, 0x42, 0x4b,
+        ]
+        var out = Data((
+            "d4:infod6:lengthi32768e4:name13:partproof.bin"
+                + "12:piece lengthi32768e6:pieces20:").utf8)
+        out.append(contentsOf: sha1OfZeros)
+        out.append(Data("ee".utf8))
+        return out
     }
 }
