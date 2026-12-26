@@ -11,6 +11,8 @@ You are the **orchestrator** for LittleTorrent at `/Users/orion/PersonalDev/Litt
 
 **House discipline (include in subagent briefs):** build via `xcodebuild -project app/LittleTorrent.xcodeproj -scheme LittleTorrent -derivedDataPath build/DerivedData -configuration Debug build`; XCTest via scheme `LittleTorrentTests` (baseline = the count in the newest checkpoint entry); selftests via `./scripts/run-selftest.sh <scenario>` — 6 scenarios (session, addremove, alerts, resume, scriptingeA, library). `/usr/bin/grep` only (bare grep silently fails). Positive-evidence-only reporting (every negative claim needs a positive control). Comments are contract (stale docs = finding). The `Engine/` protocol surface is frozen except authorizations recorded in `decisions.md`. F12 discipline: tests never touch the real resume dir (baseline shas recorded in decisions.md). TCC blocks agent screenshots/UI scripting — structural proof plus user-eyeball is the standard. Routine mechanical runs (builds/test sweeps) may be delegated to `qwen4-low`.
 
+**Project phase (user, 2026-12-27): the main buildout is COMPLETE** — all plan.md steps 1–7 are done (steps 6–7 manually by the user; their breakdown files deleted). From here on, ALL work flows through the backlog below; the step sequence and just-in-time decomposition rule are retired.
+
 ---
 
 LittleTorrent is a native macOS BitTorrent client being built from scratch in **Swift + SwiftUI**. It exists because existing clients fail on two axes: Transmission (ugly UI; hangs 30+ s on quit) and qBittorrent (janky cross-platform Qt UI). The goal is a polished, first-class Mac app with a battle-tested torrent core, running as a **single self-contained in-process app** — no daemons, gone the instant you quit.
