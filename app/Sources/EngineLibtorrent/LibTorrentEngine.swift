@@ -1,42 +1,28 @@
 import Foundation
 
-// LibTorrent engine implementation (piece 2d).
+// LibTorrent engine implementation.
 //
-// Decision 2a-Q1(a): this directory (app/Sources/EngineLibtorrent/) is the
-// ONLY Swift code permitted to touch the Obj-C++ bridge. The boundary is
-// enforced by audit greps, not the compiler.
+// This directory is the ONLY Swift code permitted to touch the Obj-C++
+// bridge — the boundary is enforced by audit greps, not the compiler.
 //
-// The engine conforms to the frozen 2b `TorrentEngine` protocol. Piece 2d
-// implements lifecycle (start/stop), engine info, and capabilities by wrapping
-// `LTSession`; piece 2e implements add/remove and the torrent-access lookups
-// (handle objects live in LibTorrentTorrent.swift); piece 2f implements the
-// alert loop that turns bridge alerts into `EngineEvent` deliveries; piece 2i
-// implements the four session-wide speed-limit members and applies the frozen
-// SessionSettings' queuing limits at start; piece 2j implements session-state
-// persistence (start loads / stop saves under SessionSettings.resumeDirectory,
-// saveSessionState()), the resume-data request correlation in the alert loop,
-// and consumes SessionSettings.listenPort. The protocol surface itself is
-// never changed from here (frozen at 2b's commit).
-//
-// Decision 2a-Q3(b): ONE serial DispatchQueue owns all libtorrent/bridge
-// session access; the public API is `async`; events are delivered to
-// `@MainActor` handler closures by the 200 ms alert-popping loop below
-// (idle-CPU gating, 2026-12-27: the loop is CANCELLED while nothing needs
-// it — see `needsAttention` / `wakeAlertLoop` — and re-armed by every
-// state-affecting mutation). The protocol's synchronous properties
-// (engineInfo, capabilities) resolve stateless bridge facts once at init —
-// they touch no session state, so they need no queue.
+// ONE serial DispatchQueue owns all libtorrent/bridge session access; the
+// public API is `async`; events are delivered to `@MainActor` handler
+// closures by the 200 ms alert-popping loop below. The loop is CANCELLED
+// while nothing needs it (see `needsAttention` / `wakeAlertLoop`) and
+// re-armed by every state-affecting mutation. The protocol's synchronous
+// properties (engineInfo, capabilities) resolve stateless bridge facts once
+// at init — they touch no session state, so they need no queue.
 
 // MARK: - Errors
 
 /// Implementation-level errors for `LibTorrentEngine`. Deliberately NOT part
-/// of the frozen protocol surface — protocol callers only ever see `Error`.
+/// of the protocol surface — protocol callers only ever see `Error`.
 enum LibTorrentEngineError: Error {
     /// `start(settings:)` called while a session is already running.
     case alreadyRunning
     /// The bridge reported session construction failure (reason on stderr).
     case sessionStartFailed
-    /// A protocol member owned by a later piece was called before it landed.
+    /// A protocol member was called that this engine does not implement.
     case notImplemented(member: String)
     /// An add/remove/lookup member was called without a running session.
     case sessionNotRunning
@@ -50,96 +36,93 @@ enum LibTorrentEngineError: Error {
     /// refused the query).
     case statusFailed(id: TorrentID)
     /// A per-torrent file-list query failed (torrent removed, no metadata yet,
-    /// or the bridge refused the query) — piece 2g.
+    /// or the bridge refused the query).
     case fileQueryFailed(id: TorrentID)
-    /// A per-torrent file-priority query failed — piece 2g.
+    /// A per-torrent file-priority query failed.
     case prioritiesQueryFailed(id: TorrentID)
     /// `setFileSelection(indices:enabled:)` was given an index outside
     /// `[0, fileCount)` — the protocol's "throws if an index is out of range".
     case invalidFileIndex(id: TorrentID, index: Int)
-    /// The bridge refused a file-priority write — piece 2g.
+    /// The bridge refused a file-priority write.
     case fileSelectionFailed(id: TorrentID)
     /// A per-torrent piece-status query failed (torrent removed, no metadata
-    /// yet, or the bridge refused the query) — piece 2g.
+    /// yet, or the bridge refused the query).
     case pieceQueryFailed(id: TorrentID)
     /// A per-torrent piece-availability query failed (torrent removed, no
-    /// metadata yet, or the bridge refused the query) — availability-grid
-    /// redux, 2026-12-26. An EMPTY result is NOT a failure: it is the
-    /// honest "engine is not tracking availability" answer.
+    /// metadata yet, or the bridge refused the query). An EMPTY result is
+    /// NOT a failure: it is the honest "engine is not tracking availability"
+    /// answer.
     case pieceAvailabilityQueryFailed(id: TorrentID)
     /// A per-torrent peer-list query failed (torrent removed, or the bridge
-    /// refused the query) — piece 2h. An EMPTY peer list is not a failure: it
-    /// is the normal state for a torrent that cannot announce.
+    /// refused the query). An EMPTY peer list is not a failure: it is the
+    /// normal state for a torrent that cannot announce.
     case peerQueryFailed(id: TorrentID)
     /// A per-torrent tracker-list query failed (torrent removed, or the bridge
-    /// refused the query) — piece 2h. An EMPTY tracker list is not a failure:
-    /// it is the honest answer for a torrent with no announce URL.
+    /// refused the query). An EMPTY tracker list is not a failure: it is the
+    /// honest answer for a torrent with no announce URL.
     case trackerQueryFailed(id: TorrentID)
-    /// The bridge refused a session-wide rate-limit write (no running session)
-    /// — piece 2i. The protocol's `setGlobal*Limit` members are NOT throwing,
+    /// The bridge refused a session-wide rate-limit write (no running
+    /// session). The protocol's `setGlobal*Limit` members are NOT throwing,
     /// so this is recorded on stderr rather than surfaced; it exists so the
     /// failure is not silent in the code path that logs it.
     case globalLimitFailed(kind: String)
-    /// The bridge refused a per-torrent rate-limit write — piece 2i.
+    /// The bridge refused a per-torrent rate-limit write.
     case limitChangeFailed(id: TorrentID, kind: String)
     /// A per-torrent rate-limit query could not be answered (torrent removed,
-    /// or the bridge refused the query) — piece 2i.
+    /// or the bridge refused the query).
     case limitQueryFailed(id: TorrentID, kind: String)
-    /// The bridge refused a pause request — piece 2i.
+    /// The bridge refused a pause request.
     case pauseFailed(id: TorrentID)
-    /// The bridge refused a resume request — piece 2i.
+    /// The bridge refused a resume request.
     case resumeFailed(id: TorrentID)
-    /// The bridge refused a queue-position move or auto-manage toggle —
-    /// piece 2i.
+    /// The bridge refused a queue-position move or auto-manage toggle.
     case queueOperationFailed(id: TorrentID, operation: String)
     /// `setQueuePosition(_:)` was given a negative position — the protocol's
     /// "throws if the position is invalid".
     case invalidQueuePosition(id: TorrentID, position: Int)
     /// The bridge refused a resume-data request (no session, or the torrent
-    /// is unknown/already removed) — piece 2j.
+    /// is unknown/already removed).
     case resumeDataRequestFailed(id: TorrentID)
     /// A resume-data request was made while one was already pending for the
-    /// same torrent — piece 2j. libtorrent posts one alert per request, so
-    /// correlating two concurrent alerts by torrent id would be ambiguous.
+    /// same torrent. libtorrent posts one alert per request, so correlating
+    /// two concurrent alerts by torrent id would be ambiguous.
     case resumeDataAlreadyPending(id: TorrentID)
-    /// A resume-data request received no alert within the bounded window —
-    /// piece 2j. A request that silently never resolves is worse than one
-    /// that errors, so the registry's per-request timer fails it rather than
-    /// letting the caller hang forever.
+    /// A resume-data request received no alert within the bounded window. A
+    /// request that silently never resolves is worse than one that errors,
+    /// so the registry's per-request timer fails it rather than letting the
+    /// caller hang forever.
     case resumeDataTimedOut(id: TorrentID)
     /// libtorrent answered a resume-data request with a
-    /// `save_resume_data_failed_alert`; `message` is libtorrent's reason —
-    /// piece 2j. The same reason is also surfaced as
-    /// `EngineEvent.resumeDataFailed`.
+    /// `save_resume_data_failed_alert`; `message` is libtorrent's reason.
+    /// The same reason is also surfaced as `EngineEvent.resumeDataFailed`.
     case resumeDataGenerationFailed(id: TorrentID, message: String)
     /// The session was stopped while a resume-data request was still
-    /// pending — piece 2j. No further alert can arrive after teardown, so
-    /// the request is failed rather than hung.
+    /// pending. No further alert can arrive after teardown, so the request
+    /// is failed rather than hung.
     case resumeDataSessionStopped(id: TorrentID)
-    /// Session state could not be written to the resume directory — piece
-    /// 2j. `stop()` is non-throwing in the frozen protocol, so its own write
-    /// failure is logged to stderr instead of surfaced; this case is what
-    /// the explicit `saveSessionState()` throws.
+    /// Session state could not be written to the resume directory.
+    /// `stop()` is non-throwing, so its own write failure is logged to
+    /// stderr instead of surfaced; this case is what the explicit
+    /// `saveSessionState()` throws.
     case sessionStateWriteFailed
 }
 
-// MARK: - Pending resume-data requests (piece 2j)
+// MARK: - Pending resume-data requests
 
 /// Correlates in-flight `save_resume_data` requests with the alerts that
 /// answer them.
 ///
 /// Why this exists: `torrent_handle::save_resume_data()` is ASYNCHRONOUS —
 /// the blob arrives later as a `save_resume_data_alert` through the engine's
-/// alert loop, while the frozen protocol delivers it as the completion of
-/// `Torrent.saveResumeData()`. The 2b event set's `resumeDataSaved(id:)`
-/// carries no blob, so the engine must map the incoming alert back to the
-/// request that produced it: this table keys pending continuations by
-/// TorrentID and is drained from inside `drainAlerts`.
+/// alert loop, while the protocol delivers it as the completion of
+/// `Torrent.saveResumeData()`. `EngineEvent.resumeDataSaved(id:)` carries no
+/// blob, so the engine must map the incoming alert back to the request that
+/// produced it: this table keys pending continuations by TorrentID and is
+/// drained from inside `drainAlerts`.
 ///
 /// No request hangs forever: every registration schedules a bounded timer
 /// on the engine's serial queue that fails the request with
-/// `resumeDataTimedOut` if no alert has completed it by then (a resume-data
-/// request that silently never resolves is worse than one that errors). The
+/// `resumeDataTimedOut` if no alert has completed it by then. The
 /// per-request token guards against a stale timer cancelling a NEWER request
 /// that replaced this one after a timeout fired.
 ///
@@ -158,21 +141,20 @@ final class ResumeRequestRegistry: @unchecked Sendable {
     private let queue: DispatchQueue
     /// Bounded window for one request, in seconds. libtorrent answers a
     /// well-formed request in well under a second (the alert loop pops every
-    /// ~200 ms while armed — idle-CPU gating, 2026-12-27); the bound exists
-    /// so a missing or misattributed alert fails the request instead of
-    /// hanging the caller.
+    /// ~200 ms while armed); the bound exists so a missing or misattributed
+    /// alert fails the request instead of hanging the caller.
     private let timeout: TimeInterval
 
     private let lock = NSLock()
     private var pending: [TorrentID: Pending] = [:]
 
-    /// Whether any request is in flight (idle-CPU gating, 2026-12-27): the
-    /// engine's alert-loop gate keeps the loop armed while a resume-data
-    /// request is pending — its completing alert can ONLY be drained by the
-    /// loop, so disarming mid-flight would fail the request via the timeout
-    /// instead of delivering the blob (the quit path's persistTorrentStates
-    /// requests blobs for torrents that may all be held/paused, i.e. the
-    /// attention set may be empty exactly when this matters).
+    /// Whether any request is in flight: the engine's alert-loop gate keeps
+    /// the loop armed while a resume-data request is pending — its
+    /// completing alert can ONLY be drained by the loop, so disarming
+    /// mid-flight would fail the request via the timeout instead of
+    /// delivering the blob (the quit path's persistTorrentStates requests
+    /// blobs for torrents that may all be held/paused, i.e. the attention
+    /// set may be empty exactly when this matters).
     var hasPending: Bool {
         lock.lock(); defer { lock.unlock() }
         return !pending.isEmpty
@@ -254,7 +236,7 @@ final class ResumeRequestRegistry: @unchecked Sendable {
 
 final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
 
-    // Decision 2a-Q3(b): every LTSession call happens on this serial queue.
+    // Every LTSession call happens on this serial queue.
     private let queue = DispatchQueue(label: "engine.libtorrent.serial")
 
     // Queue-confined state: every read and write happens inside a `queue.async`
@@ -266,18 +248,16 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     private var eventHandler: EngineEventHandler?
     // TorrentID -> handle object, queue-confined like everything above.
     private var torrents: [TorrentID: LibTorrentTorrent] = [:]
-    // The 200 ms alert-popping timer (decision 2a-Q3(b); cadence raised from
-    // ~100 ms by the 2026-12-27 idle-CPU requirement). Armed in start(),
-    // cancelled in stop() — AND cancelled by the idle gate below whenever no
-    // torrent needs attention and no resume-data request is pending;
-    // queue-confined like everything above.
+    // The 200 ms alert-popping timer. Armed in start(), cancelled in
+    // stop() — AND cancelled by the idle gate below whenever no torrent
+    // needs attention and no resume-data request is pending; queue-confined
+    // like everything above.
     private var alertTimer: DispatchSourceTimer?
 
-    // Idle-CPU gating (2026-12-27 requirement: "only run the timer when there
-    // is at least one active torrent"): the torrents the alert loop must keep
-    // running FOR. Queue-confined. CONSERVATIVE BY DESIGN (over-approximates
-    // "active" — a stale `true` costs CPU, a stale `false` would STARVE the
-    // loop, so every uncertain path inserts):
+    // Idle-CPU gating: the torrents the alert loop must keep running FOR.
+    // Queue-confined. CONSERVATIVE BY DESIGN (over-approximates "active" — a
+    // stale `true` costs CPU, a stale `false` would STARVE the loop, so
+    // every uncertain path inserts):
     //  - an add seeds the set from ONE status probe (skipped only for a
     //    torrent that is DEFINITIVELY idle: paused AND not auto-managed —
     //    the held shape (out of the queue manager's hands) libtorrent's
@@ -293,21 +273,16 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     //    idle observation (a bare pause() on an auto-managed torrent reads
     //    .queued — queue-manager-eligible — and MUST stay: the queue manager
     //    may start it with no user action, and that promotion arrives as an
-    //    alert this loop must drain). NOTE (2026-12-27 pause/stop fix): the
-    //    app's Pause action no longer takes this path — it clears
-    //    auto-manage first, so its pause reads .paused and drops here; the
-    //    engine's own bare pause() semantics are unchanged.
+    //    alert this loop must drain).
     // Removal from the set happens ONLY on a positive definitely-idle
     // observation or removal of the torrent — never on a guess. The set
     // emptying (with no pending resume request) is what cancels the timer;
     // `wakeAlertLoop()` re-arms it from every mutation.
     private var needsAttention: Set<TorrentID> = []
 
-    /// The alert-loop cadence in seconds (200 ms — the 2026-12-27 idle-CPU
-    /// requirement, raised from 100 ms; the rename-latency doubling this
-    /// causes was reviewed and ruled harmless). Exposed for the unit pin
-    /// `testAlertDrainIntervalIs200Milliseconds` (reading the static never
-    /// touches the bridge — no session needed in tests).
+    /// The alert-loop cadence in seconds. Exposed for the unit pin
+    /// `testAlertDrainIntervalIs200Milliseconds` — reading the static never
+    /// touches the bridge, so tests need no session.
     static let alertTimerInterval: TimeInterval = 0.2
 
     /// Ids whose attention-set membership was seeded by a MUTATION or an add
@@ -354,13 +329,13 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    // Piece 2j: correlates save_resume_data alerts with the pending
-    // saveResumeData() requests they answer (see ResumeRequestRegistry).
-    // Shared with every LibTorrentTorrent handle this engine creates.
+    // Correlates save_resume_data alerts with the pending saveResumeData()
+    // requests they answer (see ResumeRequestRegistry). Shared with every
+    // LibTorrentTorrent handle this engine creates.
     private let resumeRegistry: ResumeRequestRegistry
 
-    // Piece 2j persistence layout, under SessionSettings.resumeDirectory.
-    // The `resume` selftest asserts on these names, so they are the single
+    // Persistence layout, under SessionSettings.resumeDirectory. The
+    // `resume` selftest asserts on these names, so they are the single
     // source of truth rather than a duplicated literal.
     /// File name of the persisted session state (settings + DHT state).
     static let sessionStateFileName = "session-state.dat"
@@ -389,8 +364,8 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         if bridgeCaps.peerEncryptionMSEPE { caps.insert(.peerEncryptionMSEPE) }
         if bridgeCaps.httpsTrackers { caps.insert(.httpsTrackers) }
         capabilitiesValue = caps
-        // Piece 2j: expiry timers fire on the same serial queue that owns
-        // every other bridge access (decision 2a-Q3(b)).
+        // Expiry timers fire on the same serial queue that owns every other
+        // bridge access.
         resumeRegistry = ResumeRequestRegistry(queue: queue)
     }
 
@@ -410,10 +385,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.alreadyRunning)
                     return
                 }
-                // Piece 2j: the resume directory is the engine's persistence
-                // home. The protocol says the engine creates it when absent,
-                // and start() throws on an unusable path — a directory that
-                // cannot be created is exactly that.
+                // The protocol says the engine creates the resume directory
+                // when absent, and start() throws on an unusable path — a
+                // directory that cannot be created is exactly that.
                 do {
                     try FileManager.default.createDirectory(
                         at: settings.resumeDirectory, withIntermediateDirectories: true)
@@ -424,30 +398,19 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.sessionStartFailed)
                     return
                 }
-                // Piece 2j: load persisted session state when present (the
-                // protocol: start "loads persisted session state from
-                // settings.resumeDirectory when present"). Torrents are NOT
-                // part of session state — libtorrent documents that they must
-                // be restored separately — so a reload starts with zero live
-                // torrents; the per-torrent blobs in the same directory are
-                // the inputs for re-adding them.
+                // Load persisted session state when present. Torrents are
+                // NOT part of session state — libtorrent documents that they
+                // must be restored separately — so a reload starts with zero
+                // live torrents; the per-torrent blobs in the same directory
+                // are the inputs for re-adding them.
                 let stateURL = settings.resumeDirectory
                     .appendingPathComponent(LibTorrentEngine.sessionStateFileName)
                 let stateData = try? Data(contentsOf: stateURL)
-                // Piece 2i: the frozen SessionSettings DOES carry the three
-                // queuing limits, so they are applied here rather than left
-                // unconsumed. `nil` becomes -1 — which since the 2026-12-27
-                // queue-management enhancement is libtorrent's documented
-                // UNLIMITED sentinel passed THROUGH to the settings pack
-                // (settings_pack.hpp @ 87b77c0:1403), matching the frozen
-                // surface's own "nil = no engine-level cap" wording. (The
-                // bridge's earlier "-1 = unspecified, keep libtorrent's
-                // default" reading is gone — see LTSession.mm's construction
-                // comment.) Piece 2j consumes listenPort the same way (the
-                // frozen surface defines it: "nil lets the engine choose an
-                // ephemeral port") — NOTE listenPort's -1 is still the
-                // bridge's "unspecified" sentinel; only the queue limits
-                // changed meaning.
+                // nil becomes -1 for the three queuing limits — libtorrent's
+                // documented UNLIMITED sentinel, passed through to the
+                // settings pack (settings_pack.hpp:1403). listenPort's -1 is
+                // different: the bridge's "unspecified" sentinel, meaning
+                // let libtorrent choose an ephemeral port.
                 let bridge = LTSession(
                     savePath: settings.savePath.path,
                     dhtEnabled: settings.dhtEnabled,
@@ -462,7 +425,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 }
                 self.session = bridge
                 self.settings = settings
-                // Piece 2f: the alert loop starts with the session.
+                // The alert loop starts with the session.
                 self.armAlertTimer()
                 continuation.resume()
             }
@@ -472,19 +435,18 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     func stop() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
-                // Piece 2j: persist session state BEFORE teardown (the
-                // protocol: stop "persists session state to the resume
-                // directory before returning"). stop() is non-throwing, so a
-                // write failure is logged to stderr rather than dropped.
+                // Persist session state BEFORE teardown. stop() is
+                // non-throwing, so a write failure is logged to stderr
+                // rather than dropped.
                 if let session = self.session, let dir = self.settings?.resumeDirectory {
                     if !self.writeSessionState(session, to: dir) {
                         Self.logPersistenceFailure(
                             "session state could not be written to \(dir.path)")
                     }
                 }
-                // Piece 2j: any resume-data request still in flight can never
-                // be answered — the session is going away and the alert loop
-                // is stopping. Fail them rather than hang the callers.
+                // Any resume-data request still in flight can never be
+                // answered — the session is going away and the alert loop is
+                // stopping. Fail them rather than hang the callers.
                 self.resumeRegistry.cancelAll { id in
                     LibTorrentEngineError.resumeDataSessionStopped(id: id)
                 }
@@ -503,8 +465,6 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 // per-torrent resume blobs persisted in the resume directory,
                 // which the next session can be re-added from.
                 self.torrents = [:]
-                // Idle-CPU gating: the attention set and its pending stale
-                // probes die with the session.
                 self.needsAttention = []
                 self.staleProbes = [:]
                 continuation.resume()
@@ -517,18 +477,16 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     func setEventHandler(_ handler: EngineEventHandler?) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
-                // Piece 2f lands the delivery side: the 200 ms alert-popping
-                // loop on this queue maps bridge alerts onto EngineEvent values
-                // and hops them to @MainActor (decision 2a-Q3(b), and the
-                // plain-closures choice recorded in EngineEvent.swift). Storing
-                // the handler is all registration has to do.
+                // Storing the handler is all registration has to do — the
+                // alert loop maps bridge alerts onto EngineEvent values and
+                // hops them to @MainActor.
                 self.eventHandler = handler
                 continuation.resume()
             }
         }
     }
 
-    // MARK: Adding & removing (piece 2e)
+    // MARK: Adding & removing
 
     func addTorrent(data: Data, options: TorrentAddOptions) async throws -> TorrentID {
         try await withCheckedThrowingContinuation {
@@ -554,28 +512,23 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     id: id, session: session, queue: self.queue,
                     resumeRegistry: self.resumeRegistry,
                     onMutation: self.makeMutationHook())
-                // ".part" naming — ADD-TIME pass (2026-12-27 idle-CPU
-                // hardening): reconcile the file names SYNCHRONOUSLY here,
-                // not only on the add_torrent_alert's drain. Why: a paused
-                // add is auto-managed by default (the .queued shape), and
-                // libtorrent's auto manager resumes auto-managed torrents
-                // within the active limits (session_impl auto_manage_torrents:
-                // set_paused(false)) — a born-complete torrent can finish
-                // checking before the first drain ever runs, and the drain's
-                // pass would then see complete=true and plan NOTHING (the
-                // ".part" apply is keyed on incomplete) — the files would
-                // stay under their canonical names. Running the pass at add
-                // time (metadata is immediate for a file add; a magnet is a
-                // no-op here until metadata_received_alert re-triggers the
-                // drain pass) puts the rename on the wire before the auto
-                // manager can complete anything. Idempotent: the drain pass
-                // re-plans from CURRENT names and finds nothing left to do.
+                // ".part" naming — ADD-TIME pass: reconcile the file names
+                // SYNCHRONOUSLY here, not only on the add_torrent_alert's
+                // drain. A paused add is auto-managed by default (the .queued
+                // shape), and libtorrent's auto manager resumes auto-managed
+                // torrents within the active limits (session_impl
+                // auto_manage_torrents: set_paused(false)) — a born-complete
+                // torrent can finish checking before the first drain ever
+                // runs, and the drain's pass would then see complete=true and
+                // plan NOTHING (the ".part" apply is keyed on incomplete) —
+                // the files would stay under their canonical names. The
+                // add-time pass puts the rename on the wire before the auto
+                // manager can complete anything (metadata is immediate for a
+                // file add; a magnet is a no-op here until
+                // metadata_received_alert re-triggers the drain pass).
+                // Idempotent: the drain pass re-plans from CURRENT names and
+                // finds nothing left to do.
                 self.enforcePartNaming(id)
-                // Idle-CPU gating: the add ALWAYS wakes the loop (the
-                // add_torrent_alert must be drained — it delivers
-                // EngineEvent.torrentAdded and is the pass's backstop),
-                // and seeds the attention set from ONE status probe unless
-                // the add is definitively idle (paused AND not auto-managed).
                 self.noteAddedTorrent(id)
                 continuation.resume(returning: id)
             }
@@ -605,14 +558,11 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     id: id, session: session, queue: self.queue,
                     resumeRegistry: self.resumeRegistry,
                     onMutation: self.makeMutationHook())
-                // Same add-time ".part" pass as addTorrent above — for a
-                // metadata-less magnet it is a no-op (the pass's hasMetadata
-                // guard skips it); metadata_received_alert re-triggers the
-                // drain pass when the names appear.
+                // Same add-time ".part" pass as addTorrent — a no-op for a
+                // metadata-less magnet (the pass's hasMetadata guard);
+                // metadata_received_alert re-triggers the drain pass when
+                // the names appear.
                 self.enforcePartNaming(id)
-                // Same wake + seed rule as addTorrent above (a magnet add
-                // posts add_torrent_alert too — the torrentAdded event and
-                // the pass's backstop ride that drain).
                 self.noteAddedTorrent(id)
                 continuation.resume(returning: id)
             }
@@ -627,7 +577,6 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.sessionNotRunning)
                     return
                 }
-                // Unknown id -> the protocol's "throws if id is unknown".
                 // hasTorrent and removeTorrent run on the same serial queue,
                 // so there is no check-then-act race between them.
                 guard session.hasTorrent(id) else {
@@ -639,10 +588,10 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     return
                 }
                 self.torrents[id] = nil
-                // Idle-CPU gating: a removed torrent can never need attention
-                // again — drop it so the gate can settle (removing the LAST
-                // watched torrent leaves the loop to cancel itself at the
-                // next drain; nothing new needs draining, so no wake here).
+                // A removed torrent can never need attention again — drop it
+                // so the gate can settle. No wake here: nothing new needs
+                // draining; removing the last watched torrent lets the loop
+                // cancel itself at the next drain.
                 self.needsAttention.remove(id)
                 self.staleProbes[id] = nil
                 continuation.resume()
@@ -673,16 +622,15 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    // MARK: - Alerts + event loop (piece 2f)
+    // MARK: - Alerts + event loop
 
     /// Arms the 200 ms alert-popping timer on the engine's serial queue.
+    /// Must be called on `queue`.
     ///
-    /// Decision 2a-Q3(b): one serial queue owns all libtorrent/bridge access
-    /// and an internal timer pops alerts — the canonical libtorrent polling
-    /// pattern. Must be called on `queue`. Unconditional arming (start()'s
-    /// call): the FIRST drain evaluates the idle gate and cancels the timer
-    /// again when nothing needs it — one wasted tick per session start is the
-    /// deliberate price of never having to guess at arm time.
+    /// Arms unconditionally (start()'s call): the FIRST drain evaluates the
+    /// idle gate and cancels the timer again when nothing needs it — one
+    /// wasted tick per session start is the deliberate price of never
+    /// having to guess at arm time.
     private func armAlertTimer() {
         stopAlertTimer()
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -696,22 +644,22 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         alertTimer = timer
     }
 
-    /// Re-arms a CANCELLED alert loop from a mutation (idle-CPU gating,
-    /// 2026-12-27). Must be called on `queue`. Arms ONLY when no timer
-    /// exists — an already-armed loop keeps its schedule (re-arming on every
-    /// mutation would push the deadline forward and starve the drain under a
-    /// burst of mutations). A no-op when the session is not running.
+    /// Re-arms a CANCELLED alert loop from a mutation. Must be called on
+    /// `queue`. Arms ONLY when no timer exists — an already-armed loop keeps
+    /// its schedule (re-arming on every mutation would push the deadline
+    /// forward and starve the drain under a burst of mutations). A no-op
+    /// when the session is not running.
     private func wakeAlertLoop() {
         guard session != nil, alertTimer == nil else { return }
         armAlertTimer()
     }
 
-    /// The idle gate (2026-12-27 requirement): called at the END of every
-    /// drain (on `queue`, after the attention set has been maintained by the
-    /// alerts this drain saw). Cancels the timer when NOTHING needs it — no
-    /// watched torrent AND no pending resume-data request — so an idle
-    /// library costs zero timer wake-ups. Every cancellation has a wake path
-    /// back (see `needsAttention`'s doc and `wakeAlertLoop`).
+    /// The idle gate: called at the END of every drain (on `queue`, after
+    /// the attention set has been maintained by the alerts this drain saw).
+    /// Cancels the timer when NOTHING needs it — no watched torrent AND no
+    /// pending resume-data request — so an idle library costs zero timer
+    /// wake-ups. Every cancellation has a wake path back (see
+    /// `needsAttention`'s doc and `wakeAlertLoop`).
     private func reevaluateAlertGate() {
         guard needsAttention.isEmpty, !resumeRegistry.hasPending else { return }
         stopAlertTimer()
@@ -806,13 +754,13 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// whether or not a handler is registered: libtorrent's alert queue is
     /// bounded and drops alerts when it overflows, so draining keeps it
     /// bounded; with no handler registered the mapped events are simply
-    /// discarded. The idle-CPU gate (2026-12-27) cancels the LOOP only when
-    /// nothing needs draining (empty attention set + no pending resume
-    /// request) — and every cancellation has a wake path (add / mutation /
-    /// resume-request registration re-arm via `wakeAlertLoop`), so a
-    /// disarmed loop cannot strand alerts: whatever arrives meanwhile is
-    /// popped at the next wake, and a library that generates no alerts and
-    /// sees no mutations has nothing to strand.
+    /// discarded. The idle-CPU gate cancels the LOOP only when nothing needs
+    /// draining (empty attention set + no pending resume request) — and
+    /// every cancellation has a wake path (add / mutation / resume-request
+    /// registration re-arm via `wakeAlertLoop`), so a disarmed loop cannot
+    /// strand alerts: whatever arrives meanwhile is popped at the next wake,
+    /// and a library that generates no alerts and sees no mutations has
+    /// nothing to strand.
     private func drainAlerts() {
         guard let session = session else { return }
         // The bridge copies every fact out of each libtorrent alert *within*
@@ -832,9 +780,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         }
         var events: [EngineEvent] = []
         events.reserveCapacity(alerts.count)
-        // ".part" naming (Enhancement, 2026-12-27): the torrents this pop
-        // touched — deduped, because several alerts for one torrent routinely
-        // share a pop and the naming pass is idempotent but not free.
+        // ".part" naming: the torrents this pop touched — deduped, because
+        // several alerts for one torrent routinely share a pop and the
+        // naming pass is idempotent but not free.
         //
         // EXCLUSION — fileRenameFailed does NOT mark its torrent touched:
         // every file_rename_failed_alert here originates from THIS app's own
@@ -846,35 +794,25 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         // churn for as long as the condition holds (e.g. permission denied),
         // with no external cause ever changing. The failure is still reported
         // honestly (mapAlert -> EngineEvent.sessionLog + stderr). The retry
-        // contract (enforcePartNaming's doc): ANY OTHER alert for the torrent
-        // re-plans the rename from CURRENT names, so a transient failure
-        // re-applies on the next external trigger (state change, resume,
-        // re-add; completion always posts state_changed_alert) and a
-        // persistent failure logs once per external trigger, never
-        // self-sustaining. No realistic never-retried hole: a torrent whose
-        // only future alerts are rename failures is idle/paused — nothing is
-        // in flight to name — and every event that can change the rename
-        // condition (user action, restart, completion) is itself an alert.
-        //
-        // Evidence for this filter: the naming pass end-to-end (rename
-        // primitive moving files, completion rename-back, resume carrying the
-        // renames) is proven by the `addremove` and `resume` selftest legs,
-        // and the plan's rules by PartFileNamingTests; the exclusion itself
-        // is a filter over the drain loop, not unit-testable without real
-        // libtorrent alerts (the test target cannot see LTAlertKind — it
-        // lives in the app target's bridging header), so its regression
-        // safety is the gates: build + XCTest + all six selftest legs, which
-        // exercise the real alert drain and naming path.
+        // contract: ANY OTHER alert for the torrent re-plans the rename from
+        // CURRENT names, so a transient failure re-applies on the next
+        // external trigger (state change, resume, re-add; completion always
+        // posts state_changed_alert) and a persistent failure logs once per
+        // external trigger, never self-sustaining. No realistic never-retried
+        // hole: a torrent whose only future alerts are rename failures is
+        // idle/paused — nothing is in flight to name — and every event that
+        // can change the rename condition (user action, restart, completion)
+        // is itself an alert.
         var touchedIDs: Set<TorrentID> = []
         for alert in alerts {
             let id = Self.alertTorrentID(alert)
             if let id, torrents[id] != nil, alert.kind != .fileRenameFailed {
                 touchedIDs.insert(id)
             }
-            // Idle-CPU gating (2026-12-27): maintain the attention set from
-            // the alerts themselves — this is what lets the loop cancel
-            // itself once the library is definitively idle, and stay armed
-            // while anything can still change.
+            // Idle-CPU gating: maintain the attention set from the alerts
+            // themselves — this is what lets the loop cancel itself once the
+            // library is definitively idle, and stay armed while anything
+            // can still change.
             //  - stateChanged / torrentFinished: libtorrent's state_t set
             //    carries NO paused case (a pause reads through the handle
             //    flags, not state_t), so such an alert IS active work —
@@ -887,10 +825,10 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             //    queue manager may promote it later with no user action,
             //    and that promotion's state_changed alert can only be
             //    drained by this loop. (The app's Pause action clears
-            //    auto-manage first — 2026-12-27 pause/stop fix — so it
-            //    always probes positive; the engine's bare pause()
-            //    semantics are unchanged.) The probe costs one status
-            //    query per pause transition — never per tick.
+            //    auto-manage first, so it always probes positive; the
+            //    engine's bare pause() semantics are unchanged.) The probe
+            //    costs one status query per pause transition — never per
+            //    tick.
             if let id, torrents[id] != nil {
                 switch alert.kind {
                 case .stateChanged, .torrentFinished:
@@ -904,9 +842,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     break
                 }
             }
-            // Piece 2j: the two resume-data kinds are handled here rather
-            // than by mapAlert — the blob must be correlated to its pending
-            // request and persisted BEFORE the event is emitted, because
+            // The two resume-data kinds are handled here rather than by
+            // mapAlert — the blob must be correlated to its pending request
+            // and persisted BEFORE the event is emitted, because
             // EngineEvent.resumeDataSaved means "generated AND persisted".
             switch alert.kind {
             case .saveResumeData:
@@ -939,18 +877,13 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         // paused add before this drain ever runs, and the apply is keyed on
         // incomplete); this drain is the add-time pass's backstop and the
         // re-trigger for every later transition. No periodic sweep means no
-        // idle CPU cost (the 2026-12-27 idle-CPU finding).
+        // idle CPU cost.
         for id in touchedIDs {
             enforcePartNaming(id)
         }
-        // Idle gate (2026-12-27): evaluated AFTER the attention set has been
-        // maintained by this drain's alerts — cancels the timer only when
-        // nothing is left to watch and no resume-data request is pending.
         reevaluateAlertGate()
         guard !events.isEmpty, let handler = eventHandler else { return }
-        // Decision 2a-Q3(b) + EngineEvent.swift: delivery is a plain
-        // @MainActor handler closure, NOT an AsyncStream. One Task per pop
-        // keeps the events of a single pop in order.
+        // One Task per pop keeps the events of a single pop in order.
         Task { @MainActor in
             for event in events {
                 handler(event)
@@ -958,11 +891,10 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    // MARK: - ".part" partial-file naming (Enhancement, 2026-12-27)
+    // MARK: - ".part" partial-file naming
 
     /// Reconciles one torrent's file names against the ".part" naming rule
-    /// (PartFileNaming — the rule, the completion predicate and the
-    /// investigation record live there).
+    /// (PartFileNaming holds the rule and the completion predicate).
     ///
     /// Runs on the engine's serial queue from TWO callers: the ADD paths
     /// (synchronously, right after the torrent is registered — see
@@ -1013,8 +945,8 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    /// Maps a raw bridge alert onto the frozen 2b event set, or nil when the
-    /// alert carries no event.
+    /// Maps a raw bridge alert onto an EngineEvent, or nil when the alert
+    /// carries no event.
     ///
     /// All interpretation lives here (Swift); the Obj-C++ bridge only reports
     /// which libtorrent alert it was and copies out the raw facts
@@ -1044,7 +976,6 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             return .torrentFinished(id: torrentID)
         case .torrentPaused:
             guard let torrentID = Self.alertTorrentID(alert) else { return nil }
-            // Unambiguous: the torrent is paused.
             return .stateChanged(id: torrentID, state: .paused)
         case .torrentResumed:
             // Deliberately NO event. torrent_resumed_alert carries no resulting
@@ -1053,27 +984,22 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             // through Torrent.status() anyway (progress is never evented).
             return nil
         case .saveResumeData, .saveResumeDataFailed:
-            // Piece 2j: deliberately NOT mapped here. These two kinds need
-            // the pending-request correlation and blob persistence that
+            // Deliberately NOT mapped here. These two kinds need the
+            // pending-request correlation and blob persistence that
             // drainAlerts performs via handleResumeDataSaved /
             // handleResumeDataFailed before the event can be honest —
             // EngineEvent.resumeDataSaved means "generated AND persisted",
             // which mapAlert alone cannot express.
             return nil
         case .fileRenameFailed:
-            // ".part" naming (Enhancement, 2026-12-27): a rename the disk
-            // thread could not perform. Reported — never silent — through the
-            // EXISTING diagnostic channel (EngineEvent.sessionLog; the frozen
-            // event set has no rename-specific case, and adding one for a
-            // rare failure would grow the boundary for little gain) plus
-            // stderr, matching the engine's established "no throwing channel
-            // -> stderr" pattern (logPersistenceFailure / logLimitFailure).
-            // The torrent keeps its current names; the rename is re-planned
-            // on the torrent's NEXT EXTERNAL alert — this failure alert
-            // itself does not re-trigger enforcement (drainAlerts excludes it
-            // from touchedIDs), so a persistent failure logs once per
-            // external trigger, never self-sustains (enforcePartNaming's
-            // failure-retry rule).
+            // A rename the disk thread could not perform — reported, never
+            // silent, through the existing diagnostic channel
+            // (EngineEvent.sessionLog; the event set has no rename-specific
+            // case) plus stderr. The torrent keeps its current names; the
+            // rename is re-planned on the torrent's NEXT EXTERNAL alert —
+            // this failure alert itself does not re-trigger enforcement
+            // (drainAlerts excludes it from touchedIDs), so a persistent
+            // failure logs once per external trigger, never self-sustains.
             let id = alertTorrentID(alert) ?? "<unknown>"
             let message = "file rename failed for torrent \(id)"
                 + " file \(alert.fileIndex): \(alert.message)"
@@ -1102,7 +1028,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         alert.torrentID.isEmpty ? nil : alert.torrentID
     }
 
-    // MARK: - Resume-data alert correlation + auto-persist (piece 2j)
+    // MARK: - Resume-data alert correlation + auto-persist
 
     /// Handles a `save_resume_data_alert`: persists the blob under the resume
     /// directory (the protocol's auto-persist promise: "per-torrent resume
@@ -1113,8 +1039,8 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// Returns nil — dropping the alert — when it carries no attributable
     /// torrent id or no blob: such an alert cannot be correlated or
     /// persisted, and any pending request fails via its bounded timeout
-    /// rather than hanging (the same "never attribute to a guess" policy 2f
-    /// established for id-less torrent alerts).
+    /// rather than hanging (the same "never attribute to a guess" policy as
+    /// id-less torrent alerts).
     ///
     /// Runs on the engine's serial queue (from drainAlerts).
     private func handleResumeDataSaved(_ alert: LTAlert) -> EngineEvent? {
@@ -1154,9 +1080,9 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         if persisted {
             return .resumeDataSaved(id: id)
         }
-        // The blob was generated but could not be persisted. The frozen
-        // event set has no "saved but not persisted" case, so the honest
-        // event is the failure one; the explicit caller still gets its blob.
+        // The blob was generated but could not be persisted. The event set
+        // has no "saved but not persisted" case, so the honest event is the
+        // failure one; the explicit caller still gets its blob.
         return .resumeDataFailed(
             id: id, message: "resume blob could not be written to the resume directory")
     }
@@ -1177,13 +1103,13 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         return .resumeDataFailed(id: id, message: alert.message)
     }
 
-    // MARK: Global speed limits (piece 2i)
+    // MARK: Global speed limits
 
     /// libtorrent's documented "unlimited" value for a session rate-limit
-    /// setting. It is **0, not -1** — settings_pack.hpp @ f842b09:1685 says
-    /// "A value of 0 means unlimited", and that is also libtorrent's own
-    /// default (settings_pack.cpp @ f842b09). Sending -1 here would install a
-    /// nonsensical negative throttle instead of removing one.
+    /// setting. It is **0, not -1** — settings_pack.hpp:1685 says "A value
+    /// of 0 means unlimited", and that is also libtorrent's own default.
+    /// Sending -1 here would install a nonsensical negative throttle instead
+    /// of removing one.
     private static let unlimitedSessionLimit = 0
 
     /// Sets the session-wide download limit. `nil` removes it.
@@ -1270,26 +1196,25 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             Data("LibTorrentEngine: \(kind) limit not applied: \(reason)\n".utf8))
     }
 
-    // MARK: Queue management (2026-12-27 queue-management enhancement)
+    // MARK: Queue management
 
     /// Sets the session's queue-management limits — live, no restart.
     ///
     /// The bridge posts one settings pack through libtorrent's
     /// `apply_settings`; the registered apply handler for both limits
-    /// (`trigger_auto_manage`, settings_pack.cpp @ 87b77c0:270-271) re-runs
-    /// the queue manager against the new values — over-limit auto-managed
-    /// torrents are gracefully paused, freed slots promote queued ones.
-    /// `nil` members map to -1, libtorrent's documented unlimited sentinel
-    /// (settings_pack.hpp @ 87b77c0:1403) — the honest unlimited, not a
-    /// clamped stand-in.
+    /// (`trigger_auto_manage`, settings_pack.cpp:270-271) re-runs the queue
+    /// manager against the new values — over-limit auto-managed torrents are
+    /// gracefully paused, freed slots promote queued ones. `nil` members map
+    /// to -1, libtorrent's documented unlimited sentinel
+    /// (settings_pack.hpp:1403) — the honest unlimited, not a clamped
+    /// stand-in.
     ///
     /// Same async caveat as the global-limit setters: the write is
     /// asynchronous inside libtorrent, so this member cannot report a
     /// delayed failure (stderr instead) and readers must POLL
     /// `queueLimits()` — and any observed queue effect, which can lag the
     /// settings read-back by up to ~1 s (libtorrent defers a recalculation
-    /// that ran within the last second; session_impl.cpp @ 87b77c0:
-    /// 6815-6830).
+    /// that ran within the last second; session_impl.cpp:6815-6830).
     func setQueueLimits(_ limits: QueueLimits) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
@@ -1313,10 +1238,10 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// Reads the APPLIED settings pack (`get_settings()` is a synchronous
     /// read — the bridge's -activeDownloadsLimit / -activeSeedsLimit).
     /// libtorrent encodes unlimited as any negative value
-    /// (session_impl.cpp @ 87b77c0:4225-4230); every negative collapses to
-    /// `nil` here, the protocol's unlimited convention. With no running
-    /// session the answer is the identity value (both `nil`), the same
-    /// "no fact yet" shape `globalDownloadLimit()` uses.
+    /// (session_impl.cpp:4225-4230); every negative collapses to `nil` here,
+    /// the protocol's unlimited convention. With no running session the
+    /// answer is the identity value (both `nil`), the same "no fact yet"
+    /// shape `globalDownloadLimit()` uses.
     func queueLimits() async -> QueueLimits {
         await withCheckedContinuation { (continuation: CheckedContinuation<QueueLimits, Never>) in
             queue.async {
@@ -1325,9 +1250,6 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                         returning: QueueLimits(maxActiveDownloads: nil, maxActiveSeeds: nil))
                     return
                 }
-                // Parenthesized CALLS, matching the house's import shape for
-                // the bridge's zero-argument getters (-globalDownloadLimit()
-                // is called the same way two sections above).
                 let downloads = session.activeDownloadsLimit()
                 let seeds = session.activeSeedsLimit()
                 continuation.resume(returning: QueueLimits(
@@ -1339,15 +1261,15 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
 
     /// The bridge's raw queue-limit read-back (NSNumber; nil = no running
     /// session) to the protocol's shape: any NEGATIVE is libtorrent's
-    /// unlimited encoding (session_impl.cpp @ 87b77c0:4225-4230), collapsed
-    /// to `nil`; a non-negative value passes through as the applied limit.
+    /// unlimited encoding (session_impl.cpp:4225-4230), collapsed to `nil`;
+    /// a non-negative value passes through as the applied limit.
     private static func appliedQueueLimit(_ raw: NSNumber?) -> Int? {
         guard let raw else { return nil }
         let value = raw.intValue
         return value < 0 ? nil : value
     }
 
-    // MARK: Session-state persistence (piece 2j)
+    // MARK: Session-state persistence
 
     /// Force an immediate write of session state into the resume directory.
     ///

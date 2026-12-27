@@ -1,22 +1,18 @@
 // LittleTorrent — engine boundary: the TorrentEngine + Torrent protocols.
 //
-// Piece 2b. This is the stable boundary between the UI and any torrent
-// engine implementation: pure Swift only — no bridge/Obj-C imports, no
-// engine-implementation concepts, no libtorrent names. Foundation is limited
-// to portable types (Data, URL, Date). The protocol surface is frozen at
-// piece 2b's commit; later additions are orchestrator-approved boundary
-// changes. The user-authorized additions against this freeze are:
-//  - `Torrent.pieceAvailability()` (2026-12-26 "Availability grid redux",
-//    decisions.md) — its doc comment carries the shape rationale.
-//  - `TorrentEngine.setQueueLimits(_:)` / `queueLimits()` (2026-12-27
-//    "Queue management and limiting" — the user's requirement text
-//    explicitly includes "You can modify the engine API surface"); their
-//    doc comments carry the rationale.
+// The stable UI/engine boundary: pure Swift only — no bridge/Obj-C imports,
+// no engine-implementation concepts, no libtorrent names. Foundation is
+// limited to portable types (Data, URL, Date). This surface is FROZEN;
+// additions need explicit user approval. Authorized so far:
+//  - `Torrent.pieceAvailability()` — shape rationale in its doc comment.
+//  - `TorrentState.stopped` — rationale in TorrentStatus.swift.
+//  - `TorrentEngine.setQueueLimits(_:)` / `queueLimits()` — rationale in
+//    their doc comments.
 //
-// Threading contract (decision 2a-Q3): the whole public API is `async`.
-// Implementations own all engine-internal access on one serial queue and hop
-// results back to the caller; events reach `EngineEventHandler` on the main
-// actor (see EngineEvent.swift). Callers never need to lock.
+// Threading: the whole public API is `async`. Implementations own all
+// engine-internal access on one serial queue and hop results back to the
+// caller; events reach `EngineEventHandler` on the main actor (see
+// EngineEvent.swift). Callers never need to lock.
 
 import Foundation
 
@@ -111,37 +107,32 @@ protocol TorrentEngine: Sendable {
 
     /// Sets the session's queue-management limits (see `QueueLimits`).
     ///
-    /// 🔴 BOUNDARY ADDITION (authorized, 2026-12-27 "Queue management and
-    /// limiting"): the frozen surface expresses the limits ONLY at session
-    /// construction (`SessionSettings.maxActiveDownloads/maxActiveSeeds`);
-    /// the settings screen needs to change them on a RUNNING session, which
-    /// nothing in the frozen surface can express. Shape follows the
-    /// global-speed-limit members just above (a `nil` = unlimited value
-    /// type in, applied to the session).
+    /// Authorized boundary addition — the frozen surface only expressed
+    /// these limits at session construction, but the settings screen needs
+    /// to change them on a running session. Shape follows the global-speed-
+    /// limit members above: a `nil` = unlimited value type in, applied live.
     ///
-    /// APPLIES LIVE: libtorrent registers a re-queue callback for both
-    /// limits (settings_pack.cpp @ 87b77c0:270-271 — the apply handler
-    /// `trigger_auto_manage`), so applying a pack post-start re-runs the
-    /// queue manager immediately; no restart is needed. The application is
-    /// asynchronous inside the engine (the same class of caveat as
-    /// `setGlobalDownloadLimit`): readers must POLL `queueLimits()` — and
-    /// any observed queue effect — rather than assume it landed on return.
+    /// No restart needed: libtorrent registers a re-queue callback for both
+    /// limits (settings_pack.cpp @ 87b77c0:270-271 — `trigger_auto_manage`),
+    /// so applying a pack post-start re-runs the queue manager immediately.
+    /// The apply is asynchronous inside the engine (same caveat as
+    /// `setGlobalDownloadLimit`): POLL `queueLimits()` — and any observed
+    /// queue effect — rather than assume it landed on return.
     ///
-    /// Non-throwing by the same precedent as the global-limit setters: a
-    /// failure (no running session) is reported on stderr, and the caller
-    /// can verify with `queueLimits()`.
+    /// Non-throwing, like the global-limit setters: a failure (no running
+    /// session) is reported on stderr, and the caller can verify with
+    /// `queueLimits()`.
     func setQueueLimits(_ limits: QueueLimits) async
 
     /// The session's current queue-management limits; a `nil` member means
     /// unlimited.
     ///
-    /// Reads the engine's live settings back (libtorrent's `get_settings()`
-    /// is a synchronous read of the applied pack), so this is the honest
-    /// verification path after `setQueueLimits` — poll it, don't assume
-    /// (the setter's write is asynchronous inside the engine). With no
-    /// running session the answer is the identity value (both `nil` =
-    /// unlimited — the same "no fact yet" shape `globalDownloadLimit()`
-    /// uses with its `nil`).
+    /// Reads libtorrent's live settings back (`get_settings()` synchronously
+    /// reads the applied pack), so this is the honest verification path
+    /// after `setQueueLimits` — the setter's write is async inside the
+    /// engine, so poll it, don't assume. With no running session you get
+    /// the identity value (both `nil` = unlimited), the same "no fact yet"
+    /// shape `globalDownloadLimit()` uses with its `nil`.
     func queueLimits() async -> QueueLimits
 
     // MARK: Session-state persistence
@@ -199,25 +190,19 @@ protocol Torrent: Sendable {
     func pieceStatus() async throws -> TorrentPieceStatus
 
     /// Per-piece swarm availability, indexed by piece index (parallel to
-    /// `pieceStatus()`'s bitmap): each entry is the number of peers the
-    /// engine knows to have that piece — a COUNT, never a fraction, so
-    /// entries run from 0 (no known peer has the piece) upward.
+    /// `pieceStatus()`'s bitmap): each entry is how many peers the engine
+    /// knows to have that piece — a COUNT, never a fraction, so entries run
+    /// from 0 (no known peer has the piece) upward.
     ///
-    /// A bare `[Int]` rather than a wrapper struct: the piece count and
-    /// piece length are already carried by `pieceStatus()`, and duplicating
-    /// them here would create a second source of truth — when non-empty,
-    /// the array's own length IS the piece count. Portable Foundation shape
-    /// (a plain integer array), no engine specifics.
+    /// A bare `[Int]` rather than a wrapper struct: piece count and piece
+    /// length already live in `pieceStatus()`, and duplicating them here
+    /// would be a second source of truth — when non-empty, the array's own
+    /// length IS the piece count.
     ///
     /// An EMPTY result is the honest "not tracked" answer: engines may stop
-    /// tracking availability once the torrent itself is complete (and never
+    /// tracking availability once the torrent itself is complete, and never
     /// track it before metadata exists — that case throws, like
-    /// `pieceStatus()`).
-    ///
-    /// Boundary note: this member is the ONE addition the user authorized
-    /// against the 2b freeze on 2026-12-26 ("Availability grid redux",
-    /// decisions.md) — exemption for this feature only; the standing shape
-    /// constraints (portable types, no engine-specific details) still apply.
+    /// `pieceStatus()`.
     ///
     /// - Throws: if the torrent has no metadata or the query fails.
     func pieceAvailability() async throws -> [Int]

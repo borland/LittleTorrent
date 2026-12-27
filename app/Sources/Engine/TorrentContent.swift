@@ -1,6 +1,6 @@
 // LittleTorrent — engine boundary: per-torrent content, peers, trackers.
 //
-// Piece 2b. Pure Swift only: no bridge/Obj-C imports, no engine-implementation
+// Pure Swift only: no bridge/Obj-C imports, no engine-implementation
 // concepts. Foundation is limited to portable types (Data, URL, Date).
 
 // MARK: - Files
@@ -11,9 +11,9 @@ struct TorrentFile: Sendable, Hashable {
     var index: Int
     /// File name, including any relative path within the torrent. This is the
     /// file's CURRENT name — while the engine's ".part" partial-file naming
-    /// (Enhancement, 2026-12-27) holds an incomplete file, the name carries
-    /// the ".part" suffix that is actually on disk; it reverts to the
-    /// .torrent's canonical name at completion.
+    /// holds an incomplete file, the name carries the ".part" suffix that's
+    /// actually on disk; it reverts to the .torrent's canonical name at
+    /// completion.
     var name: String
     /// File size in bytes.
     var size: Int64

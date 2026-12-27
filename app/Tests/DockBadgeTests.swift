@@ -1,48 +1,31 @@
 import XCTest
 @testable import LittleTorrent
 
-// Dock-badge XCTest surface (enhancement, 2026-12-27: "Add overlays over
-// the dock icon, like Transmission does, showing the global download/
-// upload speeds (if they are non-zero)...").
+// Dock badge: three layers at the right seam — the PURE text derivation
+// (`DockBadgeText`: both-zero -> nil, one-sided -> that side's line, both
+// -> two lines; every segment reuses `RowPresentation.speedText` so the
+// badge can never diverge from row/footer text), the controller over a
+// RECORDING fake tile (dedupe, hide-on-zero, show-on-nonzero,
+// filter-independence, synchronous first evaluation, detach
+// no-resurrection), and the wiring proof that badge updates ride the
+// view model's EXISTING rows publisher with NO direct refresh() call and
+// NO timer.
 //
-// The three layers, tested at the right seam (the house pattern: pure
-// derivations + thin platform wrappers — the SleepPreventionTests shape):
-//  1. `DockBadgeText` — the PURE string derivation: both-zero -> nil
-//     (hidden), one-sided -> that side's line only, both -> two lines;
-//     every segment reuses `RowPresentation.speedText` (the badge can
-//     never diverge from the row/footer text).
-//  2. `DockBadgeController` over a RECORDING fake tile — the dedupe
-//     (same string twice -> ONE call), hide-on-zero (exactly one clear),
-//     show-on-nonzero (exact string), the filter-independence of the
-//     globalTotals seam, the synchronous first evaluation at start(),
-//     and the detach no-resurrection guard.
-//  3. The wiring proof: badge updates ride the view model's EXISTING
-//     rows publisher (refreshStatuses -> merge -> @Published -> sink)
-//     with NO direct refresh() call and NO timer — the bounded-wait test
-//     `testBadgeUpdatesRideTheRowsPublisherWithNoTimer` is the pin.
-//
-// 🔴 F12 discipline: NO test here touches the real dock — the controller
-// tests inject the recording fake; the production wiring is guarded off
-// the test path in AppSessionHolder.bootstrap (PreferencesHolder.isTestPath
-// — a hosted XCTest run launches the REAL app, so a test-driven torrent
-// must never mutate the real dock icon; the same discipline as the
-// sleep-prevention and library-restore guards). The REAL tile
-// (DockTileBadgeTile / DockBadgeView) is therefore NOT probed by any test
-// — unlike the sleep runner's light probe, a dock probe would VISIBLY
-// mutate the user's real dock icon (contentView install/removal) from
-// inside the hosted test process; the structural proof (the seam records
-// the exact strings the real tile would set) + the user's eyeball is the
-// documented rendering ceiling (TCC blocks screenshots/UI scripting on
-// this host).
+// 🔴 F12 discipline: NO test touches the real dock. The controller tests
+// inject the recording fake; the production wiring is guarded off the
+// test path (PreferencesHolder.isTestPath — a hosted XCTest run launches
+// the REAL app, so a test-driven torrent must never mutate the real dock
+// icon). The real tile is never probed: unlike the sleep runner's light
+// probe, a dock probe would VISIBLY mutate the user's real dock icon from
+// inside the test process. Structural proof + the user's eyeball is the
+// documented ceiling (TCC blocks screenshots/UI scripting here).
 //
 // Every UserDefaults touch is an ephemeral `UserDefaults(suiteName:)`
-// suite — never `.standard` (the view models here are built over such a
-// store, the SleepPreventionTests shape).
+// suite — never `.standard`.
 
 // MARK: - Recording fake tile
 
-/// The seam's injected double: records every setBadge argument (nil =
-/// clear) and every detach. No system dock state is touched by any test.
+/// Records every setBadge argument (nil = clear) and every detach.
 @MainActor
 private final class RecordingBadgeTile: DockBadgeTile {
     private(set) var badgeCalls: [String?] = []
@@ -56,9 +39,7 @@ private final class RecordingBadgeTile: DockBadgeTile {
         detachCount += 1
     }
 
-    /// The non-nil calls (the "shown" strings), for readable assertions.
     var shownStrings: [String] { badgeCalls.compactMap { $0 } }
-    /// How many times the tile was asked to CLEAR (nil).
     var clearCount: Int { badgeCalls.filter { $0 == nil }.count }
 }
 
@@ -94,10 +75,8 @@ final class DockBadgeTests: XCTestCase {
     // MARK: 1. The pure text derivation
 
     func testBadgeTextHiddenWhenBothRatesZero() {
-        // The requirement's "(if they are non-zero)": BOTH rates zero ->
-        // nil (the controller clears the overlay). Negative inputs are
-        // defensive (the engine never reports them; speedText clamps to 0
-        // for display) — treated as zero, never as activity.
+        // Negative inputs are defensive (the engine never reports them) —
+        // treated as zero, never as activity.
         XCTAssertNil(DockBadgeText.text(downloadRate: 0, uploadRate: 0),
                      "both zero must hide the badge")
         XCTAssertNil(DockBadgeText.text(downloadRate: -5, uploadRate: 0),
@@ -109,22 +88,19 @@ final class DockBadgeTests: XCTestCase {
     }
 
     func testBadgeTextDownloadOnlyShowsOnlyTheDownloadLine() {
-        // One side zero -> ONLY that side's line: "↓ 0 B/s" alongside a
-        // live upload would state a zero as if it were activity.
-        // 1_572_864 B/s = 1.5 MB/s under the house formatter.
+        // Only that side's line — a zero alongside live activity would
+        // state the zero as activity.
         XCTAssertEqual(DockBadgeText.text(downloadRate: 1_572_864, uploadRate: 0),
                        "↓ 1.5 MB/s")
     }
 
     func testBadgeTextUploadOnlyShowsOnlyTheUploadLine() {
-        // 348_160 B/s = 340.0 KB/s under the house formatter.
         XCTAssertEqual(DockBadgeText.text(downloadRate: 0, uploadRate: 348_160),
                        "↑ 340.0 KB/s")
     }
 
     func testBadgeTextBothRatesStackTwoLines() {
-        // The both-non-zero case: two lines, download FIRST (the footer's
-        // order), joined by the documented separator.
+        // Two lines, download FIRST (the footer's order).
         XCTAssertEqual(
             DockBadgeText.text(downloadRate: 1_572_864, uploadRate: 348_160),
             "↓ 1.5 MB/s\n↑ 340.0 KB/s")
@@ -133,11 +109,8 @@ final class DockBadgeTests: XCTestCase {
     }
 
     func testBadgeTextReusesHouseSpeedFormatter() {
-        // The divergence pin: EVERY segment of the badge string IS the
-        // house formatter's output — badge text and row/footer text can
-        // never drift (the requirement's single-formatter rule). The
-        // boundary case (1 B/s) pins the formatter's low end through the
-        // badge too.
+        // The divergence pin: every badge segment IS speedText's output,
+        // so badge and row/footer text can never drift.
         let rates = [1, 1023, 1024, 1_572_864, 348_160, 1_073_741_824]
         for rate in rates {
             let down = DockBadgeText.text(downloadRate: rate, uploadRate: 0)
@@ -150,17 +123,14 @@ final class DockBadgeTests: XCTestCase {
             XCTAssertTrue(both!.contains(RowPresentation.speedText(rate)),
                           "both-rate badge must contain the formatter's text")
         }
-        // The boundary: 1 B/s renders through the badge as the formatter
-        // renders it ("1 B/s").
         XCTAssertEqual(DockBadgeText.text(downloadRate: 1, uploadRate: 0),
                        "↓ 1 B/s")
     }
 
     // MARK: 2/3. The controller over a real view model + fake tile
 
-    /// Builds a controller over a REAL `TorrentListViewModel` (FakeEngine)
-    /// and a recording tile — the production wiring's shape, minus the
-    /// process-wide holder (guarded off the test path in production).
+    /// A REAL view model (FakeEngine) + recording tile — the production
+    /// wiring's shape, minus the process-wide holder.
     @MainActor
     private func makeWiredController() throws
         -> (controller: DockBadgeController,
@@ -179,9 +149,8 @@ final class DockBadgeTests: XCTestCase {
         return (controller, viewModel, tile, engine)
     }
 
-    /// The bounded wait for the publisher's Task hop (the house pattern —
-    /// `testModeChangeFromNeverWakesThePollGate`): the sink hop is async,
-    /// so wiring tests wait for the recorder, never on a fixed sleep.
+    /// The sink hop is async, so wiring tests wait for the recorder —
+    /// never on a fixed sleep.
     @MainActor
     private func waitUntil(
         _ condition: () -> Bool, timeout: TimeInterval = 2
@@ -195,9 +164,9 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testIdleLibrarySetsNoBadgeAtAll() async throws {
-        // The initial state is "hidden" (nil) — an idle library's first
-        // evaluation dedupes against it: ZERO tile calls (the tile is not
-        // even asked to clear what was never shown).
+        // An idle library's first evaluation dedupes against the initial
+        // hidden state: ZERO tile calls — the tile isn't even asked to
+        // clear what was never shown.
         let wired = try makeWiredController()
         wired.controller.start()
         // Let any scheduled sink Task land — it must stay a no-op.
@@ -209,12 +178,10 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testBadgeUpdatesRideTheRowsPublisherWithNoTimer() async throws {
-        // 🔴 THE no-new-timer proof: the badge updates through the
-        // EXISTING refresh path ONLY — add + a rate-bearing status +
-        // refreshStatuses() (the view model's own merge), and the sink
-        // lands the badge with NO direct controller.refresh() call and no
-        // timer of any kind (the controller owns none — structural). A
-        // mutation that drops the rows subscription fails HERE, by name.
+        // 🔴 The no-new-timer proof: updates ride the EXISTING refresh
+        // path only — no direct controller.refresh(), no timer (the
+        // controller owns none — structural). A mutation that drops the
+        // rows subscription fails here, by name.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -225,8 +192,6 @@ final class DockBadgeTests: XCTestCase {
             name: "downloader", state: .downloading,
             downloadRate: 1_572_864, uploadRate: 348_160))
         await wired.viewModel.refreshStatuses()
-        // The publisher's Task hop lands the badge — bounded wait, exact
-        // string (the pure function's both-rates output).
         let landed = await waitUntil({ !wired.tile.badgeCalls.isEmpty })
         XCTAssertTrue(landed,
                       "the badge must arrive through the rows publisher "
@@ -238,9 +203,8 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testStartEvaluatesSynchronously() async throws {
-        // start()'s synchronous first evaluation (the SleepPrevention
-        // controller's contract): a relaunch whose library already
-        // carries rates shows the badge IMMEDIATELY — no publisher gap.
+        // A relaunch whose library already carries rates shows the badge
+        // IMMEDIATELY — no publisher gap.
         let wired = try makeWiredController()
         let id = try await wired.viewModel.add(
             torrentData: Data("fake-torrent".utf8))
@@ -251,8 +215,8 @@ final class DockBadgeTests: XCTestCase {
         await wired.viewModel.refreshStatuses()
 
         wired.controller.start()
-        // NO await between start() and the tile call: the first evaluation
-        // is synchronous on the main actor.
+        // No await between start() and the check: the first evaluation is
+        // synchronous on the main actor.
         XCTAssertEqual(wired.tile.badgeCalls, ["↑ 340.0 KB/s"],
                        "start() must evaluate synchronously — the upload "
                        + "line shows immediately")
@@ -261,11 +225,10 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testSameRatesTwiceIsOneCall() async throws {
-        // 🔴 THE dedupe pin: a row change that does NOT change the rates
-        // (a rename) still fires the rows publisher — but the badge
-        // string is identical, so the tile must NOT be called again
-        // (string-equality dedupe at the seam). A mutation that drops the
-        // dedupe fails HERE, by name.
+        // 🔴 The dedupe pin: a row change that does NOT change the rates
+        // (a rename) still fires the publisher, but the identical string
+        // must not re-call the tile. A mutation that drops the dedupe
+        // fails here, by name.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -279,15 +242,13 @@ final class DockBadgeTests: XCTestCase {
         XCTAssertTrue(landed, "precondition: the badge landed")
         XCTAssertEqual(wired.tile.badgeCalls.count, 1)
 
-        // The rename: rows CHANGE (the publisher fires), the rates do
-        // not — one call total, forever.
+        // The rename: rows CHANGE (the publisher fires), the rates do not.
         torrent?.setStatus(makeFakeStatus(
             name: "renamed", state: .downloading,
             downloadRate: 1_572_864, uploadRate: 348_160))
         await wired.viewModel.refreshStatuses()
         _ = await waitUntil({ wired.viewModel.rows.first?.name == "renamed" },
                             timeout: 0.5)
-        // Direct re-evaluations with unchanged totals: still one call.
         wired.controller.refresh()
         wired.controller.refresh()
         XCTAssertEqual(wired.tile.badgeCalls.count, 1,
@@ -299,10 +260,10 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testHideOnZeroClearsExactlyOnce() async throws {
-        // The hide rule through the wiring: rates fall to zero -> EXACTLY
-        // ONE clear (nil) call; further zero-rate evaluations add no
-        // calls (the dedupe again). A mutation that drops the nil branch
-        // of DockBadgeText.text (e.g. showing "↓ 0 B/s") fails HERE.
+        // Rates fall to zero -> EXACTLY ONE clear; further zero-rate
+        // evaluations add none (the dedupe again). A mutation that drops
+        // the nil branch of DockBadgeText.text (showing "↓ 0 B/s") fails
+        // here.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -315,7 +276,6 @@ final class DockBadgeTests: XCTestCase {
         let landed = await waitUntil({ !wired.tile.badgeCalls.isEmpty })
         XCTAssertTrue(landed, "precondition: the badge landed")
 
-        // The transfer ends: both rates zero.
         torrent?.setStatus(makeFakeStatus(
             name: "downloader", state: .seeding,
             downloadRate: 0, uploadRate: 0))
@@ -326,7 +286,6 @@ final class DockBadgeTests: XCTestCase {
                        ["↓ 1.5 MB/s\n↑ 340.0 KB/s", nil],
                        "exactly one show, then exactly one clear")
 
-        // Further zero-rate evaluations: still one clear.
         wired.controller.refresh()
         wired.controller.refresh()
         await wired.viewModel.refreshStatuses()
@@ -338,13 +297,9 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testFilterChangesNeverTouchTheBadge() async throws {
-        // 🔴 The GLOBAL-STATE seam (LibraryTotals.swift's rule, extended
-        // to the badge): the controller reads `globalTotals` (rows),
-        // NEVER visibleRows — a filter that hides every torrent must NOT
-        // touch the badge (the transfers are still running). The filter
-        // setters do not change `rows`, so the publisher does not even
-        // fire; a direct re-evaluation must still dedupe to the same
-        // string.
+        // 🔴 The GLOBAL-STATE seam: the controller reads `globalTotals`
+        // (rows), NEVER visibleRows — a filter that hides every torrent
+        // must NOT touch the badge (the transfers are still running).
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -358,8 +313,6 @@ final class DockBadgeTests: XCTestCase {
         XCTAssertTrue(landed, "precondition: the badge landed")
         let callsAtLanding = wired.tile.badgeCalls.count
 
-        // A name filter hiding EVERY row, then a status filter the row
-        // fails: visibleRows empties; the badge must not move.
         wired.viewModel.setNameFilter("no-such-name-matches-this")
         XCTAssertTrue(wired.viewModel.visibleRows.isEmpty,
                       "pre-condition sanity: the filter hides every row")
@@ -374,10 +327,9 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testDetachTearsDownAndPreventsResurrection() async throws {
-        // The quit-path contract (the SleepPreventionController.detach
-        // precedent): detach tears the tile down ONCE (idempotent), and a
-        // later evaluation — direct OR through a publisher Task scheduled
-        // before the cancel — must NOT resurrect the badge.
+        // Detach tears the tile down ONCE (idempotent), and a later
+        // evaluation — direct OR through a publisher Task scheduled before
+        // the cancel — must NOT resurrect the badge.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -398,23 +350,19 @@ final class DockBadgeTests: XCTestCase {
                        "detach is idempotent — the quit path must never "
                        + "double-teardown")
 
-        // The rate changes AFTER teardown: the library's totals now
-        // derive a DIFFERENT string than the last applied one — only
-        // the no-resurrection GUARD (not the dedupe) can keep the tile
-        // quiet from here on. (A same-string re-evaluation would be
-        // suppressed by the dedupe even with the guard removed — this
-        // mutation-verified distinction is why the rate moves first.)
+        // The rate moves AFTER teardown so the derived string DIFFERS —
+        // only the no-resurrection GUARD (not the dedupe) can keep the
+        // tile quiet; a same-string re-evaluation would be deduped even
+        // with the guard removed.
         torrent?.setStatus(makeFakeStatus(
             name: "downloader", state: .downloading,
             downloadRate: 524_288, uploadRate: 0))
         await wired.viewModel.refreshStatuses()
-        // Publisher path: the cancelled subscription must not schedule an
-        // evaluation at all (margin for any stray Task).
+        // The cancelled subscription must not schedule an evaluation at
+        // all (margin for any stray Task).
         _ = await waitUntil({ false }, timeout: 0.3)
         let callsAfterDetach = wired.tile.badgeCalls.count
 
-        // Direct evaluation after detach: the guard blocks even a
-        // DIFFERENT string.
         wired.controller.refresh()
         XCTAssertEqual(wired.tile.badgeCalls.count, callsAfterDetach,
                        "an evaluation after detach must not resurrect the "
@@ -424,10 +372,8 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testRateChangeReplacesTheBadgeString() async throws {
-        // The changing-rate case (the dedupe's complement): a DIFFERENT
-        // rate is a DIFFERENT string -> the tile is called again with the
-        // new exact string (show-on-nonzero keeps tracking the live
-        // rate — the badge is not a one-shot indicator).
+        // The dedupe's complement: a different rate is a different string
+        // — the badge tracks the live rate, not a one-shot indicator.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(

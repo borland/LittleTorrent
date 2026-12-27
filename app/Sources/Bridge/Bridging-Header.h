@@ -9,11 +9,9 @@
 //  2. clang forbids #include/#import inside an assume-nonnull region
 //     ("cannot #include files inside '#pragma clang assume_nonnull'").
 //
-// The markers satisfy the bridge audit (piece 2d Done criteria, re-checked
-// by 2k): every header under Sources/Bridge/*.h must carry them. This header
-// declares nothing — it only re-exports the annotated bridge headers — so the
-// region below is intentionally empty; it would correctly apply to any
-// declarations ever added directly here. C++/libtorrent types must never
+// Every header under Sources/Bridge/*.h must carry these markers. The region
+// below is intentionally empty — this header declares nothing, it only
+// re-exports the annotated bridge headers. C++/libtorrent types must never
 // appear in anything imported here: the bridging header feeds Swift.
 #import <Foundation/Foundation.h>
 #import "LTSession.h"

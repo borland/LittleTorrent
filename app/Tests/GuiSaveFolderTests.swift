@@ -1,20 +1,11 @@
 import XCTest
 @testable import LittleTorrent
 
-// Default-handler requirement XCTest surface: the extracted GUI add rule
-// (GuiSaveFolder.swift — GuiSaveFolderRule, moved out of TorrentListView's
-// private 5c methods so the list view's add paths and the LaunchServices
-// open path share ONE rule). The rule's PURE shape — the mode switch with
-// the panel as an injected step — is pinned here; the production resolve()
-// (live preference read + real NSOpenPanel) is presentation-adjacent and
-// its panel leg is deliberately NOT unit-tested (a test must never present
-// a real panel — the seam exists precisely so none can).
-//
-// Coverage: folder mode returns the configured URL WITHOUT touching the
-// panel (mutation pin: a mutation that presents the panel in folder mode
-// fails the recording flag); ask-each-time presents and returns the
-// panel's choice; cancellation (nil) propagates so the caller skips the
-// add silently (5c's contract).
+// The GUI add rule (GuiSaveFolder.swift) with the panel as an injected
+// step, so tests never present a real NSOpenPanel — that's what the seam
+// is for. Pinned: folder mode returns the configured URL without touching
+// the panel; ask-each-time returns the panel's choice; cancellation (nil)
+// propagates so the caller skips the add silently.
 
 final class GuiSaveFolderTests: XCTestCase {
 

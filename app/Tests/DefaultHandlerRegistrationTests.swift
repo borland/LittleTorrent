@@ -1,25 +1,20 @@
 import XCTest
 @testable import LittleTorrent
 
-// Default-handler requirement XCTest surface: the PURE classification
-// half of DefaultHandlerRegistration (the settings button's logic).
+// The pure classification half of DefaultHandlerRegistration (the
+// settings button's logic).
 //
 // 🔴 These tests NEVER call `register()` — it mutates the user's REAL
-// LaunchServices default-handler state (the whole point of the button).
-// The live set-and-read-back behavior is proven interactively (the
-// requirement's verification transcript), not here. What IS pinned here
-// is the honest-report logic that turns a read-back into an outcome:
-// the same bundle is `.isDefault`, a foreign bundle is `.handledBy` its
-// display name, no handler is `.noHandler`, and a set-call error takes
-// precedence over everything (the read-back is only meaningful if the
-// ask landed).
+// LaunchServices default-handler state. What's pinned here is the honest
+// report logic: same bundle -> `.isDefault`, foreign bundle ->
+// `.handledBy` its display name, no handler -> `.noHandler`, and a
+// set-call error takes precedence over everything (the read-back is only
+// meaningful if the ask landed).
 //
-// Mutation notes: `classify` comparing standardizedFileURL PATHS (not
-// URL identity) is pinned by testClassifyComparesBundlePathsNotURLIdentity
-// — a `==`-on-URLs mutation fails it: the fixtures are URL spellings
-// (dot-segment, trailing-slash) verified empirically 2026-12-26 to be
-// UNEQUAL to the plain form while denoting one bundle — the real-world
-// shape, since the system's read-back URL is never Bundle.main's object.
+// Mutation pin: classify compares standardizedFileURL PATHS, not URL
+// identity — the fixtures are URL spellings (dot-segment, trailing-slash)
+// that compare UNEQUAL to the plain form while denoting one bundle, the
+// real read-back shape since the system's URL is never Bundle.main's.
 
 final class DefaultHandlerRegistrationTests: XCTestCase {
 
@@ -28,11 +23,9 @@ final class DefaultHandlerRegistrationTests: XCTestCase {
     // MARK: classify — the honest report's core
 
     func testClassifySameBundleIsIsDefault() {
-        // Two URL objects for the SAME bundle that are NOT `==` (verified
-        // empirically 2026-12-26: a dot-segment spelling and a
-        // trailing-slash spelling both compare UNEQUAL to the plain form
-        // while denoting the same path) — the real read-back shape: the
-        // system hands back its own URL object, never Bundle.main's.
+        // Two URL objects for the SAME bundle that are NOT `==` — the real
+        // read-back shape: the system hands back its own URL object, never
+        // Bundle.main's.
         let dotSegment = URL(fileURLWithPath: "/Applications/./LittleTorrent.app")
         let trailingSlash = URL(fileURLWithPath: "/Applications/LittleTorrent.app/")
         XCTAssertFalse(dotSegment == appURL && trailingSlash == appURL,
@@ -50,11 +43,6 @@ final class DefaultHandlerRegistrationTests: XCTestCase {
     }
 
     func testClassifyComparesBundlePathsNotURLIdentity() {
-        // The mutation pin named in the file header: classify compares
-        // standardizedFileURL PATHS, so URL spellings that are `!=` yet
-        // denote one bundle still land on .isDefault. A mutation to
-        // `handler == appURL` FAILS this test (the fixtures are unequal
-        // by construction — asserted in the test above).
         let dotSegment = URL(fileURLWithPath: "/Applications/./LittleTorrent.app")
         XCTAssertNotEqual(dotSegment, appURL,
                           "fixture premise: unequal URL objects, one bundle")
@@ -84,14 +72,11 @@ final class DefaultHandlerRegistrationTests: XCTestCase {
     }
 
     func testClassifySetErrorTakesPrecedence() {
-        // The ask failed: the read-back (even showing OUR bundle — a
-        // stale default from an earlier manual set) must NOT be reported
-        // as this call's success. The failure is the truth of THIS call.
-        // A real NSError with a KNOWN localizedDescription — the
-        // classify contract renders `setError.localizedDescription`
-        // verbatim (the SDK's NSError is exactly that shape in
-        // production); a bare struct's description is runtime-mangled
-        // and would pin nothing.
+        // The ask failed: the read-back — even showing OUR bundle from a
+        // stale earlier set — must NOT be reported as this call's success.
+        // A real NSError with a known localizedDescription: classify
+        // renders it verbatim, and a bare struct's description is
+        // runtime-mangled and would pin nothing.
         let boom = NSError(
             domain: "lt-xctest", code: 42,
             userInfo: [NSLocalizedDescriptionKey: "consent declined"])
@@ -105,7 +90,6 @@ final class DefaultHandlerRegistrationTests: XCTestCase {
                 + "the read-back — the report never claims more than the "
                 + "call did")
         }
-        // And the no-handler case with an error is still .failed.
         guard case .failed = DefaultHandlerRegistration.classify(
             handler: nil, setError: boom, appURL: appURL) else {
             return XCTFail("error precedence must hold even with no handler")
@@ -119,8 +103,7 @@ final class DefaultHandlerRegistrationTests: XCTestCase {
             DefaultHandlerRegistration.displayName(
                 of: URL(fileURLWithPath: "/Applications/LittleTorrent.app")),
             "LittleTorrent")
-        // A bundle URL without the suffix (defensive): the last path
-        // component stands in — never an empty string.
+        // No .app suffix (defensive): the last path component stands in.
         XCTAssertEqual(
             DefaultHandlerRegistration.displayName(
                 of: URL(fileURLWithPath: "/Applications/LittleTorrent")),
@@ -145,10 +128,8 @@ final class DefaultHandlerRegistrationTests: XCTestCase {
     // MARK: The constants the built bundle must carry
 
     func testTorrentContentTypeIdentifierIsAValidUTIShape() {
-        // Reverse-DNS shape pin (the project.yml export uses the same
-        // string — the built-plist pin lives in
-        // TorrentOpenRouterTests.testHostAppBundleDeclaresMagnetScheme-
-        // AndTorrentDocumentType; this is the code-side shape check).
+        // The built-plist pin lives in TorrentOpenRouterTests; this is the
+        // code-side shape check.
         let identifier = DefaultHandlerRegistration.torrentContentTypeIdentifier
         XCTAssertTrue(identifier.hasPrefix("com.littorrent."),
                       "the exported UTI must carry the app's bundle-id "

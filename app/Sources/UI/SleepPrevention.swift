@@ -1,40 +1,33 @@
-// LittleTorrent — app layer: sleep-prevention watcher (enhancement,
-// 2026-12-27: "Add a setting to prevent the computer from sleeping while
-// <downloading>").
+// LittleTorrent — app layer: sleep-prevention watcher.
 //
-// Boundary discipline (2a-Q1(a)): app/Sources/UI/ — Foundation only, no
-// bridge, no engine. The only engine dependency is the frozen value type
+// Boundary discipline: app/Sources/UI/ — Foundation only, no bridge, no
+// engine. The only engine dependency is the frozen value type
 // `TorrentState` (via `TorrentRow.state` and the mode predicate in
 // AppPreferences.swift).
 //
 // THREE LAYERS (the house pattern: pure derivation + thin platform
 // wrapper — cf. RowPresentation, OpenContainingFolder):
 //  1. `SleepPreventionMode` (AppPreferences.swift) — the persisted setting
-//     and its per-torrent-state predicate; the state-mapping decision is
-//     documented THERE (isActive minus seeding for "downloading"; exactly
-//     isActive for "downloading or seeding").
+//     and its per-torrent-state predicate (mapping documented there).
 //  2. `SleepAssertionKeeper` — the assertion STATE MACHINE as a transition
 //     table over an injected `SleepAssertionRunning` seam: begin on
 //     false→true, NEVER stack on true→true (one assertion for the whole
 //     downloading period), end on true→false, release on quit. Unit-tested
 //     with a recording fake — no system power state involved.
 //  3. `SleepPreventionController` — the PROCESS-WIDE wiring: owns a 5 s
-//     poll (the view model's own polling shape) that reads the view model's
-//     FULL library rows and drives the keeper. AppSessionHolder retains it
-//     for the process lifetime — the assertion survives the main window
-//     closing (req-1's windowless-download semantics; the AppSessionHolder
-//     precedent — a window-scoped watcher would drop the assertion with
-//     the window, which is WRONG: downloads keep running windowless).
+//     poll that reads the view model's FULL library rows and drives the
+//     keeper. AppSessionHolder retains it for the process lifetime — the
+//     assertion survives the main window closing: downloads keep running
+//     windowless, and a window-scoped watcher would drop the assertion
+//     with the window, which is WRONG.
 //
-// IDLE-CPU GATING (2026-12-27 requirement: "Change this to 5 seconds, also
-// only when downloading/downloading-or-seeding, per the configuration
-// setting"): the poll runs ONLY while the SETTING is one of the two
+// IDLE-CPU GATING: the poll runs ONLY while the SETTING is one of the two
 // enabling values (.downloading / .downloadingOrSeeding) — .never (the
-// default) runs NO timer at all. The requirement's phrase names the two
-// SETTING values, not a live-state condition, and the setting-gated reading
-// is the only non-self-defeating one: the poll IS the detection mechanism
-// for the transition into "downloading" — a design that polled only while
-// the condition already held could never detect its own start. The one
+// default) runs NO timer at all. The gate names the two SETTING values,
+// not a live-state condition, and the setting-gated reading is the only
+// non-self-defeating one: the poll IS the detection mechanism for the
+// transition into "downloading" — a design that polled only while the
+// condition already held could never detect its own start. The one
 // live-state clause in the gate is the RELEASE side: while an assertion is
 // HELD, the poll keeps running even under .never, so the held assertion is
 // released on the next tick instead of lingering (a held-then-.never library
@@ -58,9 +51,8 @@ final class SleepAssertionToken {
     /// The native handle — the object `NSProcessInfo.beginActivity`
     /// returned (nil for test doubles; the real runner never ends a token
     /// without it). Typed `NSObjectProtocol` because that is the SDK's
-    /// Swift import of the activity token (`id <NSObject>` — verified by
-    /// the compiler against the macOS 27.2 SDK: `endActivity(_:)` takes
-    /// `any NSObjectProtocol`, not `Any`).
+    /// Swift import of the activity token (`id <NSObject>` —
+    /// `endActivity(_:)` takes `any NSObjectProtocol`, not `Any`).
     let native: (any NSObjectProtocol)?
 
     init(native: (any NSObjectProtocol)? = nil) {
@@ -70,8 +62,7 @@ final class SleepAssertionToken {
 
 /// The injectable seam the keeper's transition table runs against: the
 /// production implementation is `SystemSleepAssertionRunner` below; tests
-/// inject a recording fake (SleepPreventionTests) and never touch system
-/// power state.
+/// inject a recording fake and never touch system power state.
 protocol SleepAssertionRunning: AnyObject {
     /// Begins the assertion; returns the token `end` needs.
     func begin(reason: String) -> SleepAssertionToken
@@ -82,15 +73,15 @@ protocol SleepAssertionRunning: AnyObject {
 /// The real runner: an `NSProcessInfo` activity assertion.
 ///
 /// 🔴 SDK CITATION (macOS 27.2 SDK, Foundation.framework/Headers/
-/// NSProcessInfo.h — verified on this host, 2026-12-27):
+/// NSProcessInfo.h):
 ///  - `NSActivityIdleSystemSleepDisabled = (1ULL << 20)` — "A flag to
 ///    prevent idle sleep." This is the bit that keeps the SYSTEM awake.
 ///    The display has its OWN separate bit —
 ///    `NSActivityIdleDisplaySleepDisabled = (1ULL << 40)`, "A flag to
 ///    require the screen to stay powered on" — which we deliberately do
-///    NOT set: the requirement is to keep the COMPUTER awake while
-///    downloading, not the display (keeping the screen on would be an
-///    unrequested power drain).
+///    NOT set: the point is to keep the COMPUTER awake while downloading,
+///    not the display (keeping the screen on would be an unrequested
+///    power drain).
 ///  - `NSActivityBackground = 0x000000FFULL` — work "not as the direct
 ///    result of user request"; the header's own taxonomy puts "automatic
 ///    downloading of files" in the Background category. Chosen OVER
@@ -141,10 +132,7 @@ final class SystemSleepAssertionRunner: SleepAssertionRunning {
 /// A filter that hides every matching torrent must NOT release the
 /// assertion (the downloads are still running); the controller's
 /// `refresh()` is the only production caller and feeds it `viewModel.rows`
-/// — NEVER `visibleRows`. Pinned by SleepPreventionTests
-/// testConditionHoldsAggregatesGloballyOverRows (pure) and
-/// testControllerWiringTracksTheLibraryGlobally (filter independence, by
-/// name).
+/// — NEVER `visibleRows`.
 enum SleepPreventionCondition {
     static func holds(rows: [TorrentRow], mode: SleepPreventionMode) -> Bool {
         rows.contains { mode.preventsSleep(for: $0.state) }
@@ -153,7 +141,7 @@ enum SleepPreventionCondition {
 
 // MARK: - The assertion state machine
 
-/// The assertion STATE MACHINE (the enhancement's lifecycle contract), as
+/// The assertion STATE MACHINE (the lifecycle contract), as
 /// a transition table over the injected runner seam:
 ///
 ///   condition    token held    action
@@ -169,11 +157,10 @@ enum SleepPreventionCondition {
 ///
 /// `release()` is the quit-side end: ends whatever is held, no-op when
 /// nothing is (idempotent — detach may run after a true→false already
-/// ended it). The table is unit-tested with a recording fake
-/// (SleepPreventionTests); the real NSProcessInfo call is probed lightly
-/// and SEPARATELY (documented there: what the probe proves — the SDK
-/// accepts the option combination and the token pairs — and what it cannot
-/// prove: that sleep is actually prevented, which is user-eyeball).
+/// ended it). The table is unit-tested with a recording fake; the real
+/// NSProcessInfo call is probed lightly and SEPARATELY — what the probe
+/// proves is that the SDK accepts the option combination and the token
+/// pairs; whether sleep is actually prevented is user-eyeball.
 final class SleepAssertionKeeper {
     private let runner: SleepAssertionRunning
     private var token: SleepAssertionToken?
@@ -215,9 +202,8 @@ final class SleepAssertionKeeper {
 
 /// The sleep-prevention WATCHER: process-wide (AppSessionHolder retains it
 /// for the process lifetime — closing the main window must NOT drop the
-/// assertion, because downloads keep running windowless: req-1's semantics,
-/// the AppSessionHolder precedent), polling on a 5 s cadence and driving
-/// the keeper. IDLE-GATED (2026-12-27): the poll runs only while the
+/// assertion, because downloads keep running windowless), polling on a 5 s
+/// cadence and driving the keeper. IDLE-GATED: the poll runs only while the
 /// SETTING enables sleep prevention (.downloading / .downloadingOrSeeding)
 /// or an assertion is still held and needs releasing — see the file header's
 /// gating note for why the setting-gated reading is the non-self-defeating
@@ -227,27 +213,24 @@ final class SleepAssertionKeeper {
 /// condition reads `viewModel.rows` — the FULL library — NEVER
 /// `visibleRows` (the filtered display list). A name/status filter that
 /// hides every downloading torrent must NOT release the assertion: the
-/// downloads are still running. Pinned by SleepPreventionTests'
-/// filter-independence wiring test (rewiring `refresh()` to `visibleRows`
-/// fails it by name).
+/// downloads are still running. The filter-independence wiring test fails
+/// if `refresh()` is rewired to `visibleRows`.
 ///
-/// Event source (decision, 2026-12-27; amended by the idle-CPU gate): the
-/// view model's `rows` are refreshed by ITS polling timer (`startPolling`,
-/// called once at bootstrap — itself idle-gated since the same
-/// requirement, but the gate's wake web keeps it converging; the timer
-/// lives on the view model, which AppSessionHolder retains — so it keeps
-/// firing with the window CLOSED). This controller runs its OWN 5 s timer
-/// (the view model's `startPolling` shape: Timer + Task hop to the main
-/// actor) and READS the current rows each tick — no engine-surface change
-/// was needed (the frozen `TorrentStatus` already carries per-torrent
-/// state), and NO new awaits anywhere near the refresh-race invariant
-/// (refreshStatuses is untouched; the controller only reads `rows`).
-/// Mode changes made in the Settings window wake the gate IMMEDIATELY:
-/// the controller subscribes to `preferencesModel.$preferences` and
-/// re-evaluates on every published change (the Task hop lands the NEW
-/// value — @Published fires willSet, so the sink itself must not read the
-/// model synchronously). The 5 s poll is the backstop, not the mechanism,
-/// for setting changes.
+/// Event source: the view model's `rows` are refreshed by ITS polling timer
+/// (`startPolling`, called once at bootstrap — itself idle-gated, but the
+/// gate's wake web keeps it converging; the timer lives on the view model,
+/// which AppSessionHolder retains — so it keeps firing with the window
+/// CLOSED). This controller runs its OWN 5 s timer (the view model's
+/// `startPolling` shape: Timer + Task hop to the main actor) and READS the
+/// current rows each tick — no engine-surface change was needed (the
+/// frozen `TorrentStatus` already carries per-torrent state), and NO new
+/// awaits anywhere near the refresh-race invariant (refreshStatuses is
+/// untouched; the controller only reads `rows`). Mode changes made in the
+/// Settings window wake the gate IMMEDIATELY: the controller subscribes to
+/// `preferencesModel.$preferences` and re-evaluates on every published
+/// change (the Task hop lands the NEW value — @Published fires willSet, so
+/// the sink itself must not read the model synchronously). The 5 s poll is
+/// the backstop, not the mechanism, for setting changes.
 ///
 /// Worst-case assertion-start latency is ~6 s (the view model's ~1 s tick
 /// lands the state, this controller's 5 s tick reads it) — immaterial for
@@ -264,9 +247,7 @@ final class SleepAssertionKeeper {
 @MainActor
 final class SleepPreventionController {
 
-    /// The poll cadence in seconds (5 s — the 2026-12-27 idle-CPU
-    /// requirement, raised from 1 s). Exposed for the unit pin
-    /// `testSleepPollIntervalIs5Seconds`.
+    /// The poll cadence in seconds.
     static let pollInterval: TimeInterval = 5.0
 
     private let viewModel: TorrentListViewModel
@@ -285,7 +266,7 @@ final class SleepPreventionController {
     private var preferencesCancellable: AnyCancellable?
 
     /// Whether the poll timer is currently scheduled. Internal (not private)
-    /// for the gate unit pins — observing the gate's DECISION, not timer
+    /// for the gate tests — observing the gate's DECISION, not timer
     /// timing (the house rule).
     var isPolling: Bool { pollTimer != nil }
 
@@ -355,8 +336,8 @@ final class SleepPreventionController {
         updatePollGate()
     }
 
-    /// The SETTING gate's arm/disarm half (2026-12-27 idle-CPU requirement;
-    /// the reading is documented in the file header): the timer runs while
+    /// The SETTING gate's arm/disarm half (the reading is documented in the
+    /// file header): the timer runs while
     /// the setting is one of the two enabling values, OR while an assertion
     /// is still held (the release side — a held-then-.never library must
     /// converge to no-assertion + no-timer on its own, not depend on the

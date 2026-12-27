@@ -1,48 +1,43 @@
-// LittleTorrent — app layer: the preferences window (piece 5d).
+// LittleTorrent — app layer: the preferences window.
 //
-// Boundary discipline (2a-Q1(a)): this lives in app/Sources/UI/ and must
+// Boundary discipline: this lives in app/Sources/UI/ and must
 // never name a bridge type — only EngineLibtorrent/ touches the bridge.
 // It names only the preferences model/store, AppKit/SwiftUI platform
 // APIs, and AppEnvironment's nil-safe Downloads resolution.
 //
-// Scope (breakdown-5.md §5d): the save-location section — a control
+// The section order is Save location / Prevent sleep / Torrent queue /
+// Default handler / Licenses. The save-location section is a control
 // choosing "Ask each time" vs "Save to folder" (the current path shown +
 // a Choose… button opening a folder NSOpenPanel). Changes persist
 // immediately through the shared PreferencesModel's owned-field mutation
 // (`update(saveLocation:)` — merge-on-write, the single-source-of-truth
-// resolution). Kept minimal: this is the requirement's preferences, not
-// a settings framework.
+// resolution). Kept minimal: preferences, not a settings framework.
 //
-// The licenses enhancement (2026-12-27) adds a FOURTH section (after
-// save-location, sleep-prevention, default-handler):
+// The Licenses section:
 // a "Licenses" button opening a sub-dialog (a .sheet — the house pattern
 // the default-handler result sheet established; "sub-dialog" reads
 // naturally as a sheet on the settings window) with the bundled
 // licenses-full.txt in a big scrollable READONLY text view (Licenses.swift
-// for the loading seam and the component-audit pointers; the sheet never
-// claims licenses it could not load).
+// for the loading seam; the sheet never claims licenses it could not
+// load).
 //
-// The default-handler requirement (2026-12-26) adds a SECOND section:
-// the "Default handler" controls — a button asking LaunchServices to
+// The Default handler section:
+// the controls — a button asking LaunchServices to
 // make LittleTorrent the default for magnet: links and .torrent files,
 // with a result sheet reporting what the system ACTUALLY did
 // (DefaultHandlerRegistration — ask + read back + honest report; see
 // that file's header for the platform research behind the design).
 //
-// The queue-management enhancement (2026-12-27) adds the "Torrent queue"
-// section (placed after "Prevent sleep" — behavior settings group; the
-// section order is Save location / Prevent sleep / Torrent queue /
-// Default handler / Licenses): TWO independent controls (downloads /
+// The Torrent queue section: TWO independent controls (downloads /
 // seeds), each an "Unlimited" toggle beside a stepper. The engine truth
 // the UI states: changes apply IMMEDIATELY to the running session
 // (libtorrent re-runs its queue manager on the settings change — the
 // TorrentEngine.setQueueLimits doc carries the source citations), so the
-// section says so rather than promising a restart. No AE exposure
-// (not requested).
+// section says so rather than promising a restart. No AE exposure.
 //
 // The window binds to the process-wide SINGLE instance
 // (PreferencesHolder.shared) — the same one the bootstrap and the GUI add
-// rule (guiSaveFolder) use. Non-sandboxed per resolution 1: the panel's
+// rule (guiSaveFolder) use. Non-sandboxed: the panel's
 // chosen URL is directly usable — NO security-scoped bookmarks.
 
 import AppKit
@@ -52,9 +47,8 @@ import SwiftUI
 
 /// The Settings scene's content (standard ⌘,): the save-location section
 /// bound to the shared preferences instance, the sleep-prevention section,
-/// the torrent-queue section (queue-management enhancement), the
-/// default-handler section (default-handler requirement), and the
-/// licenses section (licenses enhancement — a sub-dialog sheet, no
+/// the torrent-queue section, the default-handler section, and the
+/// licenses section (a sub-dialog sheet, no
 /// persisted field: the licenses are static bundle content).
 struct PreferencesView: View {
     var body: some View {
@@ -113,7 +107,7 @@ private struct SaveLocationSection: View {
             .pickerStyle(.radioGroup)
             // The current path is shown (and re-choosable) only in folder
             // mode — under ask-each-time the GUI add path presents the
-            // chooser per add (5c's guiSaveFolder), so there is no fixed
+            // chooser per add (`guiSaveFolder`), so there is no fixed
             // folder to display.
             if case let .folder(url) = model.preferences.saveLocation {
                 HStack {
@@ -130,7 +124,7 @@ private struct SaveLocationSection: View {
 
     /// Mode ↔ save-location translation. Selecting "Ask each time"
     /// persists `.askEachTime`; selecting "Save to folder" keeps the
-    /// current folder, or lands on the F9 default (Downloads) when the
+    /// current folder, or lands on the default (Downloads) when the
     /// user was on ask-each-time — refined with Choose….
     private var modeBinding: Binding<Mode> {
         Binding(
@@ -152,9 +146,9 @@ private struct SaveLocationSection: View {
             })
     }
 
-    /// The folder chooser (resolution 1: non-sandboxed — the chosen URL is
+    /// The folder chooser (non-sandboxed — the chosen URL is
     /// directly usable, no security-scoped bookmarks). Non-modal `begin`
-    /// (5c's pattern — a modal panel stacked on the Settings window would
+    /// (a modal panel stacked on the Settings window would
     /// fight the window's own modal session); the completion handler hops
     /// back to the main actor for the model update. Cancelling is a silent
     /// no-op (the user changed their mind).
@@ -181,12 +175,10 @@ private struct SaveLocationSection: View {
     }
 }
 
-// MARK: - Sleep-prevention section (enhancement, 2026-12-27)
+// MARK: - Sleep-prevention section
 
-/// The "Prevent sleep" combo: the requirement's three option strings,
-/// verbatim (`SleepPreventionMode.menuLabel` — pinned string-for-string by
-/// SleepPreventionTests). A MENU-style picker — the requirement says
-/// "combobox". Every change goes through
+/// The "Prevent sleep" combo (`SleepPreventionMode.menuLabel`), a
+/// MENU-style picker. Every change goes through
 /// `PreferencesModel.update(sleepPreventionMode:)` — the window's owned
 /// field, merge-on-write (the toolbar's filter/sort fields and the list
 /// view's column widths are never touched by this window).
@@ -196,7 +188,7 @@ private struct SaveLocationSection: View {
 /// .idleSystemSleepDisabled]`, the minimum combination that keeps the
 /// SYSTEM awake — while the selected condition holds over the FULL library
 /// (display filters never affect it), with the main window closed included.
-/// The DISPLAY may still sleep: the requirement asks to keep the computer
+/// The DISPLAY may still sleep: the setting keeps the COMPUTER
 /// awake, not the screen (the SDK's separate idle-DISPLAY bit is
 /// deliberately not set — see SystemSleepAssertionRunner's citation).
 private struct SleepPreventionSection: View {
@@ -223,17 +215,16 @@ private struct SleepPreventionSection: View {
     }
 }
 
-// MARK: - Torrent-queue section (2026-12-27 queue-management enhancement)
+// MARK: - Torrent-queue section
 
-/// The "Torrent queue" controls: TWO INDEPENDENT limits (the requirement's
-/// example — "10 downloading and 1 seeding, or vice versa" — only makes
-/// sense if the controls are independent), one row each:
-///  - an "Unlimited" toggle — the requirement's "nice way to represent
-///    'unlimited'": the engine's true semantics (libtorrent's documented
-///    -1 sentinel, settings_pack.hpp @ 87b77c0:1403), not a clamped
-///    stand-in; unlimited is checked by DEFAULT for seeds and unchecked
-///    (3) for downloads — the documented defaults in AppPreferences
-///    .queueLimits (the one place they live);
+/// The "Torrent queue" controls: TWO INDEPENDENT limits (mixing them —
+/// e.g. 10 downloads and 1 seed — only makes sense if the controls are
+/// independent), one row each:
+///  - an "Unlimited" toggle — the engine's true semantics (libtorrent's
+///    documented -1 sentinel, settings_pack.hpp @ 87b77c0:1403), not a
+///    clamped stand-in; unlimited is checked by DEFAULT for seeds and
+///    unchecked (3) for downloads — the documented defaults in
+///    AppPreferences.queueLimits (the one place they live);
 ///  - a stepper (1...QueueLimitPolicy.maximum), shown only when Unlimited
 ///    is OFF.
 ///
@@ -463,7 +454,7 @@ private struct DefaultHandlerReportSheet: View {
 
     /// The outcome's rendered text. The OUTCOME itself is produced by
     /// the unit-tested classification (DefaultHandlerRegistration
-    /// .classify — pinned in DefaultHandlerRegistrationTests); this
+    /// .classify); this
     /// rendering is presentation and is deliberately not unit-tested.
     private func text(for outcome: DefaultHandlerOutcome) -> String {
         switch outcome {
@@ -479,7 +470,7 @@ private struct DefaultHandlerReportSheet: View {
     }
 }
 
-// MARK: - Licenses section (licenses enhancement, 2026-12-27)
+// MARK: - Licenses section
 
 /// The "Licenses" controls: one button opening the licenses sub-dialog
 /// (a .sheet — the house pattern the default-handler result sheet
@@ -535,8 +526,6 @@ private struct LicensesSheet: View {
                 .font(.headline)
             Group {
                 if let text {
-                    // Big scrollable readonly text view: the full bundled
-                    // licenses (ours + components), selectable.
                     ScrollView {
                         Text(verbatim: text)
                             .textSelection(.enabled)

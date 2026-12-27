@@ -2,34 +2,28 @@
 //  ScriptingAEDispatchHealTests.swift
 //  LittleTorrentTests
 //
-//  Unit tests for the fall-through AppleEvent dispatch heal (improvement
-//  req 3). The live AE transport can only be exercised against a running
-//  app (the osascript gauntlet covers that); what IS unit-testable is the
-//  wrapper contract of ScriptingAEDispatchHeal:
+//  Unit tests for the fall-through AppleEvent dispatch heal. The live AE
+//  transport can only be exercised against a running app (live osascript
+//  runs cover that); what IS unit-testable is the wrapper contract:
 //
 //    1. the wrapper calls the ORIGINAL dispatch implementation (captured
 //       before the method exchange) exactly once, passing through the
 //       event/reply/refCon pointers and returning its OSErr verbatim;
-//    2. the heal action (re-assertion of AE handler registration) runs
-//       exactly once AFTER the original dispatch completes — including on
-//       the rejection path (-1708/-1728) that triggers the poison;
+//    2. the heal action runs exactly once AFTER the original dispatch
+//       completes — including on the rejection path (-1708/-1728) that
+//       triggers the poison;
 //    3. the selector the wrapper passes to the original IMP is spelled
 //       exactly as the SDK declares it (a misspelling would silently
 //       misroute in the live app);
-//    4. the install path itself ran in THIS process at app launch: both
-//       class_getInstanceMethod lookups succeeded and the original
-//       dispatch IMP was captured (testHostProcessHasHealInstalledAtLaunch).
+//    4. the install path ran in THIS process at app launch
+//       (testHostProcessHasHealInstalledAtLaunch).
 //
-//  The tests never call installDispatchHeal() — and they don't need to:
-//  the test target is HOSTED (pbxproj TEST_HOST = LittleTorrent.app), so
-//  the real app launches in this process and
-//  ScriptingAppDelegate.applicationDidFinishLaunching already installed
-//  the heal here before any test runs (LT_SELFTEST is unset on the test
-//  path). A second install would be a no-op anyway — the `installed`
-//  guard short-circuits it. Instead the seam tests set the internal
-//  statics (capturedOriginalIMP / healAction) directly and invoke the
-//  wrapper as a plain method; testHostProcessHasHealInstalledAtLaunch
-//  pins the install path itself, which the seam tests cannot reach.
+//  The tests never call installDispatchHeal(): the target is HOSTED, so
+//  the real app launched in this process and applicationDidFinishLaunching
+//  already installed the heal before any test runs (a second install
+//  would no-op behind the `installed` guard anyway). The seam tests set
+//  the internal statics directly and invoke the wrapper as a plain
+//  method.
 //
 
 import XCTest
@@ -38,8 +32,6 @@ import Foundation
 
 // MARK: - Fake "original implementation" harness
 
-/// Records what the fake original dispatch implementation observed, and
-/// whether the pointers/refCon it received match what the test passed in.
 private final class FakeDispatchBox {
     static let shared = FakeDispatchBox()
 
@@ -50,8 +42,8 @@ private final class FakeDispatchBox {
     var lastReceiver: AnyObject?
     var lastSelector: Selector?
 
-    /// Expected arguments (compared with == inside the fake; nothing is
-    /// ever dereferenced — the buffers are raw allocations).
+    /// Compared with == — nothing is dereferenced; the buffers are raw
+    /// allocations.
     var expectedEvent: UnsafePointer<AppleEvent>?
     var expectedReply: UnsafeMutablePointer<AppleEvent>?
     var expectedRefCon: UnsafeRawPointer?
@@ -60,7 +52,6 @@ private final class FakeDispatchBox {
     var replyMatched = false
     var refConMatched = false
 
-    /// Value the fake original dispatch returns (the "OSErr").
     var returnValue: Int16 = 42
 
     func reset() {
@@ -79,9 +70,9 @@ private final class FakeDispatchBox {
     }
 }
 
-/// Stand-in for the original `dispatchRawAppleEvent:withRawReply:handlerRefCon:`
-/// IMP. Records its arguments and returns a fixed OSErr. Never dereferences
-/// the event/reply pointers, so the tests can pass raw allocated buffers.
+/// Stand-in for the original dispatch IMP — records its arguments,
+/// returns a fixed OSErr. Never dereferences the pointers, so the tests
+/// can pass raw allocations.
 private let fakeDispatch: @convention(c) (
     AnyObject,
     Selector,
@@ -101,8 +92,8 @@ private let fakeDispatch: @convention(c) (
 }
 
 /// Swift has no assignment conversion from UnsafeMutablePointer to
-/// UnsafePointer (only at call-argument position), so tests route the
-/// expected event pointer through here to store it in the box.
+/// UnsafePointer (only at call-argument position), so this routes the
+/// expected event pointer into the box.
 private func asConst<T>(_ p: UnsafeMutablePointer<T>,
                         _ body: (UnsafePointer<T>) -> Void) {
     body(p)
@@ -136,7 +127,6 @@ final class ScriptingAEDispatchHealTests: XCTestCase {
             box.order.append("heal")
         }
 
-        // Raw buffers sized for AEDesc; the fake never dereferences them.
         let eventBuf = UnsafeMutableRawPointer.allocate(
             byteCount: MemoryLayout<AppleEvent>.stride,
             alignment: MemoryLayout<AppleEvent>.alignment)
@@ -165,8 +155,8 @@ final class ScriptingAEDispatchHealTests: XCTestCase {
         XCTAssertEqual(box.order, ["dispatch", "heal"],
                        "heal must run only AFTER dispatch completes")
 
-        // Receiver is the NSAppleEventManager instance the method was
-        // exchanged onto — in the test that is the healer object itself.
+        // In production the receiver is the NSAppleEventManager instance
+        // the method was exchanged onto; in the test it's the healer.
         XCTAssertTrue(box.lastReceiver === healer)
         XCTAssertEqual(box.lastSelector,
                        NSSelectorFromString(dispatchSelectorName))
@@ -258,12 +248,9 @@ final class ScriptingAEDispatchHealTests: XCTestCase {
     // MARK: - Selector spelling
 
     func testDispatchSelectorResolvesOnNSAppleEventManager() {
-        // The SDK declares:
-        //   - (OSErr)dispatchRawAppleEvent:(const AppleEvent *)theAppleEvent
-        //                    withRawReply:(AppleEvent *)theReply
-        //                    handlerRefCon:(SRefCon)handlerRefCon;
-        // installDispatchHeal looks the method up via this exact spelling;
-        // a mismatch would make the install silently no-op in production.
+        // installDispatchHeal looks the method up via this exact SDK
+        // spelling; a mismatch would make the install silently no-op in
+        // production.
         XCTAssertNotNil(
             class_getInstanceMethod(NSAppleEventManager.self,
                                     NSSelectorFromString(dispatchSelectorName)),
@@ -273,24 +260,15 @@ final class ScriptingAEDispatchHealTests: XCTestCase {
     // MARK: - Host-process install (positive control)
 
     func testHostProcessHasHealInstalledAtLaunch() {
-        // The test target is hosted: the real app launched in this process
-        // before any test ran, and ScriptingAppDelegate's
-        // applicationDidFinishLaunching fired there (LT_SELFTEST unset),
-        // calling installDispatchHeal(). capturedOriginalIMP is assigned
-        // only inside installDispatchHeal, immediately before the method
-        // exchange — so a non-nil value proves the whole install path ran:
-        // both class_getInstanceMethod lookups succeeded (the dispatch
-        // selector literal AND the wrapper selector both resolved) and the
-        // original IMP was captured. This is the ONLY test that exercises
-        // the install path: a misspelled selector literal in
-        // installDispatchHeal would make the production install a silent
-        // no-op (the app runs with pre-fix behavior) while every seam test
-        // above still passes, because the seam tests never call install.
+        // capturedOriginalIMP is assigned only inside installDispatchHeal,
+        // right before the method exchange — so non-nil proves the whole
+        // install path ran at launch. This is the ONLY test that
+        // exercises install: a misspelled selector literal would make the
+        // production install a silent no-op while every seam test above
+        // still passes.
         //
         // Ordering-safe: the seam tests save and restore this static, so
-        // this assertion sees the launch-time value regardless of when it
-        // runs; if the launch-time install had failed, the saved value is
-        // nil and this test fails — which is exactly the drift it pins.
+        // this sees the launch-time value whenever it runs.
         XCTAssertNotNil(
             ScriptingAEDispatchHeal.capturedOriginalIMP,
             "the hosted test process must have the dispatch heal installed "

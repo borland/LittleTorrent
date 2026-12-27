@@ -1,20 +1,17 @@
 import XCTest
 @testable import LittleTorrent
 
-// XCTest migration task, 2026-12-24: the ScriptingAECodec is PURE descriptor
-// plumbing (piece 4b, D6) — decode synthesizes real NSAppleEventDescriptors
-// (Foundation, headless) and asserts the command mapping; encode asserts the
-// 'rslt'/'rval'/'rerr' reply envelope byte-for-byte. No engine, no view
-// model, no handler bridge (the bridge's sync pumping stays integration-side
-// in the LT_SELFTEST `scriptingeA` scenario). The AE codes are D4's — 4c's
-// sdef must match them, so these tests pin the codes the sdef will declare.
+// The ScriptingAECodec is pure descriptor plumbing — decode synthesizes
+// real NSAppleEventDescriptors (Foundation, headless) and asserts the
+// command mapping; encode asserts the 'rslt'/'rval'/'rerr' reply
+// envelope. The AE codes pinned here are the ones the sdef declares, so
+// a typo is caught headlessly instead of as "command not understood" in
+// the live app.
 
 final class ScriptingAECodecTests: XCTestCase {
 
     // MARK: Synthesis helper
 
-    /// A real AE for the given class/id, with an optional keyDirectObject
-    /// string parameter — the same Foundation synthesis the selftest uses.
     private func makeEvent(eventClass: UInt32 = ScriptingAE.eventClass,
                            eventID: UInt32,
                            param: String? = nil) -> NSAppleEventDescriptor {
@@ -29,8 +26,7 @@ final class ScriptingAECodecTests: XCTestCase {
         return event
     }
 
-    /// The reply event a handler would encode into (direct object present,
-    /// not typeNull — the codec's caller has already checked wantsReply).
+    /// Not typeNull — the codec's caller has already checked wantsReply.
     private func makeReply(eventID: UInt32 = ScriptingAE.list) -> NSAppleEventDescriptor {
         NSAppleEventDescriptor.appleEvent(
             withEventClass: ScriptingAE.eventClass, eventID: eventID,
@@ -66,7 +62,6 @@ final class ScriptingAECodecTests: XCTestCase {
     }
 
     func testDecodeWrongEventClassThrows() {
-        // A foreign event class is rejected with the class it carried.
         XCTAssertThrowsError(
             try ScriptingAECodec.decode(makeEvent(eventClass: 0x12345678, eventID: ScriptingAE.list))
         ) { error in
@@ -79,7 +74,6 @@ final class ScriptingAECodecTests: XCTestCase {
     }
 
     func testDecodeUnknownEventIDThrows() {
-        // Right class, unknown id — rejected with the id it carried.
         XCTAssertThrowsError(
             try ScriptingAECodec.decode(makeEvent(eventID: 0xDEADBEEF))
         ) { error in
@@ -92,8 +86,6 @@ final class ScriptingAECodecTests: XCTestCase {
     }
 
     func testDecodeMissingParameterThrows() {
-        // Every parameterized command requires keyDirectObject; absent ->
-        // missingParameter naming the keyword.
         let parameterized: [UInt32] = [
             ScriptingAE.addTorrentFile, ScriptingAE.addMagnet,
             ScriptingAE.start, ScriptingAE.stop,
@@ -114,8 +106,8 @@ final class ScriptingAECodecTests: XCTestCase {
     }
 
     func testDecodeEmptyParameterThrows() {
-        // An EMPTY keyDirectObject string is "missing" — the codec rejects
-        // it rather than executing a command with an empty id/path/link.
+        // An EMPTY keyDirectObject counts as "missing" — the codec rejects
+        // it rather than running a command with an empty id/path/link.
         XCTAssertThrowsError(
             try ScriptingAECodec.decode(makeEvent(eventID: ScriptingAE.start, param: ""))
         ) { error in
@@ -151,7 +143,7 @@ final class ScriptingAECodecTests: XCTestCase {
         XCTAssertEqual(value.descriptorType, typeAEList)
         XCTAssertEqual(value.numberOfItems, 2)
 
-        // AE lists are ONE-BASED; add order preserved (record 1 first).
+        // AE lists are ONE-BASED; add order preserved.
         let first = value.atIndex(1)
         XCTAssertEqual(first?.forKeyword(ScriptingAE.idKeyword)?.stringValue, "id1")
         XCTAssertEqual(first?.forKeyword(ScriptingAE.nameKeyword)?.stringValue, "test1")
@@ -168,7 +160,6 @@ final class ScriptingAECodecTests: XCTestCase {
         XCTAssertEqual(second?.forKeyword(ScriptingAE.startEnabledKeyword)?.booleanValue, false)
         XCTAssertEqual(second?.forKeyword(ScriptingAE.stopEnabledKeyword)?.booleanValue, false)
 
-        // Success carries no error keyword.
         XCTAssertNil(envelope.forKeyword(ScriptingAE.errorKeyword))
     }
 
@@ -204,7 +195,7 @@ final class ScriptingAECodecTests: XCTestCase {
 
     func testEncodeVoidSuccessHasNoValue() {
         // The void mutations answer status-only: the 'rval' keyword's
-        // ABSENCE is the void result (the envelope is self-describing).
+        // ABSENCE is the void result.
         let reply = makeReply(eventID: ScriptingAE.remove)
         ScriptingAECodec.encode(.voidSuccess, into: reply)
         guard let envelope = reply.paramDescriptor(forKeyword: keyDirectObject) else {
@@ -225,16 +216,12 @@ final class ScriptingAECodecTests: XCTestCase {
         XCTAssertEqual(
             envelope.forKeyword(ScriptingAE.errorKeyword)?.stringValue,
             "The torrent 0123456789abcdef0123456789abcdef01234567 is not in the session")
-        // An error carries no value — 'rval' absent.
         XCTAssertNil(envelope.forKeyword(ScriptingAE.valueKeyword))
     }
 
-    // MARK: The D4 codes themselves (4c's sdef must match these)
+    // MARK: The AE codes the sdef must match
 
     func testSuiteCodesMatchTheDeclaredFourCharCodes() {
-        // Pinned as hex-with-comment in ScriptingAE; these are the big-endian
-        // bytes of the four-character codes 4c's sdef declares. A typo here
-        // is "command not understood" at 4d — caught here, headlessly.
         func fourcc(_ s: String) -> UInt32 {
             var result: UInt32 = 0
             for byte in s.utf8 { result = (result << 8) | UInt32(byte) }

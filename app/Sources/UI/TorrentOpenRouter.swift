@@ -1,10 +1,9 @@
-// LittleTorrent — app layer: the LaunchServices open-item router
-// (default-handler requirement, 2026-12-26).
+// LittleTorrent — app layer: the LaunchServices open-item router.
 //
-// Boundary discipline (2a-Q1(a)): this lives in app/Sources/UI/ and must
-// never name a bridge type — only EngineLibtorrent/ touches the bridge.
-// It names only the app-session holder, the view model, the GUI save-
-// folder rule, and platform APIs.
+// Boundary discipline: this lives in app/Sources/UI/ and must never name a
+// bridge type — only EngineLibtorrent/ touches the bridge. It names only
+// the app-session holder, the view model, the GUI save-folder rule, and
+// platform APIs.
 //
 // WHAT THIS IS: the app side of "the app handles magnet links and
 // .torrent files". The Info.plist declarations (project.yml:
@@ -33,15 +32,14 @@
 // (nothing has called `startBootstrapIfNeeded` yet). The router therefore
 // AWAITS the process-wide bootstrap itself
 // (`AppSessionHolder.shared.startBootstrapIfNeeded()` — idempotent by
-// construction, improvement 1): the first opener boots the session, and
-// a window opening later joins the same task. No URL is ever dropped
-// because "the app wasn't ready yet".
+// construction): the first opener boots the session, and a window
+// opening later joins the same task. No URL is ever dropped because "the
+// app wasn't ready yet".
 //
-// EDGE CASES (documented behavior, unit-pinned in TorrentOpenRouterTests):
+// EDGE CASES (documented behavior):
 //  - multiple URLs: processed in order, one after another;
-//  - a non-magnet, non-`.torrent` URL: ignored silently (same discipline
-//    as 5c's drop handler — never a crash, never an error for something
-//    the app was never asked to handle);
+//  - a non-magnet, non-`.torrent` URL: ignored silently — never a crash,
+//    never an error for something the app was never asked to handle;
 //  - an unreadable `.torrent` file, or an add the engine rejects: the
 //    failure is SURFACED (the error presenter — an NSAlert in
 //    production) and the remaining URLs still process; a failed add
@@ -62,10 +60,10 @@ enum OpenedItemKind: Equatable {
     /// (the engine parses the link; the row exists immediately, its name
     /// arriving with the metadata).
     case magnet(link: String)
-    /// A file URL whose extension is `.torrent` (case-insensitive — the
-    /// 3e/5c extension-comparison discipline: `UTType(filenameExtension:)`
-    /// returns an OPTIONAL and its nil path is deliberately not owned
-    /// here; the plain extension compare is total and deterministic).
+    /// A file URL whose extension is `.torrent` (case-insensitive —
+    /// `UTType(filenameExtension:)` returns an OPTIONAL and its nil path
+    /// is deliberately not owned here; the plain extension compare is
+    /// total and deterministic).
     case torrentFile(URL)
     /// Anything else — ignored silently.
     case ignored
@@ -80,8 +78,8 @@ enum OpenedItemKind: Equatable {
 /// the main actor itself; the processing (`process(_:)`) is internal so
 /// the unit tests await it directly.
 ///
-/// Testability seams (D6 discipline — every external effect is injected;
-/// the production defaults are the only place the real world is touched):
+/// Testability seams (every external effect is injected; the production
+/// defaults are the only place the real world is touched):
 ///  - `viewModelProvider` — the bootstrapped view model, or nil. Default:
 ///    await the process-wide bootstrap, then read its published model.
 ///  - `saveFolderResolver` — the GUI add rule. Default: `GuiSaveFolderRule.resolve()`.
@@ -92,16 +90,15 @@ enum OpenedItemKind: Equatable {
 final class TorrentOpenRouter {
 
     /// The URL scheme the app declares for magnet links (project.yml's
-    /// CFBundleURLTypes — unit-pinned against the built bundle's plist by
-    /// testHostAppBundleDeclaresMagnetSchemeAndTorrentDocumentType).
-    /// `nonisolated`: a Sendable constant the nonisolated `kind(for:)`
-    /// (and the synchronous unit tests) read — no actor state involved.
+    /// CFBundleURLTypes). `nonisolated`: a Sendable constant the
+    /// nonisolated `kind(for:)` (and the synchronous unit tests) read —
+    /// no actor state involved.
     nonisolated static let magnetScheme = "magnet"
 
-    /// The process-wide instance the app delegate forwards to (the F7
-    /// static-holder precedent — created on first use, retained for the
-    /// process lifetime). Tests construct their OWN instance over the
-    /// injected seams; the shared one is never touched by a test.
+    /// The process-wide instance the app delegate forwards to — created on
+    /// first use, retained for the process lifetime. Tests construct their
+    /// OWN instance over the injected seams; the shared one is never
+    /// touched by a test.
     static let shared = TorrentOpenRouter()
 
     /// The bootstrapped view model to add through, or nil when the
@@ -123,7 +120,7 @@ final class TorrentOpenRouter {
             // The cold-launch case: this is the FIRST bootstrap trigger
             // when the app was launched to open an item and no window has
             // run its `.task` yet. Idempotent — a window opening later
-            // joins the same task (AppSessionHolder, improvement 1).
+            // joins the same task.
             await AppSessionHolder.shared.startBootstrapIfNeeded()
             return AppSessionHolder.shared.viewModel
         },
@@ -148,11 +145,9 @@ final class TorrentOpenRouter {
     /// Classifies one opened URL. Total and pure (the file header's
     /// edge-case table): scheme compare is case-insensitive (URL schemes
     /// are case-insensitive per RFC 3986 — and `URL.scheme` PRESERVES the
-    /// case as written, verified on this host 2026-12-26:
-    /// `URL(string: "MAGNET:...")!.scheme == "MAGNET"`, so the explicit
-    /// `lowercased()` IS what makes the compare case-insensitive — do not
-    /// remove it), the extension compare is case-insensitive (5c's
-    /// drop-handler discipline).
+    /// case as written, so the explicit `lowercased()` IS what makes the
+    /// compare case-insensitive — do not remove it); the extension compare
+    /// is case-insensitive too.
     ///
     /// `nonisolated`: the classification touches no actor state — the
     /// unit tests call it from synchronous test bodies.
@@ -178,8 +173,8 @@ final class TorrentOpenRouter {
         }
     }
 
-    /// Processes the opened URLs in order (internal seam — the unit
-    /// tests await this directly instead of polling).
+    /// Processes the opened URLs in order (internal seam — unit tests
+    /// await this directly).
     func process(_ urls: [URL]) async {
         guard let viewModel = await viewModelProvider() else {
             // Bootstrap failed (or published nothing): ONE surfaced

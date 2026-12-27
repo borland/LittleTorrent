@@ -21,145 +21,85 @@ targets:
   LittleTorrent:
     type: application
     platform: macOS
-    # Minimum OS, pinned by user decision ("target macOS 27 or above").
-    # This MUST match -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh;
-    # a mismatch makes the linker warn that libtorrent's objects were built for
-    # a newer macOS version than the app is linking as.
+    # Minimum OS — must match -DCMAKE_OSX_DEPLOYMENT_TARGET in
+    # scripts/build-engine.sh; a mismatch makes the linker warn that
+    # libtorrent's objects were built for a newer macOS than the app links as.
     deploymentTarget:
       macOS: "27.0"
     sources:
       - path: app/Sources
-      # App-icon asset catalog (enhancement, 2026-12-27 — user instruction):
-      # ONE image only. The 512x512 source PNG (LittleTorrent-Icon-512px.png)
-      # is committed byte-identical into the repo and copied as
-      # appicon_256x256@2x.png into AppIcon.appiconset, declared as the
-      # single mac 256x256@2x slot in its Contents.json — 512 px is exactly
-      # 256 pt @ 2x. NO resized variants are generated: macOS scales the one
-      # image for every icon size it needs. XcodeGen routes .xcassets into
-      # the target's Resources build phase (actool compiles it to
-      # Assets.car); ASSETCATALOG_COMPILER_APPICON_NAME in settings below
-      # names the set, and CFBundleIconName in the info: block is the
-      # runtime lookup key.
+      # App-icon asset catalog: deliberately ONE image. The 512x512 source PNG
+      # is copied byte-identical as appicon_256x256@2x.png into
+      # AppIcon.appiconset, declared as the single mac 256x256@2x slot in its
+      # Contents.json — 512 px is exactly 256 pt @ 2x. No resized variants:
+      # macOS scales the one image for every icon size it needs. XcodeGen
+      # routes .xcassets into the target's Resources build phase (actool
+      # compiles it to Assets.car); ASSETCATALOG_COMPILER_APPICON_NAME in
+      # settings below names the set, and CFBundleIconName in the info: block
+      # is the runtime lookup key.
       - path: app/Assets.xcassets
-      # Bundled non-code resource (licenses enhancement, 2026-12-27 — user
-      # instruction: "You can put these in a licenses-full.txt file inside
-      # the app bundle"). Listed in `sources` — XcodeGen has NO target-level
-      # `resources:` key (verified: 2.49.1 warns "Unknown key \"resources\"
-      # ... will be ignored"); it routes NON-SOURCE files listed here into
-      # the Copy Bundle Resources phase under their own name — the same
-      # mechanism that ships app/Sources/Scripting/LittleTorrent.sdef.
-      # licenses-full.txt is the settings "Licenses" dialog's content: our
-      # MIT license + the licenses of the components that ship INSIDE the
-      # app bundle. COMPONENT AUDIT (what lands in the bundle vs
-      # build-time-only — the basis for the file's content):
-    #  - libtorrent: vendored submodule, STATICALLY linked into the app
-    #    (-ltorrent-rasterbar in OTHER_LDFLAGS below) — INCLUDED. Its
-    #    aggregated notices file vendor/libtorrent/LICENSE (BSD 3-Clause
-    #    base + notices for puff.c / bindings-python BSL / ed25519 /
-    #    SHA-1 / route.h / SHA-256) is reproduced verbatim in
-    #    licenses-full.txt. nm on the shipped archive: puff and ed25519
-    #    ARE compiled into it (T symbols); the bundled SHA-1/SHA-256
-    #    implementations are #if-guarded OUT on Apple builds (the
-    #    -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON in build-engine.sh
-    #    forces the CommonCrypto path — hasher.cpp.o references
-    #    CC_SHA1_*/CC_SHA256_*), and route.h is a header (included by
-    #    enum_net.cpp). LICENSE is still the correct file to ship: it
-    #    is the strict superset of the BSD-only COPYING — the two differ
-    #    at exactly one line, clause 3 ("the author" vs "Rasterbar
-    #    Software") — so reproducing it whole is conservative regardless
-    #    of per-platform compilation.
-    #  - try_signal: libtorrent's vendored signal-handling dependency
-    #    (vendor/libtorrent/deps/try_signal — BSD 3-Clause, Arvid Norberg
-    #    2016), COMPILED INTO the archive (try_signal.cpp.o defines the
-    #    sig::detail symbols; mmap_storage.cpp.o instantiates
-    #    sig::try_signal) — INCLUDED. Its notice is NOT part of
-    #    libtorrent's aggregated LICENSE, so it is reproduced verbatim
-    #    from its own LICENSE file as a separate section of
-    #    licenses-full.txt.
-    #  - libtorrent's other vendored deps (deps/asio-gnutls,
-    #    deps/libdatachannel — the SSL/WebRTC stacks): NOT compiled into
-    #    this build (webtorrent=OFF; no gnutls/libdatachannel objects in
-    #    the archive — nm-verified) — EXCLUDED (nothing of theirs ships).
-    #  - Boost: headers-only (scripts/vendor-boost.sh extracts just the
-    #    boost/ subtree — no license file lands in vendor/boost/), compiled
-    #    INTO libtorrent and the app — INCLUDED (conservative: the BSL
-    #    requires copyright-notice retention; the text is taken verbatim
-    #    from LICENSE_1_0.txt at the pinned 1.93.0 tarball root).
-    #  - CMake / XcodeGen: fetched into .cache/, build-time code generators
-    #    only — never compiled into or shipped in the app — EXCLUDED (same
-    #    reasoning the recorded decisions use for xcodegen: build-time
-    #    tool, no runtime contribution).
-    #  - CommonCrypto: an OS library (part of macOS), not an included
-    #    component — EXCLUDED.
-    #  - System frameworks the app links (CoreFoundation, SystemConfiguration,
-    #    Security): OS-provided, not included components — EXCLUDED.
-    # Nothing else ships: the bundle's Resources hold only Assets.car +
-    # LittleTorrent.sdef (ours), AppIcon.icns (generated from our asset),
-    # and this file.
-    # Source-of-truth home: app/Resources/licenses-full.txt — assembled
-    # from the vendored license texts (verbatim copies, never retyped);
-    # regenerated by hand only when a vendored component's version changes.
-    # XcodeGen routes it into the Copy Bundle Resources phase under its own
-    # name (the user's chosen bundle name).
+      # Bundled non-code resource: the settings "Licenses" dialog's content —
+      # our MIT license plus the licenses of the components that ship inside
+      # the app bundle. Listed in `sources` because XcodeGen has NO target-level
+      # `resources:` key (2.49.1 warns "Unknown key \"resources\" ... will be
+      # ignored"); non-source files listed here are routed into the Copy Bundle
+      # Resources phase under their own name — the same mechanism that ships
+      # app/Sources/Scripting/LittleTorrent.sdef.
+      # What ships in the bundle vs stays build-time-only (the basis for the
+      # file's content):
+      #  - libtorrent: statically linked (-ltorrent-rasterbar below) — its
+      #    aggregated notices file vendor/libtorrent/LICENSE is reproduced
+      #    verbatim. It's the strict superset of the BSD-only COPYING (they
+      #    differ in one clause-3 line), so shipping it whole is safe
+      #    whatever the platform compiles.
+      #  - try_signal: libtorrent's vendored signal-handling dep, compiled into
+      #    the archive but NOT covered by libtorrent's LICENSE — its own
+      #    license ships as a separate section of the file.
+      #  - asio-gnutls / libdatachannel (libtorrent's SSL/WebRTC stacks): not
+      #    compiled into this build (webtorrent=OFF) — nothing of theirs ships.
+      #  - Boost: headers-only, compiled into libtorrent and the app — the BSL
+      #    requires notice retention, so LICENSE_1_0.txt from the pinned 1.93.0
+      #    tarball is included verbatim.
+      #  - CMake / XcodeGen (fetched into .cache/) and OS libraries
+      #    (CommonCrypto, linked system frameworks): build-time tools or
+      #    OS-provided — excluded.
+      # Source of truth: app/Resources/licenses-full.txt — assembled from the
+      # vendored license texts (verbatim copies, never retyped); regenerate by
+      # hand only when a vendored component's version changes.
       - path: app/Resources/licenses-full.txt
-    # Info.plist with the scripting-definition keys (piece 4c, step 4 —
-    # D5's conditional path, triggered by 4c's OWN empirical result, NOT
-    # pre-emptively and NOT waiting for 4d): the /usr/bin/sdef CLI
-    # (OSACopyScriptingDefinition) will not discover a bundled .sdef unless
-    # the app's Info.plist says the app is scriptable and names the
-    # definition file. Evidence chain, all on this host (2026-12-24):
-    #   - sdef bundled in Contents/Resources, no Info.plist keys
-    #     -> "sdef: couldn't get sdef ... (error -192)", exit 1 (real
-    #     bundle, and scratch bundles).
-    #   - NSAppleScriptEnabled alone (no OSAScriptingDefinition)
-    #     -> the CLI HANGS querying a running app — both keys ship together.
-    #   - both keys present -> CLI exits 0 and prints the suite (verified
-    #     on scratch bundles AND on a fresh copy of the real bundle).
-    # Xcode's INFOPLIST_KEY_* mechanism CANNOT carry these two keys: it
-    # merges only Xcode's known key set (verified: a known key merged, an
-    # arbitrary key and both scripting keys were dropped from the
-    # synthesized plist). So the synthesized-plist route is a dead end and
-    # xcodegen's `info:` block — the mechanism D5 pre-recorded — is the
-    # path. XcodeGen WRITES this plist at generation time (a build artifact
-    # like the .xcodeproj; it is gitignored, never hand-edited), merging
-    # XcodeGen's default bundle keys (CFBundleIdentifier=$(PRODUCT_
-    # BUNDLE_IDENTIFIER), CFBundleExecutable, CFBundlePackageType=APPL, ...)
-    # with the properties below. Decision 2 holds: this spec gains no
-    # code-signing, privacy, or capability keys (the audit greps this file
-    # for them — even this comment avoids the grep's literal terms, the
-    # 4a self-catch discipline).
+    # Info.plist with the scripting-definition keys: the /usr/bin/sdef CLI
+    # (OSACopyScriptingDefinition) won't discover a bundled .sdef unless the
+    # app's Info.plist says it's scriptable and names the definition file.
+    # Both keys below are needed together — NSAppleScriptEnabled alone makes
+    # the CLI hang when querying a running app. Xcode's INFOPLIST_KEY_*
+    # mechanism can't carry these (it merges only Xcode's known key set), so
+    # xcodegen's `info:` block is the route: XcodeGen writes the plist at
+    # generation time, merging its default bundle keys with the properties
+    # below. Like the .xcodeproj it's a build artifact — gitignored, never
+    # hand-edited.
     #
     # PATH CONVENTION (subtle — both halves must agree on app/Info.plist):
-    # XcodeGen WRITES the file at <repo root> + info.path (spec paths are
-    # repo-root-relative, like `sources:`), hence `path: app/Info.plist`;
-    # Xcode READS INFOPLIST_FILE relative to the project's SRCROOT (app/),
-    # hence the explicit INFOPLIST_FILE: "Info.plist" in settings below
-    # (without it, XcodeGen would echo info.path verbatim into
-    # INFOPLIST_FILE and Xcode would look for app/app/Info.plist — verified
-    # empirically, 2026-12-24). The file is a GENERATED artifact (like the
-    # .xcodeproj): gitignored, regenerated by generate-app-project.sh,
-    # never hand-edited.
+    # XcodeGen WRITES the file at <repo root> + info.path, hence
+    # `path: app/Info.plist`; Xcode READS INFOPLIST_FILE relative to the
+    # project's SRCROOT (app/), hence the explicit INFOPLIST_FILE:
+    # "Info.plist" in settings below — without it XcodeGen echoes info.path
+    # verbatim and Xcode looks for app/app/Info.plist.
     info:
       path: app/Info.plist
       properties:
         # The two keys the sdef CLI's discovery requires (see above).
         NSAppleScriptEnabled: true
         OSAScriptingDefinition: LittleTorrent.sdef
-        # Default-handler requirement (improvements backlog, 2026-12-26):
-        # the app declares that it opens magnet: links and .torrent files,
-        # which makes it a LAUNCHSERVICES CANDIDATE handler for both. The
-        # platform decides the default (see DefaultHandlerRegistration.swift
-        # for what the settings button can honestly do at runtime — there is
-        # no silent-registration API; the macOS 12+ NSWorkspace
-        # setDefaultApplication APIs are the sanctioned ask-the-system route.
-        # LSHandlerRank Owner below is the DOCUMENTED ranking hint on the
-        # CFBundleDocumentTypes entry; a URL-scheme entry has NO documented
-        # rank key, so the magnet: default follows the user's choice — which
-        # is exactly what the settings sheet's guidance tells the user).
-        # Verified against the macOS 27.2 SDK headers: the old
-        # LSSetDefaultHandlerForURLScheme / LSSetDefaultRoleHandlerForContentType
-        # C APIs are deprecated ("API_TO_BE_DEPRECATED") and point at these
-        # NSWorkspace APIs; nothing private is used anywhere.
+        # Default-handler declarations: the app opens magnet: links and
+        # .torrent files, which makes it a LaunchServices candidate for both.
+        # There's no silent-registration API — the macOS 12+ NSWorkspace
+        # setDefaultApplication APIs are the sanctioned ask-the-system route
+        # (see DefaultHandlerRegistration.swift for what the settings button
+        # can honestly do). LSHandlerRank Owner is the documented ranking hint
+        # on the CFBundleDocumentTypes entry; URL schemes have no documented
+        # rank key, so the magnet: default follows the user's choice. The old
+        # LSSetDefaultHandler* C APIs are deprecated and point at these
+        # NSWorkspace APIs; nothing private is used.
         #
         # The magnet: URL scheme declaration. One entry; the scheme string
         # MUST match TorrentOpenRouter.magnetScheme (unit-pinned by
@@ -170,12 +110,9 @@ targets:
             LSHandlerRank: Owner
             CFBundleURLSchemes:
               - magnet
-        # The .torrent document declaration. macOS has NO system-declared
-        # UTI for .torrent (verified on this host: Spotlight resolves the
-        # extension to a per-file DYNAMIC uti, dyn.ah62d..., and
-        # CoreTypes.bundle declares only the legacy x-bittorrent MIME
-        # mapping) — so the app declares and exports its OWN type for the
-        # extension, the documented route for an app-owned document type.
+        # The .torrent document declaration. macOS has no system-declared UTI
+        # for .torrent, so the app declares and exports its own type for the
+        # extension — the documented route for an app-owned document type.
         # The identifier MUST match
         # DefaultHandlerRegistration.torrentContentTypeIdentifier
         # (unit-pinned by the same test as the scheme above).
@@ -193,19 +130,16 @@ targets:
             LSHandlerRank: Owner
             LSItemContentTypes:
               - com.littorrent.torrent
-        # Parity with what GENERATE_INFOPLIST_FILE used to synthesize:
-        # the minimum-OS declaration (must match deploymentTarget above and
-        # -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh) and the
+        # Minimum-OS declaration — must match deploymentTarget above and
+        # -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh — plus the
         # platform declaration.
         LSMinimumSystemVersion: "27.0"
         CFBundleSupportedPlatforms:
           - MacOSX
-        # App icon (enhancement, 2026-12-27): the runtime key macOS uses to
-        # find the icon inside the compiled asset catalog (Assets.car). It
-        # must match the appiconset directory name (app/Assets.xcassets/
-        # AppIcon.appiconset) and ASSETCATALOG_COMPILER_APPICON_NAME in the
-        # app target's settings below. Single-image catalog by user
-        # instruction — see the sources comment above.
+        # App icon: the runtime key macOS uses to find the icon inside the
+        # compiled asset catalog (Assets.car). Must match the appiconset
+        # directory name and ASSETCATALOG_COMPILER_APPICON_NAME in the app
+        # target's settings below.
         CFBundleIconName: AppIcon
     settings:
       base:
@@ -220,11 +154,9 @@ targets:
         # GENERATE_INFOPLIST_FILE for THIS target (the test target keeps
         # synthesis — it needs no scripting keys).
         INFOPLIST_FILE: "Info.plist"
-        # App-icon asset catalog (enhancement, 2026-12-27): names the
-        # appiconset actool embeds as the app icon into Assets.car; pairs
-        # with CFBundleIconName: AppIcon in the info: block above (the
-        # runtime lookup key). Single-image catalog by user instruction —
-        # see the sources comment above.
+        # Names the appiconset actool embeds as the app icon into Assets.car;
+        # pairs with CFBundleIconName: AppIcon in the info: block above (the
+        # runtime lookup key).
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Expose the ObjC bridge to Swift, and wire the statically built
         # libtorrent into the app target. Paths are relative to app/
@@ -237,63 +169,54 @@ targets:
           - $(SRCROOT)/../build/libtorrent
         OTHER_LDFLAGS:
           - -ltorrent-rasterbar
-          # libtorrent's CMakeLists.txt (APPLE branch, "for ip_notifier and the
-          # system trust settings") links these frameworks PRIVATE. PRIVATE link
-          # deps of a static archive do NOT propagate to consumers, and the app
-          # links the raw libtorrent-rasterbar.a, so it must re-specify them.
-          # Verified: without SystemConfiguration the link fails on
-          # _SCDynamicStore* referenced from ip_notifier.cpp.o.
+          # libtorrent's CMake (APPLE branch) links these frameworks PRIVATE;
+          # private link deps of a static archive don't propagate to consumers,
+          # and the app links the raw libtorrent-rasterbar.a — so re-specify
+          # them. Drop SystemConfiguration and the link fails on
+          # _SCDynamicStore* from ip_notifier.cpp.o.
           - -framework CoreFoundation
           - -framework SystemConfiguration
           - -framework Security
-        # libtorrent 2.x requires C++17 (vendor/libtorrent/CMakeLists.txt:
-        # target_compile_features(torrent-rasterbar PUBLIC cxx_std_17)).
-        # XcodeGen's generated default is gnu++14, and AppleClang's own default
-        # is C++14 too — either way the app TUs fail on std::variant/optional
-        # and inline variables in libtorrent's headers. gnu++17 matches the
-        # library build (CMake gnu extensions are ON by default).
+        # libtorrent 2.x requires C++17; XcodeGen's generated default is
+        # gnu++14 (as is AppleClang's), and the app TUs then fail on
+        # std::variant/optional and inline variables in libtorrent's headers.
+        # gnu++17 matches the library build (CMake gnu extensions are ON by
+        # default).
         CLANG_CXX_LANGUAGE_STANDARD: gnu++17
         # Mirror the library build's defines that shape how app TUs see the
-        # shared headers (ODR consistency with the prebuilt archive):
-        #  - TORRENT_USE_RTC=0: mirrors the library's webtorrent-OFF marker
-        #    (CMakeLists.txt:777 DISABLED TORRENT_USE_RTC=0). config.hpp:553
-        #    otherwise defaults TORRENT_USE_RTC to 1 for any TU whose build
-        #    system didn't pass it, and config.hpp:705-706 then #error's
-        #    because TORRENT_USE_SSL is 0 (built-in crypto is intended here —
-        #    -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON in build-engine.sh).
+        # shared headers — ODR consistency with the prebuilt archive:
+        #  - TORRENT_USE_RTC=0: mirrors the library's webtorrent-OFF marker.
+        #    config.hpp otherwise defaults TORRENT_USE_RTC to 1 for a TU whose
+        #    build system didn't pass it, then #errors because TORRENT_USE_SSL
+        #    is 0 (built-in crypto is intended here — OpenSSL is disabled in
+        #    build-engine.sh).
         #  - BOOST_ASIO_NO_DEPRECATED and BOOST_SYSTEM_USE_UTF8 are CMake
-        #    PUBLIC consumer definitions (CMakeLists.txt:577-581), i.e. the
-        #    library compiled its public headers with them; consumers must too.
-        # Deliberately NOT defined (library-PRIVATE or config-only — do not
+        #    PUBLIC consumer definitions: the library compiled its public
+        #    headers with them, so consumers must too.
+        # Deliberately NOT defined (library-private or config-only — do not
         # "fix" this list without checking these reasons):
-        #  - TORRENT_USE_ASSERTS: Debug-config-only define (CMake
-        #    $<$<CONFIG:Debug>:...>); the linked archive is Release.
+        #  - TORRENT_USE_ASSERTS: Debug-config-only define; the linked archive
+        #    is Release.
         #  - TORRENT_BUILDING_LIBRARY: library-private (dllexport/dllimport
         #    shaping); a consumer TU must NOT define it.
         #  - BOOST_EXCEPTION_DISABLE: library-private.
-        #  - BOOST_ASIO_HAS_STD_CHRONO: library-private, but asio
-        #    auto-detects it identically in every TU (boost/asio/detail/
-        #    config.hpp:146 "Always enabled" block), so both sides agree
-        #    without anyone passing it.
-        # TORRENT_ABI_VERSION needs no entry: app TUs default to 2 via
-        # libtorrent/aux_/export.hpp:29-33 ("must match the default in the
-        # Jamfile and CMakeLists.txt"), which is the library build's
-        # -DTORRENT_ABI_VERSION=2.
+        #  - BOOST_ASIO_HAS_STD_CHRONO: library-private, but asio auto-detects
+        #    it identically in every TU, so both sides agree without passing it.
+        # TORRENT_ABI_VERSION needs no entry: app TUs default to 2, matching
+        # the library build.
         GCC_PREPROCESSOR_DEFINITIONS:
           - $(inherited)
           - TORRENT_USE_RTC=0
           - BOOST_ASIO_NO_DEPRECATED
           - BOOST_SYSTEM_USE_UTF8
 
-  # Unit Testing Bundle (XCTest migration task, 2026-12-24 — extends 2a-Q1(a)'s
-  # single-app-target discipline by user decision; see decisions.md "Test
-  # strategy split"). Pure-logic unit tests live here (app/Tests/); the
+  # Unit Testing Bundle: pure-logic unit tests live here (app/Tests/); the
   # LT_SELFTEST harness in the app target keeps the integration-style
-  # scenarios. The app target stays SINGLE — this bundle sits beside it.
+  # scenarios. The app target stays single — this bundle sits beside it.
   LittleTorrentTests:
     type: bundle.unit-test
     platform: macOS
-    # Same minimum OS as the app target (user decision: macOS 27+).
+    # Same minimum OS as the app target.
     deploymentTarget:
       macOS: "27.0"
     sources:
@@ -306,10 +229,8 @@ targets:
     settings:
       base:
         # Ad-hoc signing, mirroring the app target — no certificate needed.
-        # (Signing posture unchanged from the app target: decision 2 held —
-        # no signing-related keys added for this target.)
         CODE_SIGN_IDENTITY: "-"
-        # Synthesize the test bundle's Info.plist, same as the app target.
+        # Synthesize the test bundle's Info.plist — it needs no scripting keys.
         GENERATE_INFOPLIST_FILE: "YES"
 
 # Explicit shared schemes so the build/test runs are reproducible from the

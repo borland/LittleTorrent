@@ -1,35 +1,35 @@
-// LittleTorrent — app layer: SwiftUI views (piece 3e).
+// LittleTorrent — app layer: SwiftUI views.
 //
-// Boundary discipline (2a-Q1(a)): this lives in app/Sources/UI/ and must
+// Boundary discipline: this lives in app/Sources/UI/ and must
 // never name a bridge type — only EngineLibtorrent/ touches the bridge. It
 // names only the view model, the frozen Engine value types, and SwiftUI /
 // AppKit platform APIs. The engine is consumed strictly as `any TorrentEngine`
 // via AppEnvironment — no concrete engine type is named here.
 //
-// These views are THIN over the view model (breakdown-3.md §3e): no logic
+// These views are THIN over the view model: no logic
 // beyond binding and display. All behavior (add/remove/start/stop semantics,
-// refresh, event wake-ups) was proven headlessly in pieces 3b–3d through the
-// LT_SELFTEST harness; this file only wires the UI to those methods.
+// refresh, event wake-ups) lives in the view model and was proven headlessly
+// through the LT_SELFTEST harness; this file only wires the UI to those
+// methods.
 //
 // Rows show the torrent NAME (displayName, with the metadata fallback), a
-// progress BAR (ProgressView — piece 5c's requirement) and the progress
-// TEXT NUMBER (progressText) as the readout beside it (the verified 3c
-// formatter is NOT discarded — the bar is the requirement, the number is
-// the readout). The column-headers requirement adds a sticky Name | Status
-// | Progress header above the list (the Status/Progress widths are
+// progress BAR (ProgressView) and the progress
+// TEXT NUMBER (progressText) as the readout beside it (the bar is the
+// at-a-glance readout, the number the precise one). A sticky Name | Status
+// | Progress header sits above the list (the Status/Progress widths are
 // user-resizable via the header's drag dividers and shared with the rows
-// through ONE `TorrentColumnWidths` value — UI bug fix, 2026-12-27; the
+// through ONE `TorrentColumnWidths` value — the
 // layout chrome stays in `TorrentListColumns`) and a per-row caption line
 // with the download/upload speeds and the connected peer/seed counts
 // (formatters: RowPresentation).
 // The List iterates the view model's derived `visibleRows`
-// (5b's filter/sort pipeline — `rows` stays raw add-order for the AE
-// surface, resolution 7); toolbar controls bind name/status/sort through
-// the 5b setters, and dropped `.torrent` files route through the same GUI
-// add rule as the toolbar menu (piece 5c).
+// (the filter/sort pipeline — `rows` stays raw add-order for the AE
+// surface); toolbar controls bind name/status/sort through
+// the view model's setters, and dropped `.torrent` files route through the
+// same GUI add rule as the toolbar menu.
 //
-// Minor Aesthetics (improvements.md, 2026-12-27) adds three chrome pieces
-// around that list, all thin over pure app-layer logic:
+// Three chrome pieces sit around that list, all thin over pure app-layer
+// logic:
 //  - the "Blank Canvas" fix — a `ContentUnavailableView` OVERLAY on the
 //    List when nothing is visible, in the two honest cases (library empty
 //    vs filters matching nothing — `EmptyListState`, LibraryTotals.swift);
@@ -39,7 +39,7 @@
 //  - the status-bar FOOTER below the List (`TorrentStatusFooter`) —
 //    whole-library speed totals + active-torrent count, fed from
 //    `viewModel.globalTotals` (the GLOBAL seam: rows, never visibleRows —
-//    the user's "irrespective of any filters" tweak).
+//    the footer shows the global state irrespective of any filters).
 // The app accent (`.tint`) is applied at the main scene's content
 // (LittleTorrentApp.swift / Theme.swift).
 
@@ -50,11 +50,11 @@ import UniformTypeIdentifiers
 // MARK: - GUI entry
 
 /// GUI entry point: a THIN observer of the process-wide app session
-/// (`AppSessionHolder.shared` — improvement 1). The composition root's
+/// (`AppSessionHolder.shared`). The composition root's
 /// bootstrap lives in the holder, NOT in this view: `@State` is window-
-/// scoped, so the pre-fix version lost the view model (and re-bootstrapped
+/// scoped, so keeping the view model here would lose it (and re-bootstrap
 /// a fresh, blank session) whenever the main window was closed and reopened
-/// from the dock. Now the window only observes the holder's published state
+/// from the dock. The window only observes the holder's published state
 /// and asks for bootstrap at most once (`startBootstrapIfNeeded`):
 ///
 ///  - Closing the main window tears down only the view — the holder retains
@@ -63,7 +63,7 @@ import UniformTypeIdentifiers
 ///    torrents, progress, filter/sort — because bootstrap is idempotent.
 ///
 /// While bootstrapping a plain text placeholder is shown — it deliberately
-/// stays plain text (piece 5c's progress bars are per-row download
+/// stays plain text (the progress bars are per-row download
 /// indicators, not a startup one). A bootstrap failure is shown as text,
 /// never a crash.
 struct TorrentListContainerView: View {
@@ -90,14 +90,14 @@ struct TorrentListContainerView: View {
     }
 }
 
-// MARK: - Column layout (column-headers requirement)
+// MARK: - Column layout
 
 /// The column metrics shared EXACTLY by `TorrentListHeaderView` and
 /// `TorrentRowView`, so the sticky header's labels line up with the row
 /// columns below it.
 ///
-/// Width ownership after the resizable-columns fix (UI bug, 2026-12-27):
-/// the Status and Progress widths are NO LONGER literals here — they are
+/// Width ownership:
+/// the Status and Progress widths are NOT literals here — they are
 /// user-resizable state owned by `TorrentColumnWidths` (its own file),
 /// threaded from ONE @State in `TorrentListView` into BOTH the header (its
 /// labels and drag dividers) and every row, so header-over-column alignment
@@ -107,22 +107,20 @@ struct TorrentListContainerView: View {
 /// clamps' Name-floor arithmetic and the real HStack can never disagree —
 /// still ONE value), the horizontal padding, and the caption spacing.
 ///
-/// Width rationale (window minWidth is 480): the three requirement columns
+/// Width rationale (window minWidth is 480): the three columns
 /// are Name (flexible, truncating — absorbs the remainder, floored at
 /// `TorrentColumnWidths.nameMinimumWidth`), Status (default 120 pt,
-/// resizable ≥ 104 pt — the defaults fit the user's named symptom case
-/// "Downloading" + pill in full, MEASURED 2026-12-27: 78.53 pt text + up
-/// to 16 pt symbol + spacing ≈ 102.5 pt, which is why the old fixed 96 pt
-/// truncated to "Downloadi…"; the long labels "Fetching metadata"/"Checking
-/// resume data" still truncate at default and are what resizing is FOR) and
+/// resizable ≥ 104 pt — the default fits "Downloading" + pill in full;
+/// the measurement is recorded in TorrentColumnWidths.swift; the long
+/// labels "Fetching metadata"/"Checking resume data" still truncate at
+/// default and are what resizing is FOR) and
 /// Progress (default 144 pt total = 80 pt bar + 4 pt spacing + 60 pt
-/// monospaced % text, resizable ≥ 134 pt — the old 48 pt text frame
-/// measured 48.19 pt for "100.0%" and WRAPPED the "%" to a second line;
-/// the new budget plus `.lineLimit(1)` makes that impossible at any legal
-/// width). The status PILLS (Minor Aesthetics, 2026-12-27) share the same
+/// monospaced % text, resizable ≥ 134 pt — the budget fits "100.0%"
+/// without wrapping, and `.lineLimit(1)` makes a wrap impossible at any
+/// legal width). The status PILLS share the same
 /// column and truncation contract as the header label. The speeds and
 /// peer/seed counts live in a SECOND caption line inside each row (see
-/// `TorrentRowView`) rather than extra columns: the requirement names
+/// `TorrentRowView`) rather than extra columns: there are
 /// exactly three columns, and a caption line keeps the row readable at
 /// 480 pt (defaults there total 120 + 144 + 2×8 spacing = 280 pt of the
 /// 456 pt content width, leaving Name 176 pt — additional fixed columns
@@ -131,9 +129,7 @@ struct TorrentListContainerView: View {
 /// Horizontal breathing room is `contentHorizontalPadding`, applied BOTH to
 /// the header band (directly) and to the rows (via `listRowInsets`), so the
 /// header labels sit over their columns BY CONSTRUCTION — the alignment no
-/// longer depends on an unmeasurable platform-default row inset (the pre-fix
-/// design's `headerHorizontalPadding` knob guessed at that inset and the
-/// header rendered flush at x=0; see the UI-glitch fix, 2026-12-26).
+/// longer depends on an unmeasurable platform-default row inset.
 private enum TorrentListColumns {
     /// HStack spacing between columns, shared by header and rows. The
     /// VALUE lives in `TorrentColumnWidths.columnSpacing` (the dynamic
@@ -152,19 +148,19 @@ private enum TorrentListColumns {
 // MARK: - Torrent list
 
 /// The torrent list: one row per torrent (name + progress bar + progress
-/// text), a sticky COLUMN HEADER above the list (column-headers
-/// requirement: Name | Status | Progress — `TorrentListHeaderView`, widths
+/// text), a sticky COLUMN HEADER above the list (Name | Status | Progress —
+/// `TorrentListHeaderView`, widths
 /// shared with the rows via `TorrentListColumns`), toolbar filter/sort
-/// controls bound through the 5b setters (piece 5c), a toolbar "+" add menu
-/// (decision 3), a toolbar/context-menu Properties invocation (Properties
-/// requirement — exactly-one-selected rule, `PropertiesEnablement`),
-/// `.torrent` drag-and-drop (piece 5c), and a per-row context
-/// menu (decision 4).
+/// controls bound through the view model's setters, a toolbar "+" add menu,
+/// a toolbar/context-menu Properties invocation (exactly-one-selected rule,
+/// `PropertiesEnablement`),
+/// `.torrent` drag-and-drop, and a per-row context
+/// menu.
 /// The List iterates `viewModel.visibleRows` — the DERIVED, filtered and
-/// sorted display list (resolution 7: `rows` itself stays raw add-order
+/// sorted display list (`rows` itself stays raw add-order
 /// for the AE `list`/`count` surface).
 ///
-/// Improvement 2 (multi-selection): the List carries the view model's
+/// Multi-selection: the List carries the view model's
 /// `selection` binding, so rows are selectable with the platform's standard
 /// multi-select interactions (click, cmd-click, shift-click, cmd-A). The
 /// context-menu actions are SELECTION-AWARE in the standard Mac way
@@ -181,8 +177,7 @@ private enum TorrentListColumns {
 struct TorrentListView: View {
     @ObservedObject var viewModel: TorrentListViewModel
 
-    /// The resizable Status/Progress column widths (UI bug fix,
-    /// 2026-12-27): ONE @State — the single runtime source of truth BOTH
+    /// The resizable Status/Progress column widths: ONE @State — the single runtime source of truth BOTH
     /// the header (labels + drag dividers) and every row read, so the
     /// header labels cannot drift from the columns they name. Seeded from
     /// the persisted preferences at init (the house store pattern), written
@@ -195,12 +190,12 @@ struct TorrentListView: View {
     /// model).
     @State private var columnWidths: TorrentColumnWidths
 
-    /// Drives the throwaway magnet-link sheet (step 5 owns its polish).
+    /// Drives the magnet-link sheet.
     @State private var showsMagnetSheet = false
     /// Last action failure's message, shown in an alert; nil when there is
     /// nothing to show.
     @State private var actionError: String?
-    /// Opens the Properties sub-window (Properties requirement) — the
+    /// Opens the Properties sub-window — the
     /// platform scene action; the target torrent is set on the holder FIRST
     /// (see `openProperties(for:)`).
     @Environment(\.openWindow) private var openWindow
@@ -211,7 +206,7 @@ struct TorrentListView: View {
         // process-wide holder the toolbar/preferences window use (the test
         // path's F12 guard makes the holder ephemeral there; `shared` is
         // only nil if the daemon rejected the suite name, effectively
-        // unreachable — the F9-total fallback is the plain defaults).
+        // unreachable — the fallback is the plain defaults).
         _columnWidths = State(
             initialValue: PreferencesHolder.shared?.store.load().columnWidths
                 ?? TorrentColumnWidths())
@@ -219,9 +214,8 @@ struct TorrentListView: View {
 
     var body: some View {
         // Column-header band: an explicit VStack ABOVE the List — NOT
-        // `.safeAreaInset(edge: .top)` as before (UI-glitch fix,
-        // 2026-12-26 / lt-glitch-1.png): the safe-area-inset composition
-        // misplaced the header on the user's macOS build — the header text
+        // `.safeAreaInset(edge: .top)`: the safe-area-inset composition
+        // misplaced the header on some macOS builds — the header text
         // rendered across a full-width hairline at the top of the
         // list/toolbar boundary (the "line through the text") and the band
         // crowded the toolbar. Explicit stacking is deterministic: the
@@ -229,13 +223,13 @@ struct TorrentListView: View {
         // the scrolling surface (its selection / context-menu / drop /
         // toolbar wiring untouched) and the header never scrolls away.
         //
-        // Minor Aesthetics (2026-12-27) extends the same explicit stacking
-        // at the BOTTOM: a Divider + `TorrentStatusFooter` below the List —
+        // The same explicit stacking runs at the BOTTOM: a Divider +
+        // `TorrentStatusFooter` below the List —
         // the same deterministic-composition reasoning as the header band
         // applies (no safe-area inset on either end). The footer reads
         // `viewModel.globalTotals` — the GLOBAL seam (rows, never
-        // visibleRows; the user's "irrespective of any filters" tweak,
-        // documented at the seam in TorrentListViewModel.swift).
+        // visibleRows; the footer shows the global state irrespective of
+        // any filters, documented at the seam in TorrentListViewModel.swift).
         VStack(spacing: 0) {
             TorrentListHeaderView(
                 widths: $columnWidths,
@@ -261,12 +255,12 @@ struct TorrentListView: View {
         }
     }
 
-    /// The torrent List itself: Piece 5c — it iterates the view model's
+    /// The torrent List itself: it iterates the view model's
     /// derived `visibleRows` (always fresh — the three @Published
     /// filter/sort properties drive re-renders). NEVER `rows` here: `rows`
     /// stays raw add-order so the AE surface is unaffected by the display
-    /// filters (resolution 7).
-    /// Improvement 2: the selection binding makes rows selectable
+    /// filters.
+    /// The selection binding makes rows selectable
     /// (multi-select included) and routes selection changes to the view
     /// model, which prunes the set to surviving rows itself.
     private var torrentList: some View {
@@ -277,10 +271,9 @@ struct TorrentListView: View {
                     // is part of it, else just this row (standard Mac
                     // context-menu semantics — see the type doc).
                     let targets = targetRows(for: row)
-                    // The Properties target (Properties requirement): the
+                    // The Properties target: the
                     // EXACTLY-ONE rule (PropertiesEnablement) over the same
-                    // selection-aware targets — the requirement's wording is
-                    // "When one torrent is selected", so a bulk selection
+                    // selection-aware targets — a bulk selection
                     // disables it (the window shows ONE torrent) and an
                     // unselected row right-click enables it (that row alone).
                     let propertiesTarget = PropertiesEnablement.targetID(targets)
@@ -301,7 +294,7 @@ struct TorrentListView: View {
                         perform { try await viewModel.stop(ids: targets.map(\.id)) }
                     }
                     .disabled(!targets.contains { $0.stopEnabled })
-                    // Properties (Properties requirement): grouped with the
+                    // Properties: grouped with the
                     // non-destructive actions, above the Divider that
                     // separates removal. No ellipsis — it shows a window, it
                     // does not ask for input.
@@ -311,16 +304,15 @@ struct TorrentListView: View {
                         }
                     }
                     .disabled(propertiesTarget == nil)
-                    // Open Containing Folder (enhancement, 2026-12-27):
+                    // Open Containing Folder:
                     // selection-aware like Start/Pause/Stop/Remove — the
                     // ANY-revealable rule (`OpenContainingFolder.isEnabled`
                     // over the same selection-aware targets), NOT
                     // Properties' exactly-one: Finder shows one window per
-                    // folder, so a bulk selection is meaningful here
-                    // (OpenContainingFolder.swift's decision 1 records the
-                    // rationale). The rows actually addressed are the
+                    // folder, so a bulk selection is meaningful here. The
+                    // rows actually addressed are the
                     // revealable subset (a save-path-less row cannot be
-                    // opened — decision 1's nil case). No ellipsis: it acts
+                    // opened). No ellipsis: it acts
                     // immediately, it does not ask for input.
                     Button("Open Containing Folder") {
                         openContainingFolders(
@@ -342,8 +334,8 @@ struct TorrentListView: View {
                     }
                 }
         }
-        // Piece 5c: drag-and-drop of `.torrent` files (3e's recorded
-        // unbuilt alternative). Non-`.torrent` drops are ignored silently —
+        // Drag-and-drop of `.torrent` files. Non-`.torrent` drops are
+        // ignored silently —
         // never a crash. Each handled file routes through the SAME add rule
         // as the toolbar menu (guiSaveFolder).
         .dropDestination(for: URL.self) { droppedURLs, _ in
@@ -357,16 +349,14 @@ struct TorrentListView: View {
             return true
         }
         .toolbar {
-            // Piece 5c filter/sort controls — thin bindings through the 5b
+            // Filter/sort controls — thin bindings through the view model's
             // setters (setNameFilter/setStatusFilter/setRowSort publish AND
             // write through; never property assignment). A toolbar TextField
             // rather than `.searchable`: the window has no navigation
-            // container, so `.searchable` would not render (executor's
-            // latitude — breakdown-5.md §5c). The textbox carries NO explicit
+            // container, so `.searchable` would not render. The textbox carries NO explicit
             // placement, so it joins the automatic (trailing) block of
             // controls — declared first here, it renders immediately BEFORE
-            // the all/active/downloading status combo (improvements: right
-            // block of controls).
+            // the status combo.
             ToolbarItem {
                 TextField("Filter by name", text: nameFilterBinding)
                     .textFieldStyle(.roundedBorder)
@@ -388,16 +378,15 @@ struct TorrentListView: View {
             ToolbarItem {
                 Picker("Sort", selection: rowSortBinding) {
                     // Labels come from RowSort.menuLabel (AppPreferences.swift):
-                    // `.none` renders as "Added Order" — the explanatory rename
-                    // of the old "Add order" label (the mode keeps rows in add
-                    // order; the old name read like a no-op).
+                    // `.none` renders as "Added Order" (the mode keeps rows in
+                    // add order; the label says what the order IS).
                     Text(RowSort.none.menuLabel).tag(RowSort.none)
                     Text(RowSort.name.menuLabel).tag(RowSort.name)
                     Text(RowSort.progress.menuLabel).tag(RowSort.progress)
                     Text(RowSort.state.menuLabel).tag(RowSort.state)
                 }
             }
-            // The "+" menu (decision 3). Wrapped in a ToolbarItem: a bare
+            // The "+" menu. Wrapped in a ToolbarItem: a bare
             // Menu only compiled in `.toolbar` via the disfavored View
             // overload when it was the SOLE item; in a multi-item builder
             // the TupleContent must be ToolbarContent, which a bare Menu is
@@ -410,17 +399,16 @@ struct TorrentListView: View {
                     Image(systemName: "plus")
                 }
             }
-            // Open Containing Folder (enhancement, 2026-12-27): declared
+            // Open Containing Folder: declared
             // between the "+" menu and Properties, so it renders second-
             // from-right in the automatic trailing block (declaration order
             // = visual order — the rule the Properties comment below
-            // records). ICON-ONLY by design: the requirement asks for a
-            // toolbar ICON (unlike Properties, whose Label keeps its title
+            // records). ICON-ONLY by design (unlike Properties, whose Label
+            // keeps its title
             // — the two actions sit side by side and the icon-only reading
             // keeps the pair from doubling the block's width at the 480 pt
             // minWidth). The symbol is `OpenContainingFolder.toolbarSymbolName`
-            // ("folder", probe-verified — OpenContainingFolder.swift's
-            // decision 4; ONE constant, so the view and the pinned runtime
+            // ("folder" — ONE constant, so the view and the runtime
             // probe cannot drift). Enablement binds the SAME pure
             // derivation as the context menu (`OpenContainingFolder.isEnabled`
             // — any-revealable, not exactly-one), applied to the VISIBLE
@@ -437,18 +425,16 @@ struct TorrentListView: View {
                 .disabled(!OpenContainingFolder.isEnabled(
                     toolbarVisibleSelection))
             }
-            // Properties (Properties requirement): declared LAST, so it
+            // Properties: declared LAST, so it
             // renders at the rightmost end of the automatic trailing block
             // (declaration order = visual order — the same rule the filter
             // textbox's comment above records). CROWDING NOTE: the trailing
-            // block now packs 6 items against the 480 pt minWidth — at the
+            // block packs 6 items against the 480 pt minWidth — at the
             // minimum width macOS may collapse items into its own ⋯
-            // overflow (the platform's behavior, pre-existing-adjacent; the
-            // columns-headers requirement recorded the same observation at
-            // 4 items, and the Open-Containing-Folder icon added one more
-            // to the same known residual). Enabled only when exactly ONE
-            // torrent is selected (PropertiesEnablement — the requirement's
-            // wording), applied to the VISIBLE selection so the button never
+            // overflow (the platform's behavior; a known residual as the
+            // block grows). Enabled only when exactly ONE
+            // torrent is selected (PropertiesEnablement), applied to the
+            // VISIBLE selection so the button never
             // addresses a filter-hidden torrent.
             ToolbarItem {
                 Button {
@@ -470,8 +456,8 @@ struct TorrentListView: View {
             leading: TorrentListColumns.contentHorizontalPadding,
             bottom: 2,
             trailing: TorrentListColumns.contentHorizontalPadding))
-        // Minor Aesthetics' "Blank Canvas" fix (improvements.md
-        // 2026-12-27): an OVERLAY — not a replacement of the List — so the
+        // The "Blank Canvas" fix: an OVERLAY — not a replacement of the
+        // List — so the
         // List keeps everything the empty state must not lose: the toolbar
         // items (filters, "+", Open Containing Folder, Properties — toolbar
         // content is collected from the view HIERARCHY, so replacing the
@@ -487,7 +473,7 @@ struct TorrentListView: View {
         }
     }
 
-    /// The "Blank Canvas" fix's two honest cases (Minor Aesthetics), kept
+    /// The "Blank Canvas" fix's two honest cases, kept
     /// DISTINCT by `EmptyListState` (LibraryTotals.swift — the view model's
     /// `emptyListState` seam classifies; this view holds no logic):
     ///  - `.libraryEmpty` — nothing added yet: the onboarding case, with
@@ -495,7 +481,8 @@ struct TorrentListView: View {
     ///  - `.noFilterMatch` — the filters hide every torrent: the
     ///    search-misses case (the standard macOS pattern — Mail/Finder
     ///    distinguish "no items" from "no matches"), with the clear-
-    ///    filters action through the 5b setters (never direct assignment).
+    ///    filters action through the view model's setters (never direct
+    ///    assignment).
     @ViewBuilder
     private func emptyStateView(_ state: EmptyListState) -> some View {
         switch state {
@@ -523,7 +510,7 @@ struct TorrentListView: View {
         }
     }
 
-    /// Persists the column widths at drag-end (UI bug fix, 2026-12-27):
+    /// Persists the column widths at drag-end:
     /// MERGE-ON-WRITE against the process-wide store — load the CURRENT
     /// state, apply ONLY the two width fields this view owns, save the
     /// merged result. A filter/sort changed via the toolbar or a
@@ -533,8 +520,8 @@ struct TorrentListView: View {
     /// `PreferencesModel.update(saveLocation:)` document). The @State was
     /// already clamped live during the drag; the persisted value is the
     /// same in-band value (PreferencesStore.load sanitizes on the read
-    /// side too). Nil store (unreachable in production — the F9-total
-    /// fallback): the widths stay session-only.
+    /// side too). Nil store (unreachable in production): the widths stay
+    /// session-only.
     private func commitColumnWidths() {
         guard let store = PreferencesHolder.shared?.store else { return }
         var merged = store.load()
@@ -555,7 +542,7 @@ struct TorrentListView: View {
         }
     }
 
-    // MARK: Selection (improvement 2)
+    // MARK: Selection
 
     /// Binding for the List's selection: reads the view model's published
     /// `selection` and routes platform selection changes (click, cmd-click,
@@ -582,7 +569,7 @@ struct TorrentListView: View {
         return viewModel.visibleRows.filter { viewModel.selection.contains($0.id) }
     }
 
-    // MARK: Properties invocation (Properties requirement)
+    // MARK: Properties invocation
 
     /// The toolbar's Properties target: the EXACTLY-ONE rule
     /// (PropertiesEnablement) applied to the VISIBLE selection — the same
@@ -593,8 +580,8 @@ struct TorrentListView: View {
         PropertiesEnablement.targetID(toolbarVisibleSelection)
     }
 
-    /// The rows of the VISIBLE selection (Open Containing Folder toolbar
-    /// button, 2026-12-27): the same never-address-a-filter-hidden-torrent
+    /// The rows of the VISIBLE selection (the Open Containing Folder
+    /// toolbar button): the same never-address-a-filter-hidden-torrent
     /// reading `toolbarPropertiesTarget` applies, as RAW rows — the
     /// enablement derivation (`OpenContainingFolder.isEnabled`) and the
     /// addressed rows (`OpenContainingFolder.revealable`) are that
@@ -615,7 +602,7 @@ struct TorrentListView: View {
         openWindow(id: TorrentPropertiesScene.id)
     }
 
-    // MARK: Open Containing Folder invocation (enhancement, 2026-12-27)
+    // MARK: Open Containing Folder invocation
 
     /// The toolbar button's addressed rows: the revealable subset of the
     /// visible selection (the same `OpenContainingFolder.revealable` the
@@ -626,18 +613,16 @@ struct TorrentListView: View {
     }
 
     /// Opens each target row's containing folder in Finder (the platform
-    /// call the pure `OpenContainingFolder.folderURL` resolves for —
-    /// OpenContainingFolder.swift's decisions 2/3).
+    /// call the pure `OpenContainingFolder.folderURL` resolves for).
     ///
     /// `NSWorkspace.open(_:)` (folder semantics: the folder ITSELF opens
-    /// in Finder, showing its contents — the requirement says "OPEN
-    /// containing folder", the qBittorrent/Transmission reading) rather
+    /// in Finder, showing its contents — "OPEN containing folder") rather
     /// than `activateFileViewerSelecting([:])`, which would REVEAL the
     /// folder inside its parent (Finder's "Reveal" semantics — a different
     /// action). One window per folder; resolved paths are DEDUPED so
     /// several single-file torrents sharing a save folder open it once.
     ///
-    /// Honest behavior (decision 3): a row whose folder is gone on disk
+    /// Honest behavior: a row whose folder is gone on disk
     /// (removed/moved since the download) is collected and reported in the
     /// existing action alert — the action never claims a success that did
     /// not happen. `NSWorkspace.open`'s own Bool result is checked too: a
@@ -647,7 +632,7 @@ struct TorrentListView: View {
         var openedPaths = Set<String>()
         for row in rows {
             guard let url = OpenContainingFolder.folderURL(for: row) else {
-                // Decision 3: nothing on disk matches — report, never
+                // Nothing on disk matches — report, never
                 // claim success.
                 missing.append(row.displayName)
                 continue
@@ -666,13 +651,11 @@ struct TorrentListView: View {
         }
     }
 
-    // MARK: Filter/sort control bindings (piece 5c)
+    // MARK: Filter/sort control bindings
 
-    /// Bindings for the toolbar controls. The setters are the 5b methods —
-    /// they publish AND write through to the injected PreferencesStore
-    /// (nil in 5c: the bootstrap wires the store in 5d, so in 5c these only
-    /// publish — visibleRows updates; persistence is 5d's, a clean split,
-    /// not a defect). NEVER assign the view model's properties directly.
+    /// Bindings for the toolbar controls. The setters publish AND
+    /// write through to the injected PreferencesStore. NEVER assign the
+    /// view model's properties directly.
     private var nameFilterBinding: Binding<String> {
         Binding(get: { viewModel.nameFilter },
                 set: { viewModel.setNameFilter($0) })
@@ -688,15 +671,14 @@ struct TorrentListView: View {
                 set: { viewModel.setRowSort($0) })
     }
 
-    // MARK: GUI add rule — save location (piece 5c)
+    // MARK: GUI add rule — save location
 
     /// The save folder for a GUI add — the SHARED rule
-    /// (`GuiSaveFolderRule`, GuiSaveFolder.swift: extracted here for the
-    /// default-handler requirement's open-item router so the list view's
+    /// (`GuiSaveFolderRule`, GuiSaveFolder.swift: the list view's
     /// three GUI add paths and the LaunchServices open path consume ONE
     /// rule, not two drifting copies). The rule and its provenance
-    /// (breakdown-5.md resolution 3, piece 5d's holder read, the AE
-    /// path's deliberate exclusion) are documented there.
+    /// (including the AE path's deliberate exclusion) are documented
+    /// there.
     @MainActor
     private func guiSaveFolder() async -> URL? {
         await GuiSaveFolderRule.resolve()
@@ -719,7 +701,7 @@ struct TorrentListView: View {
         }
     }
 
-    /// Whether a dropped URL is a `.torrent` file. The 3e trap:
+    /// Whether a dropped URL is a `.torrent` file.
     /// `UTType(filenameExtension:)` returns an OPTIONAL — rather than
     /// resolve it (and own its nil path), compare the plain file extension:
     /// total, deterministic, never a crash. Non-`.torrent` drops
@@ -728,10 +710,10 @@ struct TorrentListView: View {
         url.pathExtension.caseInsensitiveCompare("torrent") == .orderedSame
     }
 
-    /// Magnet add through the GUI rule (piece 5c): the sheet confirms the
+    /// Magnet add through the GUI rule: the sheet confirms the
     /// link; the save folder then comes from `guiSaveFolder` — under
     /// ask-each-time the chooser presents before the add. The
-    /// AE/scripting magnet path never comes through here (resolution 3).
+    /// AE/scripting magnet path never comes through here.
     private func addMagnetGUI(_ link: String) {
         Task { @MainActor in
             guard let savePath = await guiSaveFolder() else { return }
@@ -739,11 +721,11 @@ struct TorrentListView: View {
         }
     }
 
-    /// "Add Torrent File…" (decision 3): NSOpenPanel restricted to
+    /// "Add Torrent File…": NSOpenPanel restricted to
     /// `.torrent`, multiple selection allowed, defaulting to the Downloads
     /// folder. Each chosen file's contents go to `add(torrentData:savePath:)`
-    /// — the save folder comes from the GUI add rule (`guiSaveFolder`,
-    /// piece 5c: ask-each-time presents the folder chooser first).
+    /// — the save folder comes from the GUI add rule (`guiSaveFolder`:
+    /// ask-each-time presents the folder chooser first).
     private func addTorrentFiles() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -753,8 +735,7 @@ struct TorrentListView: View {
             panel.directoryURL = downloads
         }
         // UTType(filenameExtension:) returns an OPTIONAL — if it cannot be
-        // resolved, fall back to no type filter rather than crash
-        // (executor-risk note).
+        // resolved, fall back to no type filter rather than crash.
         if let torrentType = UTType(filenameExtension: "torrent") {
             panel.allowedContentTypes = [torrentType]
         }
@@ -764,7 +745,7 @@ struct TorrentListView: View {
             Task { @MainActor in
                 for url in urls {
                     guard let data = try? Data(contentsOf: url) else { continue }
-                    // GUI add rule (piece 5c): ask-each-time presents the
+                    // GUI add rule: ask-each-time presents the
                     // folder chooser; cancelling skips this file silently.
                     guard let savePath = await guiSaveFolder() else { continue }
                     do {
@@ -780,7 +761,7 @@ struct TorrentListView: View {
 
 // MARK: - Column header
 
-/// The sticky column header (column-headers requirement): Name | Status |
+/// The sticky column header: Name | Status |
 /// Progress, with the SAME column widths as `TorrentRowView`'s main line —
 /// both consume ONE `TorrentColumnWidths` value (the list view's @State),
 /// so the labels cannot drift from the columns they name. Caption-sized
@@ -789,7 +770,7 @@ struct TorrentListView: View {
 /// `TorrentListView.body`'s composition comment for why the band is a
 /// VStack, not a safe-area inset).
 ///
-/// RESIZABLE (UI bug fix, 2026-12-27): each resizable column carries a
+/// RESIZABLE: each resizable column carries a
 /// `ColumnResizeDivider` at its trailing boundary — drag it to resize that
 /// column (Name absorbs the remainder; it is the flexible column and gets
 /// no handle of its own). The dividers are OVERLAYS on the column frames,
@@ -797,11 +778,11 @@ struct TorrentListView: View {
 /// to the rows' (an HStack member would add spacing gaps the rows do not
 /// have and misalign every column). Widths write through the pure clamps
 /// (`TorrentColumnWidths.clampStatusWidth`/`clampProgressWidth` — minimums
-/// that still fit the two symptom cases, a Name floor, and a
+/// that still fit the default-width cases, a Name floor, and a
 /// window-width-derived ceiling) and persist at drag-end via the binding's
 /// owner (`TorrentListView.commitColumnWidths`).
 ///
-/// The header shows ONLY the three requirement columns — the speeds and
+/// The header shows ONLY the three columns — the speeds and
 /// peer/seed counts live in each row's caption line (see `TorrentRowView`),
 /// deliberately not extra columns (width rationale: `TorrentListColumns`).
 private struct TorrentListHeaderView: View {
@@ -899,8 +880,7 @@ private struct TorrentListHeaderView: View {
 
 // MARK: - Column resize divider
 
-/// The drag handle at a resizable column's trailing boundary (UI bug fix,
-/// 2026-12-27): a subtle hairline in an 8 pt hit area (the same width as
+/// The drag handle at a resizable column's trailing boundary: a subtle hairline in an 8 pt hit area (the same width as
 /// the inter-column spacing, so the handle fits the gap without overlapping
 /// the neighbouring column's text), drag-to-resize with the platform's
 /// resize cursor on hover.
@@ -964,23 +944,23 @@ private struct ColumnResizeDivider: View {
 
 // MARK: - Row
 
-/// One list row (column-headers requirement): the main line carries the
+/// One list row: the main line carries the
 /// three named columns — the torrent's display NAME, a STATUS cell (a
-/// colored LABEL pill since Minor Aesthetics, 2026-12-27 — `StatusPill`
+/// colored LABEL pill — `StatusPill`
 /// mapping; the nil-state row keeps the plain em-dash text), and the
-/// progress BAR (piece 5c's requirement) with its progress TEXT
-/// readout beside it (the verified 3c `progressText` formatter is NOT
-/// discarded — the bar is the requirement, the number is the readout).
+/// progress BAR with its progress TEXT
+/// readout beside it (the bar is the at-a-glance readout, the number the
+/// precise one).
 ///
 /// A secondary CAPTION line under the main line carries the speeds and
 /// peer/seed counts ("↓ 1.5 KB/s  ↑ 340.0 KB/s  Peers 12 (3 seeds)") —
-/// the requirement's "also" data, kept out of the three named columns so
-/// they stay exactly as asked and the row stays readable at the 480 pt
+/// kept out of the three named columns so
+/// the row stays readable at the 480 pt
 /// window minWidth (see `TorrentListColumns`' width rationale). All
 /// readouts go through the pure `RowPresentation` formatters — the view
 /// holds no formatting logic of its own.
 ///
-/// RESIZABLE widths (UI bug fix, 2026-12-27): the Status/Progress cells
+/// RESIZABLE widths: the Status/Progress cells
 /// take their widths from the SAME `TorrentColumnWidths` value the header
 /// renders (the list view's @State, threaded here) — the row never reads a
 /// width literal of its own, so a drag in the header re-lays-out the rows
@@ -995,28 +975,27 @@ struct TorrentRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            // Main line: the three requirement columns, widths shared with
+            // Main line: the three columns, widths shared with
             // the header (`columnWidths` — one value, see the type doc).
             HStack(spacing: TorrentListColumns.spacing) {
                 Text(row.displayName)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                // Status pill (Minor Aesthetics, 2026-12-27): a small
+                // Status pill: a small
                 // colored Label — the SF Symbol + tint come from the pure
                 // `StatusPill` mapping (StatusPill.swift; every state
-                // covered, the user's three named mappings included), the
+                // covered), the
                 // text stays the house `stateLabel`. The tint colors the
-                // WHOLE label (the "colored Label" reading of the
-                // requirement); for `.secondary` pills that reproduces the
-                // pre-pill quiet look. The nil-state row (no refresh has
+                // WHOLE label; for `.secondary` pills that reproduces the
+                // quiet look. The nil-state row (no refresh has
                 // observed one yet) keeps the plain em-dash text — an
                 // unknown is not a guess (StatusPill.swift's file header).
                 // Width/truncation contract: the pill fills the (resizable)
                 // status column with tail truncation — the DEFAULT width
-                // now fits the user's named symptom case "Downloading" in
-                // full (measured 2026-12-27; TorrentColumnWidths.swift's
-                // header records the arithmetic); the two long labels
+                // fits "Downloading" in
+                // full (TorrentColumnWidths.swift records the
+                // arithmetic); the two long labels
                 // still truncate by design and resizing is the escape.
                 if let pill = row.statusPill {
                     Label(row.statusText, systemImage: pill.systemImage)
@@ -1049,7 +1028,7 @@ struct TorrentRowView: View {
                         // lineLimit(1): the wrap-never guarantee — at the
                         // minimum legal text budget the percent can TRUNCATE
                         // in a pathological font case, but never wrap the
-                        // "%" to a second line again (the user's symptom).
+                        // "%" to a second line.
                         .lineLimit(1)
                         .frame(
                             width: columnWidths.progressTextWidth,
@@ -1059,8 +1038,8 @@ struct TorrentRowView: View {
                     width: columnWidths.progressWidth,
                     alignment: .leading)
             }
-            // Caption line: speeds + peer/seed counts (the requirement's
-            // "also see" data). Monospaced digits keep the rate columns
+            // Caption line: speeds + peer/seed counts. Monospaced digits
+            // keep the rate columns
             // from jittering as values change on the 1 s refresh.
             HStack(spacing: TorrentListColumns.captionSpacing) {
                 Text(row.downSpeedText)
@@ -1075,23 +1054,23 @@ struct TorrentRowView: View {
     }
 }
 
-// MARK: - Status footer (Minor Aesthetics status bar)
+// MARK: - Status footer
 
-/// The subtle status bar/footer at the bottom of the window (Minor
-/// Aesthetics, improvements.md 2026-12-27): total download/upload speed
+/// The subtle status bar/footer at the bottom of the window: total
+/// download/upload speed
 /// and the number of active torrents.
 ///
-/// 🔴 GLOBAL STATE — the user's explicit tweak: "this status bar should
-/// always show the global state, irrespective of any filters applied to the
-/// table." The view is THIN over `LibraryTotals` and receives its values
+/// 🔴 GLOBAL STATE — the footer always shows the global state,
+/// irrespective of any filters applied to the
+/// table. The view is THIN over `LibraryTotals` and receives its values
 /// from `viewModel.globalTotals` — the view model's seam that reads `rows`
 /// (the FULL library), NEVER `visibleRows` (TorrentListViewModel.swift
-/// documents the seam; `LibraryTotalsTests` pins the filter-independence).
+/// documents the seam).
 /// The display strings (glyph + `RowPresentation.speedText`, pluralized
 /// active count) are pure `LibraryTotals` computed properties — the view
 /// holds no formatting logic.
 ///
-/// "Subtle" styling (documented decisions): caption typography over
+/// "Subtle" styling: caption typography over
 /// secondary foreground (the same chrome reading as the header band),
 /// monospaced digits so the rates do not jitter on the 1 s refresh, a
 /// Divider above (the same band composition as the header), and the
@@ -1127,8 +1106,8 @@ private struct TorrentStatusFooter: View {
 
 // MARK: - Magnet sheet
 
-/// Throwaway-simple magnet-link entry sheet (decision 3): one text field,
-/// Add/Cancel. Step 5 owns the polish.
+/// The magnet-link entry sheet: one text field,
+/// Add/Cancel.
 struct MagnetLinkSheet: View {
     /// Called with the trimmed link when the user confirms a non-empty
     /// entry. The caller dispatches the view-model call.

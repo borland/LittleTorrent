@@ -1,21 +1,19 @@
 import XCTest
 @testable import LittleTorrent
 
-// XCTest migration task, 2026-12-24: the RowPresentation formatters are PURE
-// logic (decision 7 / 3c) — no engine, no window, no state — and move here
-// from the `uistate` SelfTest scenario's `formatters` check, which was
-// redundant with them. Every assertion pins a real value (house discipline:
+// The RowPresentation formatters are PURE logic — no engine, no window,
+// no state. Every assertion pins a real value (house discipline:
 // assertions assert values, not "ok"), including the non-trivial 0.4242
-// probe that a rounding-blind, scale-blind, or wiring-blind formatter fails.
+// probe that a rounding-blind, scale-blind, or wiring-blind formatter
+// fails.
 
 final class RowPresentationTests: XCTestCase {
 
     // MARK: progressText
 
     func testProgressTextDecidedValues() {
-        // The three decided strings (decision 7 / 3c). 0.4242 is the
-        // non-trivial value: truncation, double-scaling, or a wrong
-        // rounding mode all fail HERE and only here.
+        // 0.4242 is the non-trivial value: truncation, double-scaling, or
+        // a wrong rounding mode all fail here.
         XCTAssertEqual(RowPresentation.progressText(0.0), "0.0%")
         XCTAssertEqual(RowPresentation.progressText(0.4242), "42.4%")
         XCTAssertEqual(RowPresentation.progressText(1.0), "100.0%")
@@ -61,8 +59,7 @@ final class RowPresentationTests: XCTestCase {
         XCTAssertTrue(RowPresentation.fetchingMetadataName.hasSuffix("…"))
     }
 
-    // MARK: stateLabel — 1:1 over all ten states (the 2026-12-27
-    // pause/stop fix added .stopped)
+    // MARK: stateLabel — 1:1 over all ten states
 
     func testStateLabelAllTenStates() {
         let cases: [(TorrentState, String)] = [
@@ -89,12 +86,9 @@ final class RowPresentationTests: XCTestCase {
     // MARK: TorrentState.isActive — the enablement input
 
     func testIsActiveMapping() {
-        // The mapping (TorrentStatus.swift, extended by the 2026-12-27
-        // pause/stop fix): paused, queued, and STOPPED are NOT active;
-        // everything else is. Decision 7's "freshly added torrent shows
-        // Start available" rests on .queued being inactive here; the
-        // stopped-row Start (the re-add path) rests on .stopped being
-        // inactive too.
+        // paused, queued, and STOPPED are NOT active; everything else is.
+        // The Start-enablement rules rest on this: a queued torrent shows
+        // Start available, a stopped one shows Start (the re-add path).
         XCTAssertFalse(TorrentState.paused.isActive)
         XCTAssertFalse(TorrentState.queued.isActive)
         XCTAssertFalse(TorrentState.stopped.isActive,
@@ -115,9 +109,7 @@ final class RowPresentationTests: XCTestCase {
 
     func testRowNilStateHasNoEnablement() {
         // nil state = "not observed yet": NO enablement — NOT "paused",
-        // NOT "active" (3b's raw-fact note; the retired `uistate`
-        // scenario's fresh-row check pinned this against the real engine,
-        // here it is pinned pure).
+        // NOT "active".
         let row = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertFalse(row.startEnabled)
         XCTAssertFalse(row.stopEnabled)
@@ -128,13 +120,13 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowQueuedEnablement() {
-        // Decision 7: .queued is not active -> Start available. Stop IS
-        // available (the engine holds it; Stop is the app-level removal).
-        // And (2026-12-27 pause/stop fix) Pause IS available TOO: a queued
-        // torrent is queue-eligible, and Pause takes it out of the queue
-        // manager's hands (setAutoManage(false)+pause) — the old rule
-        // (pauseEnabled == isActive) disabled Pause here; THIS assertion
-        // is the fix's regression pin — it fails under that mutation.
+        // .queued is not active -> Start available. Stop IS available (the
+        // engine holds it; Stop is the app-level removal). And Pause IS
+        // available TOO — a queued torrent is queue-eligible and Pause
+        // takes it out of the queue manager's hands
+        // (setAutoManage(false)+pause); the old rule
+        // (pauseEnabled == isActive) disabled it, so this assertion is the
+        // regression pin.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         XCTAssertTrue(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
@@ -146,14 +138,11 @@ final class RowPresentationTests: XCTestCase {
 
     func testRowPausedEnablement() {
         // .paused is the held-in-engine state (paused && !autoManaged —
-        // LibTorrentTorrent.mapStatus). Start IS available (resume), Pause
-        // is NOT (already paused AND already out of auto-manage — the
-        // sequence would be a no-op). And (2026-12-27 pause/stop fix) Stop
-        // IS available TOO: Stop now means "leave the engine" (app-level
-        // removal), which is meaningful on a paused torrent — the old rule
-        // disabled Stop here because Stop used to mean "keep it down"
-        // (idempotent on paused). THIS assertion is the fix's regression
-        // pin — it fails under the old stopEnabled derivation.
+        // LibTorrentTorrent.mapStatus). Start IS available (resume); Pause
+        // is NOT (already paused AND already out of auto-manage — a no-op
+        // sequence). Stop IS available TOO: Stop means "leave the engine"
+        // (app-level removal), meaningful on a paused torrent — the old
+        // rule disabled it when Stop meant "keep it down". Regression pin.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .paused)
         XCTAssertTrue(row.startEnabled)
         XCTAssertTrue(row.stopEnabled,
@@ -164,11 +153,10 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowStoppedEnablement() {
-        // .stopped (2026-12-27 pause/stop fix): the torrent is OUT of the
-        // engine's view. Start IS available (the re-add path — .stopped is
-        // not isActive, so startEnabled rides for free). Stop is NOT
-        // (idempotent no-op in the view model — the button honestly
-        // disables). Pause is NOT (no engine membership to pause).
+        // .stopped: the torrent is OUT of the engine's view. Start IS
+        // available (the re-add path — .stopped is not isActive). Stop is
+        // NOT (idempotent no-op — the button honestly disables). Pause is
+        // NOT (no engine membership to pause).
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .stopped)
         XCTAssertTrue(row.startEnabled,
                       "Start on a stopped row is the re-add path")
@@ -180,33 +168,28 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowActiveStateEnablement() {
-        // .downloading is active -> the reverse direction of both flags.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.4242, state: .downloading)
         XCTAssertFalse(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
-        // Improvement 2: an active torrent has something to pause.
         XCTAssertTrue(row.pauseEnabled)
         XCTAssertEqual(row.stateLabel, "Downloading")
     }
 
     func testRowProgressTextWiringAtNonTrivialValue() {
-        // The wiring probe from the retired `uistate` scenario's
-        // `formatters` check, kept:
-        // progress 0.0 cannot distinguish correct wiring from a mutation
-        // that ignores progress or double-scales it.
+        // Progress 0.0 cannot distinguish correct wiring from a mutation
+        // that ignores or double-scales progress.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.4242, state: .downloading)
         XCTAssertEqual(row.progressText, "42.4%")
     }
 
     func testRowDisplayNameWiring() {
-        // The row's displayName goes through the fallback, not raw name.
         let empty = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertEqual(empty.displayName, "Fetching metadata…")
         let named = TorrentRow(id: "abc", name: "alpine.iso", progress: 0.0, state: nil)
         XCTAssertEqual(named.displayName, "alpine.iso")
     }
 
-    // MARK: speedText (column-headers requirement)
+    // MARK: speedText
 
     func testSpeedTextZeroAndByteRange() {
         // ZERO is a REAL value ("0 B/s"), not the unknown placeholder —
@@ -261,21 +244,17 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testSpeedTextIsPinnedASCII() {
-        // The en_US_POSIX pin: ASCII decimal point, no locale comma —
-        // same discipline as progressText.
+        // ASCII decimal point, no locale comma — same discipline as
+        // progressText.
         let text = RowPresentation.speedText(1536)
         XCTAssertTrue(text.contains("."), "expected an ASCII decimal point in [\(text)]")
         XCTAssertFalse(text.contains(","), "unexpected comma decimal separator in [\(text)]")
         XCTAssertTrue(text.hasSuffix("KB/s"))
-        // Cross-check against a LIVE comma-decimal formatter (positive
-        // control that de_DE really renders "1,5" on this machine):
-        // speedText must NOT match it — catches an implementation that
-        // formats in a comma-decimal locale. LIMITATION (documented, not
-        // papered over): full locale-independence cannot be PROVEN
-        // in-process — Locale.current is fixed at process start (setting
-        // the AppleLocale user default at runtime does not move it), so
+        // Positive control that de_DE really renders "1,5" here — speedText
+        // must NOT match it. LIMITATION: full locale-independence can't be
+        // proven in-process (Locale.current is fixed at process start), so
         // the en_US_POSIX pin itself is STRUCTURAL (the explicit `locale:`
-        // argument in speedText); this ASCII check is its positive control.
+        // argument); this ASCII check is its positive control.
         let deText = String(format: "%.1f",
                             locale: Locale(identifier: "de_DE"),
                             arguments: [1.5])
@@ -284,19 +263,16 @@ final class RowPresentationTests: XCTestCase {
                           "speedText must not render in a comma-decimal locale")
     }
 
-    // MARK: peerText (column-headers requirement)
+    // MARK: peerText
 
     func testPeerTextDecidedFormat() {
-        // "Peers \(total) (\(seeds) seeds)": peerCount is ALL connected
-        // peers, seedCount the seeding SUBSET (frozen TorrentStatus docs).
+        // peerCount is ALL connected peers, seedCount the seeding SUBSET.
         XCTAssertEqual(RowPresentation.peerText(seedCount: 3, peerCount: 12),
                        "Peers 12 (3 seeds)")
-        // Zero states render the real zeros (honest-zero, same rationale
-        // as speedText — the em dash is reserved for the unknown state).
+        // Zero states render the real zeros — the em dash is reserved for
+        // the unknown state.
         XCTAssertEqual(RowPresentation.peerText(seedCount: 0, peerCount: 0),
                        "Peers 0 (0 seeds)")
-        // Seeds == peers: a pure seeder with leechers-less swarm reads
-        // honestly.
         XCTAssertEqual(RowPresentation.peerText(seedCount: 5, peerCount: 5),
                        "Peers 5 (5 seeds)")
     }
@@ -308,12 +284,10 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testPeerTextInconsistentDataRendersHonestly() {
-        // seedCount > peerCount cannot come from the engine (the frozen
-        // TorrentStatus docs define seedCount as the seeding SUBSET of
-        // peerCount); the formatter
-        // renders the inconsistency AS REPORTED rather than clamping —
-        // clamping would fabricate a fact the engine did not report
-        // (documented decision in RowPresentation.peerText).
+        // seedCount > peerCount can't come from the engine, but the
+        // formatter renders the inconsistency AS REPORTED rather than
+        // clamping — clamping would fabricate a fact the engine didn't
+        // report.
         XCTAssertEqual(RowPresentation.peerText(seedCount: 5, peerCount: 3),
                        "Peers 3 (5 seeds)")
     }
@@ -330,8 +304,6 @@ final class RowPresentationTests: XCTestCase {
     // MARK: TorrentRow wiring — status text, speeds, peers
 
     func testRowStatusTextWiring() {
-        // nil state -> the em-dash placeholder (an unknown, not a blank);
-        // an observed state -> its label.
         let fresh = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertEqual(fresh.statusText, "—")
         let seeding = TorrentRow(id: "abc", name: "test1", progress: 1.0, state: .seeding)
@@ -339,9 +311,8 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowSpeedAndPeerWiring() {
-        // The row's caption readouts pair the RIGHT field with the RIGHT
-        // formatter: a swap of downloadRate/uploadRate (or of
-        // seedCount/peerCount inside peerText) fails these assertions.
+        // A swap of downloadRate/uploadRate (or of seedCount/peerCount
+        // inside peerText) fails these assertions.
         let row = TorrentRow(
             id: "abc", name: "test1", progress: 0.4242, state: .downloading,
             downloadRate: 1536, uploadRate: 1024 * 1024,
@@ -352,10 +323,9 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowFreshDefaultsAreHonestZeros() {
-        // A row from a successful add (no refresh yet): the rate/peer
-        // fields default to 0 and render the honest-zero readouts — NOT
-        // the unknown placeholder (the row model does not distinguish
-        // "engine says 0" from "not polled yet"; documented decision).
+        // The row model doesn't distinguish "engine says 0" from "not
+        // polled yet" — documented decision; a fresh row renders honest
+        // zeros, not the unknown placeholder.
         let fresh = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertEqual(fresh.downSpeedText, "↓ 0 B/s")
         XCTAssertEqual(fresh.upSpeedText, "↑ 0 B/s")

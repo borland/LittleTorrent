@@ -1,36 +1,26 @@
-// LittleTorrent — app layer: row presentation formatters (piece 3c).
+// LittleTorrent — app layer: row presentation formatters.
 //
-// Boundary discipline (2a-Q1(a)): this lives in app/Sources/UI/ and must
-// never name a bridge type — only EngineLibtorrent/ touches the bridge. It
-// depends only on the frozen value types in Engine/.
+// Boundary discipline: this lives in app/Sources/UI/ and must never name a
+// bridge type — only EngineLibtorrent/ touches the bridge. It depends only
+// on the frozen value types in Engine/.
 //
-// These are PURE presentation formatters — no engine, no window, no state.
-// They are unit-tested in XCTest (`app/Tests/RowPresentationTests.swift` —
-// the 2026-12-24 XCTest migration moved the `uistate` selftest scenario's
-// pure `formatters` check here; the scenario was retired entirely by the
-// 2026-12-26 selftest trim), which is the point of keeping them separate
-// from the view model (breakdown-3.md decision 7):
-//  - progress text: one-decimal percentage (0.0 -> "0.0%", 0.4242 -> "42.4%",
-//    1.0 -> "100.0%"). The fixed en_US_POSIX locale keeps the decimal point
-//    and the exact strings deterministic on every host (the spec pins ASCII
-//    output; a user-locale comma would break the decided format).
+// These are PURE presentation formatters — no engine, no window, no state,
+// which is the point of keeping them separate from the view model:
+//  - progress text: one-decimal percentage (0.0 -> "0.0%", 0.4242 ->
+//    "42.4%", 1.0 -> "100.0%"). The fixed en_US_POSIX locale keeps the
+//    decimal point and the exact strings deterministic on every host (a
+//    user-locale comma would break the format).
 //  - name fallback: "Fetching metadata…" while the torrent name is empty
 //    (metadata not yet fetched — `TorrentStatus.name` is "" then).
 //  - state labels: 1:1 from `TorrentState`.
-//  - speed text (column-headers requirement): binary-unit human-readable
-//    rates from bytes/second ("1.5 KB/s"); zero is a REAL value ("0 B/s"),
-//    the em-dash placeholder is reserved for the unknown state.
-//  - peer text (column-headers requirement): "Peers 12 (3 seeds)" —
-//    connected peers with the seeding subset in parentheses.
-//  - enablement (reshaped by the 2026-12-27 pause/stop fix): a `nil` state
-//    (a row whose refresh has not observed one yet — 3b) means NO enablement
-//    yet: no action is available. Start = NOT active (`isActive` — which now
-//    includes `.stopped`, so a stopped row shows Start: the re-add path).
-//    Pause = observed AND not already `.paused` AND not `.stopped` (a QUEUED
-//    torrent is now pauseable — Pause takes it out of the queue manager's
-//    hands). Stop = observed AND not `.stopped` (a PAUSED torrent is now
-//    stoppable — Stop is the app-level removal, meaningful on anything the
-//    engine still holds). See each property for the full rationale.
+//  - speed text: binary-unit human-readable rates from bytes/second
+//    ("1.5 KB/s"); zero is a REAL value ("0 B/s"), the em-dash placeholder
+//    is reserved for the unknown state.
+//  - peer text: "Peers 12 (3 seeds)" — connected peers with the seeding
+//    subset in parentheses.
+//  - enablement: a `nil` state (a row whose refresh has not observed one
+//    yet) means NO enablement: no action is available. See each property
+//    for the full rationale.
 
 import Foundation
 
@@ -40,16 +30,14 @@ import Foundation
 /// deterministic — unit-testable without a window or an engine.
 enum RowPresentation {
     /// Name shown while the torrent's name is empty (metadata not yet
-    /// fetched). Pinned exactly, ellipsis included — `RowPresentationTests`
-    /// asserts the string verbatim (formerly the retired `uistate`
-    /// scenario).
+    /// fetched). Pinned exactly, ellipsis included.
     static let fetchingMetadataName = "Fetching metadata…"
 
     /// One-decimal percentage: `0.0 -> "0.0%"`, `0.4242 -> "42.4%"`,
-    /// `1.0 -> "100.0%"` (decision 7).
+    /// `1.0 -> "100.0%"`.
     ///
     /// The en_US_POSIX locale is explicit so the decimal separator and the
-    /// rounding are host-independent — the decided format is pinned ASCII.
+    /// rounding are host-independent.
     static func progressText(_ progress: Double) -> String {
         String(format: "%.1f%%",
                locale: Locale(identifier: "en_US_POSIX"),
@@ -78,18 +66,17 @@ enum RowPresentation {
         }
     }
 
-    // MARK: Speeds & peer counts (column-headers requirement)
+    // MARK: Speeds & peer counts
 
     /// Status-column placeholder while no refresh pass has observed a state
     /// (`TorrentRow.state == nil` — a row created by a successful add).
-    /// Pinned exactly (em dash U+2014 — `RowPresentationTests` asserts the
-    /// string verbatim); the same "not observed yet" semantics
-    /// `startEnabled`/`stopEnabled` already derive from a nil state.
+    /// Pinned exactly (em dash U+2014); the same "not observed yet"
+    /// semantics `startEnabled`/`stopEnabled` derive from a nil state.
     static let unknownStateText = "—"
 
     /// Human-readable download/upload rate from bytes/second.
     ///
-    /// Decided format (pinned by `RowPresentationTests`):
+    /// Format:
     ///  - BINARY units (1024-based, the torrent-client convention —
     ///    qBittorrent/Transmission display this way), labeled KB/s, MB/s,
     ///    GB/s, TB/s.
@@ -140,7 +127,7 @@ enum RowPresentation {
     /// define `seedCount` as the seeding SUBSET of `peerCount`), and
     /// clamping the seed count to the peer count would FABRICATE a fact
     /// the engine did not report. Rendering the inconsistency is the
-    /// honest readout (`RowPresentationTests` pins this decision).
+    /// honest readout.
     static func peerText(seedCount: Int, peerCount: Int) -> String {
         "Peers \(max(0, peerCount)) (\(max(0, seedCount)) seeds)"
     }
@@ -159,16 +146,13 @@ extension TorrentRow {
     var stateLabel: String? { state.map(RowPresentation.stateLabel) }
 
     /// Status-column text: the state label, or the em-dash placeholder
-    /// while no refresh has observed a state (column-headers requirement —
-    /// the Status column always shows SOMETHING; `nil` is an unknown, not
-    /// a blank).
+    /// while no refresh has observed a state — the Status column always
+    /// shows SOMETHING; `nil` is an unknown, not a blank.
     var statusText: String { stateLabel ?? RowPresentation.unknownStateText }
 
     /// Download-speed readout with the down-arrow glyph ("↓ 1.5 KB/s").
     /// The glyph lives HERE (presentation composition), not in
-    /// `speedText` — the formatter stays a pure rate format, and the row
-    /// wiring is what pins arrow-to-field pairing (a swapped arrow fails
-    /// `RowPresentationTests`' wiring probe).
+    /// `speedText` — the formatter stays a pure rate format.
     var downSpeedText: String { "↓ " + RowPresentation.speedText(downloadRate) }
 
     /// Upload-speed readout with the up-arrow glyph ("↑ 1.5 KB/s").
@@ -182,56 +166,44 @@ extension TorrentRow {
 
     /// Whether Start is available: the torrent is NOT active. A `nil` state
     /// (no refresh has observed one yet) means no enablement — NOT "paused",
-    /// NOT "active" (3b's raw-fact note; `RowPresentationTests`' fresh-row
-    /// test pins this — formerly the retired `uistate` scenario).
-    /// `.queued` reads Start-available — correct per decision 7.
-    /// `.stopped` reads Start-available TOO, and for free: the 2026-12-27
-    /// pause/stop fix put `.stopped` in `TorrentState.isActive`'s
-    /// not-active set (TorrentStatus.swift), and Start on a stopped row is
-    /// the re-add path (TorrentListViewModel.start).
+    /// NOT "active". `.queued` reads Start-available.
+    /// `.stopped` reads Start-available TOO, and for free: `.stopped` is in
+    /// `TorrentState.isActive`'s not-active set (TorrentStatus.swift), and
+    /// Start on a stopped row is the re-add path (TorrentListViewModel.start).
     var startEnabled: Bool { state.map { !$0.isActive } ?? false }
 
     /// Whether Stop is available: a state has been observed and the torrent
     /// is NOT already Stopped. A `nil` state means no enablement yet.
     ///
-    /// Reshaped by the 2026-12-27 pause/stop fix: Stop is now the APP-LEVEL
-    /// operation (saveResumeData + removeTorrent — the torrent leaves the
-    /// engine's view, the row shows `.stopped`), so its predicate is
-    /// "the engine still holds it and we know its state":
-    ///  - `.paused` IS stoppable now — the old derivation excluded it
-    ///    because Stop meant "keep it down" (idempotent on paused); the
-    ///    new Stop means "take it out of the engine's hands", which is
-    ///    meaningful on a paused torrent (its blob is saved, its row
-    ///    becomes Stopped). The 2026-12-26 Stop-on-paused fix's hazard is
-    ///    gone: Pause itself now clears auto-manage, so nothing reads
-    ///    `.queued`-via-bare-pause anymore;
+    /// Stop is the APP-LEVEL operation (saveResumeData + removeTorrent —
+    /// the torrent leaves the engine's view, the row shows `.stopped`), so
+    /// its predicate is "the engine still holds it and we know its state":
+    ///  - `.paused` IS stoppable — Stop means "take it out of the engine's
+    ///    hands", which is meaningful on a paused torrent (its blob is
+    ///    saved, its row becomes Stopped);
     ///  - `.stopped` is NOT stoppable — Stop on a stopped row is an
     ///    idempotent no-op in the view model; the button honestly disables
-    ///    (the same "nothing to do" rule);
-    ///  - `nil` — no refresh has observed a state yet (3b).
+    ///    (the same "nothing to do" rule).
     var stopEnabled: Bool {
         guard let state else { return false }
         return state != .stopped
     }
 
-    /// Whether Pause is available (improvement 2; reshaped by the
-    /// 2026-12-27 pause/stop fix): a state has been observed, the torrent
+    /// Whether Pause is available: a state has been observed, the torrent
     /// is NOT already `.paused`, and it is NOT `.stopped`. A `nil` state
     /// means no enablement yet.
     ///
-    /// The old derivation (`isActive` alone) disabled Pause on `.queued`
-    /// rows — but Pause's new meaning is "hold it AND take it out of the
-    /// queue manager's hands" (`setAutoManage(false)` THEN `pause()`),
-    /// which is EXACTLY what a queued torrent needs: a queued torrent is
-    /// queue-eligible, and libtorrent may promote it with no user action.
-    /// Pause-on-queued makes the hold observably final. `.paused` stays
-    /// disabled (already paused AND already out of auto-manage — the
-    /// sequence would be a no-op), and `.stopped` stays disabled (no
-    /// engine membership to pause; Start is the way back).
-    /// NOT the same derivation as `stopEnabled`: the two mean different
-    /// things now ("hold in the engine" vs "leave the engine"). Keep them
-    /// separate properties so a future change to one does not silently
-    /// move the other.
+    /// Pause means "hold it AND take it out of the queue manager's hands"
+    /// (`setAutoManage(false)` THEN `pause()`), which is EXACTLY what a
+    /// `.queued` torrent needs: a queued torrent is queue-eligible, and
+    /// libtorrent may promote it with no user action. Pause-on-queued makes
+    /// the hold observably final. `.paused` stays disabled (already paused
+    /// AND already out of auto-manage — the sequence would be a no-op),
+    /// and `.stopped` stays disabled (no engine membership to pause; Start
+    /// is the way back). NOT the same derivation as `stopEnabled`: the two
+    /// mean different things ("hold in the engine" vs "leave the engine").
+    /// Keep them separate properties so a future change to one does not
+    /// silently move the other.
     var pauseEnabled: Bool {
         guard let state else { return false }
         return state != .paused && state != .stopped

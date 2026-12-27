@@ -1,36 +1,19 @@
 import Foundation
 
-// Per-torrent handle for the libtorrent engine (piece 2e).
+// Per-torrent handle for the libtorrent engine.
 //
-// Decision 2a-Q1(a): this file lives in app/Sources/EngineLibtorrent/ — the
-// only directory permitted to touch the Obj-C++ bridge. It is keyed by
-// TorrentID in LibTorrentEngine's queue-confined dictionary and implements
-// the frozen 2b `Torrent` protocol.
+// This file lives in app/Sources/EngineLibtorrent/ — the only directory
+// permitted to touch the Obj-C++ bridge. It is keyed by TorrentID in
+// LibTorrentEngine's queue-confined dictionary and implements the `Torrent`
+// protocol.
 //
-// Threading (decision 2a-Q3(b)): every bridge call happens on the ENGINE's
-// serial queue (passed in at init), never on the caller's. The object is
-// `@unchecked Sendable` on that basis: id is immutable and all mutable
-// access goes through the queue.
+// Threading: every bridge call happens on the ENGINE's serial queue (passed
+// in at init), never on the caller's. The object is `@unchecked Sendable`
+// on that basis: id is immutable and all mutable access goes through the
+// queue.
 //
-// Piece 2e implemented `id` and `status()` — the status snapshot path was
-// pulled forward from piece 2f because 2e's file-add selftest must assert
-// the torrent's name, and the frozen protocol only exposes name through
-// `Torrent.status()`. Piece 2g implements `files()`, `filePriorities()`,
-// `setFileSelection(indices:enabled:)` and `pieceStatus()`. Piece 2h
-// implements `peers()` and `trackers()`.
-//
-// Piece 2i implements the speed limits (`setDownloadLimit`, `setUploadLimit`,
-// `downloadLimit`, `uploadLimit`) and the queueing members (`pause`,
-// `resume`, `moveQueuePosition`, `setQueuePosition`, `setAutoManage`).
-// Piece 2j implements `saveResumeData()` — the async, alert-correlated
-// fastresume request (see the engine's ResumeRequestRegistry).
-//
-// Availability-grid redux (2026-12-26) added `pieceAvailability()` — the
-// ONE protocol addition the user authorized against the 2b freeze
-// (decisions.md; see EngineProtocols.swift's doc comment).
-//
-// EVERY mutator 2i added is asynchronous inside libtorrent, so anything that
-// writes and then reads back must poll — see the per-member comments and
+// EVERY mutator is asynchronous inside libtorrent, so anything that writes
+// and then reads back must poll — see the per-member comments and
 // LTSession.h's TIMING notes. `save_resume_data` is the same class of
 // call, except its completion arrives as an ALERT rather than a state read.
 
@@ -45,11 +28,11 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
     private let session: LTSession
     // The engine's serial queue — every bridge call is hopped onto it.
     private let queue: DispatchQueue
-    // Piece 2j: the engine's pending-resume-request table. saveResumeData()
-    // registers here; the engine's alert loop drains it when the matching
+    // The engine's pending-resume-request table. saveResumeData() registers
+    // here; the engine's alert loop drains it when the matching
     // save_resume_data_alert arrives.
     private let resumeRegistry: ResumeRequestRegistry
-    // Idle-CPU gating (2026-12-27): the engine's wake-on-mutation hook
+    // Idle-CPU gating: the engine's wake-on-mutation hook
     // (LibTorrentEngine.makeMutationHook — captures the engine weakly).
     // Called ON THE ENGINE'S SERIAL QUEUE after a state-affecting bridge
     // mutation, as (torrentID, marksAttention): re-arms the engine's gated
@@ -70,7 +53,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         self.onMutation = onMutation
     }
 
-    // MARK: Status (piece 2e — pulled forward from 2f; see header comment)
+    // MARK: Status
 
     func status() async throws -> TorrentStatus {
         try await withCheckedThrowingContinuation {
@@ -88,11 +71,11 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    /// Maps the bridge's raw LTStatus facts onto the frozen TorrentStatus
-    /// value type. All interpretation lives here (Swift), never in the
-    /// Obj-C++ bridge.
+    /// Maps the bridge's raw LTStatus facts onto the TorrentStatus value
+    /// type. All interpretation lives here (Swift), never in the Obj-C++
+    /// bridge.
     ///
-    /// Field mapping notes (verified against the vendored headers @ f842b09):
+    /// Field mapping notes (vendored headers):
     /// - progress: total_wanted_done / total_wanted — the protocol's "fraction
     ///   of the wanted data present". NOT torrent_status::progress, which is
     ///   "progress of the current task" (also reflects checking progress).
@@ -147,12 +130,12 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
     }
 
     /// Maps a libtorrent `torrent_status::state_t` numeric value onto the
-    /// frozen `TorrentState`.
+    /// `TorrentState`.
     ///
-    /// Shared by the status snapshot above (piece 2e) and the alert loop's
-    /// `state_changed_alert` mapping (piece 2f) so the two can never disagree.
+    /// Shared by the status snapshot and the alert loop's
+    /// `state_changed_alert` mapping so the two can never disagree.
     ///
-    /// Mapping notes (verified against the vendored headers @ f842b09):
+    /// Mapping notes (vendored headers):
     /// - `state_t::finished` (4 — all wanted pieces present, some files
     ///   filtered) maps to `.seeding`; `TorrentState` has no finished case.
     /// - libtorrent 2.x has **no** queued `state_t`. "Queued" is represented as
@@ -174,7 +157,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: Files, priorities & selection (piece 2g)
+    // MARK: Files, priorities & selection
 
     func files() async throws -> [TorrentFile] {
         try await withCheckedThrowingContinuation {
@@ -261,7 +244,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: Piece availability (availability-grid redux, 2026-12-26)
+    // MARK: Piece availability
 
     /// Per-piece swarm availability counts, indexed by piece index.
     ///
@@ -291,13 +274,12 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
 
     /// Maps the bridge's raw per-piece availability blob onto [Int].
     ///
-    /// Marshaling cost (the 100k+ piece question): the blob is 4 bytes per
-    /// piece (400 KB at 100k pieces) and the conversion is one linear pass
-    /// — the same order as the presence-bitmap path above (1 byte per
-    /// piece), on the Properties window's ~1 s cadence, and ONLY while the
-    /// window is open. Caching was considered and rejected: the counts
-    /// change with every peer connect/disconnect, so a cache would serve
-    /// stale cells, and the pass itself is microseconds.
+    /// The blob is 4 bytes per piece (400 KB at 100k pieces) and the
+    /// conversion is one linear pass — the same order as the
+    /// presence-bitmap path above, on the Properties window's ~1 s cadence,
+    /// and ONLY while the window is open. No cache: the counts change with
+    /// every peer connect/disconnect, so one would serve stale cells, and
+    /// the pass itself is microseconds.
     private static func mapPieceAvailability(_ raw: Data) -> [Int] {
         let stride = MemoryLayout<Int32>.size
         guard raw.count >= stride else { return [] }
@@ -309,14 +291,14 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: - Piece 2g mapping (all interpretation lives here, in Swift)
+    // MARK: - Mapping (all interpretation lives here, in Swift)
 
     /// libtorrent's file-priority scale, as raw values the bridge passes
-    /// through. Verified against download_priority.hpp @ f842b09:
-    /// `dont_download = 0`, `low_priority = 1`, `default_priority = 4`,
-    /// `top_priority = 7` — an 8-bit scale, NOT a boolean.
+    /// through. download_priority.hpp: `dont_download = 0`,
+    /// `low_priority = 1`, `default_priority = 4`, `top_priority = 7` — an
+    /// 8-bit scale, NOT a boolean.
     ///
-    /// The frozen 2b `FilePriority` has exactly two cases, so the mapping is
+    /// The protocol's `FilePriority` has exactly two cases, so the mapping is
     /// asymmetric by necessity: 0 -> `.notDownloaded`, anything else ->
     /// `.normal`; and writing `.normal` means libtorrent's own DEFAULT priority
     /// (4), not the highest — "Download this file at normal priority" is the
@@ -330,7 +312,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         static let normal: Int = 4
     }
 
-    /// Maps one raw LTFile onto the frozen TorrentFile value type.
+    /// Maps one raw LTFile onto the TorrentFile value type.
     ///
     /// The bridge reports raw byte counts; the protocol wants a 0.0...1.0
     /// fraction, so the division happens here. A zero-byte file reports 1.0 —
@@ -338,14 +320,14 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
     /// convention (torrent.cpp's deprecated `file_progress_float` sets the
     /// fraction to 1.f exactly when the file size is 0).
     ///
-    /// ".part" naming (Enhancement, 2026-12-27): the protocol's `name` is the
-    /// file's CURRENT on-disk path (raw.currentName), not the .torrent's
-    /// canonical name — while the torrent is incomplete the file lives under a
-    /// ".part"-suffixed name and showing that is the honest answer (the
-    /// Properties window must not offer a name that does not exist on disk).
-    /// The two are equal unless a rename is recorded. The original name stays
-    /// reachable engine-side (raw.name) for the naming pass in
-    /// LibTorrentEngine.enforcePartNaming, which needs both.
+    /// ".part" naming: the protocol's `name` is the file's CURRENT on-disk
+    /// path (raw.currentName), not the .torrent's canonical name — while the
+    /// torrent is incomplete the file lives under a ".part"-suffixed name and
+    /// showing that is the honest answer (the Properties window must not
+    /// offer a name that does not exist on disk). The two are equal unless a
+    /// rename is recorded. The original name stays reachable engine-side
+    /// (raw.name) for the naming pass in LibTorrentEngine.enforcePartNaming,
+    /// which needs both.
     private static func mapFile(_ raw: LTFile) -> TorrentFile {
         TorrentFile(
             index: raw.index,
@@ -357,12 +339,12 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         )
     }
 
-    /// Maps a raw libtorrent priority value onto the frozen FilePriority.
+    /// Maps a raw libtorrent priority value onto the FilePriority.
     private static func mapPriority(_ raw: NSNumber) -> FilePriority {
         raw.intValue == FilePriorityScale.dontDownload ? .notDownloaded : .normal
     }
 
-    /// Maps the bridge's raw piece facts onto the frozen TorrentPieceStatus.
+    /// Maps the bridge's raw piece facts onto the TorrentPieceStatus.
     /// The bridge hands back one byte per piece; the protocol wants [Bool].
     private static func mapPieceStatus(_ raw: LTPieceInfo) -> TorrentPieceStatus {
         let bits = raw.presenceBits as Data
@@ -378,14 +360,13 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         )
     }
 
-    // MARK: Peers & trackers (piece 2h)
+    // MARK: Peers & trackers
 
     /// Peers currently connected for this torrent.
     ///
     /// An EMPTY result is the normal, expected answer — a torrent with no
     /// tracker, or one whose tracker does not answer, legitimately has no
-    /// peers (decisions.md real-torrent caveat). Only a query the bridge
-    /// could not answer at all throws.
+    /// peers. Only a query the bridge could not answer at all throws.
     func peers() async throws -> [TorrentPeer] {
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<[TorrentPeer], Error>) in
@@ -423,9 +404,9 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: - Piece 2h mapping (all interpretation lives here, in Swift)
+    // MARK: - Mapping (all interpretation lives here, in Swift)
 
-    /// Maps one raw LTPeer onto the frozen TorrentPeer value type.
+    /// Maps one raw LTPeer onto the TorrentPeer value type.
     ///
     /// The bridge hands back the individual connection-flag bits; the protocol
     /// wants one engine-reported string, so the composition happens here.
@@ -463,7 +444,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         return parts.joined(separator: " ")
     }
 
-    /// Maps one raw LTTracker onto the frozen TorrentTracker value type.
+    /// Maps one raw LTTracker onto the TorrentTracker value type.
     private static func mapTracker(_ raw: LTTracker) -> TorrentTracker {
         TorrentTracker(
             announceURL: raw.announceURL,
@@ -498,12 +479,12 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         return ""
     }
 
-    // MARK: Speed limits (piece 2i)
+    // MARK: Speed limits
 
     /// libtorrent's "unlimited" sentinel for a per-torrent rate limit. Any
     /// non-positive value reaches the same place — `torrent::set_limit_impl`
-    /// normalises `limit <= 0` to unthrottled (torrent.cpp @ f842b09) — and -1
-    /// is the sentinel the add-time limits already use (piece 2e).
+    /// normalises `limit <= 0` to unthrottled (torrent.cpp) — and -1 is the
+    /// sentinel the add-time limits already use.
     private static let unlimitedTorrentLimit = -1
 
     /// Sets this torrent's download limit; `nil` removes it.
@@ -585,7 +566,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                 }
                 // libtorrent encodes "unlimited" TWO ways: -1 when this torrent
                 // has no rate-limit class at all, and 0 when the class exists
-                // but is unthrottled (torrent.cpp `limit_impl` @ f842b09).
+                // but is unthrottled (torrent.cpp `limit_impl`).
                 // Both mean "no limit" to the protocol, and a 0-byte limit is
                 // not a thing the protocol can express.
                 let value = raw.intValue
@@ -594,15 +575,15 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: Queueing (piece 2i)
+    // MARK: Queueing
 
     /// Pauses this torrent.
     ///
     /// ⚠️ This sets libtorrent's `paused` flag and leaves `auto_managed` alone
-    /// — `torrent::pause()` only touches `m_paused` (torrent.cpp @ f842b09). A
-    /// freshly added torrent is auto-managed, so afterwards it reads
-    /// paused + auto-managed, which `status()` reports as `.queued` (libtorrent
-    /// counts that as "queued", not "user paused"). Call `setAutoManage(false)`
+    /// — `torrent::pause()` only touches `m_paused` (torrent.cpp). A freshly
+    /// added torrent is auto-managed, so afterwards it reads paused +
+    /// auto-managed, which `status()` reports as `.queued` (libtorrent counts
+    /// that as "queued", not "user paused"). Call `setAutoManage(false)`
     /// first if you need the state to read `.paused`.
     func pause() async throws {
         try await withCheckedThrowingContinuation {
@@ -730,19 +711,19 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
         }
     }
 
-    // MARK: Fastresume (piece 2j)
+    // MARK: Fastresume
 
     /// Requests fresh fast-resume data for this torrent.
     ///
     /// `torrent_handle::save_resume_data()` is ASYNCHRONOUS (verified at
-    /// torrent_handle.cpp @ f842b09): the bridge posts the request and the
-    /// blob arrives later as a `save_resume_data_alert` through the engine's
+    /// torrent_handle.cpp): the bridge posts the request and the blob
+    /// arrives later as a `save_resume_data_alert` through the engine's
     /// alert loop, which correlates it back to THIS call via the shared
-    /// `ResumeRequestRegistry` — the 2b event's `resumeDataSaved(id:)`
-    /// carries no blob, so the pending-request table is the only way the
-    /// completion can deliver the `Data` the protocol promises. The engine
-    /// additionally persists the blob under its resume directory as it
-    /// completes (the protocol's auto-persist promise).
+    /// `ResumeRequestRegistry` — the `resumeDataSaved(id:)` event carries no
+    /// blob, so the pending-request table is the only way the completion can
+    /// deliver the `Data` the protocol promises. The engine additionally
+    /// persists the blob under its resume directory as it completes (the
+    /// protocol's auto-persist promise).
     ///
     /// Fails rather than hangs, by construction:
     ///  - `resumeDataRequestFailed` — the bridge refused (no session, or the

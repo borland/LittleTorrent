@@ -1,44 +1,14 @@
 import XCTest
 @testable import LittleTorrent
 
-// Properties requirement (improvements.md, 2026-12-26) XCTest surface: the
-// sub-window's pure logic and its data model, driven against FakeEngine —
-// no libtorrent, no bridge, no window (the D6/FakeEngine discipline).
-//
-// What is pinned HERE (the view wiring itself — the context-menu/toolbar
-// Buttons, the openWindow call, the Canvas draw — is structural proof plus
-// user-eyeball territory; the logic beneath it is all pinned here):
-//
-//  - PropertiesPresentation: the binary size ladder (clamp, TB cap, pinned
-//    en_US_POSIX decimals) and the Size line's wanted-size parenthetical;
-//  - PieceGridMetrics: the column clamp, the ceil row count, the content
-//    height, and the index->rect mapping — the exact math the Canvas draw
-//    and the tests share;
-//  - PieceCellColor: the two-state collapse (the frozen surface's Bool
-//    bitmap admits exactly two colors — the requirement's "other statuses"
-//    never reach the app layer; the evidence is in the model's header);
-//  - PropertiesEnablement: the requirement's "When one torrent is selected"
-//    rule as a total function (0 / 1 / many);
-//  - TorrentPropertiesModel.refresh()'s contract over FakeEngine: the
-//    snapshot plumbing (status + files + pieces + availability, with call
-//    counts), the absent state for an unknown id, absence-is-not-terminal
-//    (self-heal), transient status throws keeping the last observation,
-//    and per-query failures publishing nil sections (the no-metadata
-//    shape) — including the availability grid's empty-is-real-answer
-//    distinction (availability-grid redux, 2026-12-26);
-//  - AvailabilityCellLevel: the availability grid's four count-to-color
-//    bands, boundary-pinned (0/1/2/4/5) with the negative clamp;
-//  - PropertiesPresentation.availabilityCaption: the rarest/mean/most-
-//    common formatter (and its total-over-empty guard);
-//  - the AppSessionHolder engine seam the window's lookup closure rides
-//    (nil before bootstrap / for unknown ids; the live handle after).
-//
-// The availability grid's DROP was the original audit finding (the frozen
-// surface had no per-piece availability); the 2026-12-26 "Availability
-// grid redux" decision lifted the freeze for exactly this feature and the
-// grid exists now — the REAL-engine leg of the new surface (vendored
-// empty-vs-count semantics, bridge marshaling) is pinned by the addremove
-// selftest scenario; everything pure lives here.
+// The properties sub-window's pure logic and its data model, driven
+// against FakeEngine — no libtorrent, no bridge, no window. The view
+// wiring itself (the context-menu/toolbar Buttons, the openWindow call,
+// the Canvas draw) is structural proof plus user-eyeball territory; the
+// logic beneath it is all pinned here. The REAL-engine leg of the
+// availability grid (vendored empty-vs-count semantics, bridge
+// marshaling) is pinned by the addremove selftest scenario; everything
+// pure lives in this file.
 
 final class TorrentPropertiesTests: XCTestCase {
 
@@ -70,7 +40,6 @@ final class TorrentPropertiesTests: XCTestCase {
         XCTAssertEqual(
             PropertiesPresentation.sizeLine(total: 2048, wanted: 2048),
             "2.0 KB")
-        // Deselected files: the wanted size rides in parentheses.
         XCTAssertEqual(
             PropertiesPresentation.sizeLine(total: 2048, wanted: 1024),
             "2.0 KB (1.0 KB wanted)")
@@ -113,11 +82,9 @@ final class TorrentPropertiesTests: XCTestCase {
         XCTAssertEqual(
             PieceGridMetrics.cellRect(index: 0, columns: 3),
             CGRect(x: 0, y: 0, width: 8, height: 8))
-        // index 2 in 3 columns -> row 0, column 2.
         XCTAssertEqual(
             PieceGridMetrics.cellRect(index: 2, columns: 3),
             CGRect(x: 18, y: 0, width: 8, height: 8))
-        // index 4 in 3 columns -> row 1, column 1.
         XCTAssertEqual(
             PieceGridMetrics.cellRect(index: 4, columns: 3),
             CGRect(x: 9, y: 9, width: 8, height: 8))
@@ -171,12 +138,9 @@ final class TorrentPropertiesTests: XCTestCase {
     func testEnablementExactlyOneRule() {
         let rowA = TorrentRow(id: "a", name: "", progress: 0.0, state: nil)
         let rowB = TorrentRow(id: "b", name: "", progress: 0.0, state: nil)
-        // 0 targets (nothing selected) -> disabled.
         XCTAssertNil(PropertiesEnablement.targetID([]))
-        // Exactly one -> its id (the requirement's "one torrent is
-        // selected").
         XCTAssertEqual(PropertiesEnablement.targetID([rowA]), "a")
-        // 2+ (a bulk selection) -> disabled (the window shows ONE torrent).
+        // 2+ (a bulk selection) -> disabled: the window shows ONE torrent.
         XCTAssertNil(PropertiesEnablement.targetID([rowA, rowB]))
         XCTAssertNil(PropertiesEnablement.targetID([rowB, rowA, rowA]))
     }
@@ -237,10 +201,8 @@ final class TorrentPropertiesTests: XCTestCase {
                 + ".available, got \(state)")
             return
         }
-        // The status snapshot rides through untouched ...
         XCTAssertEqual(snapshot.status.name, "test.iso")
         XCTAssertEqual(snapshot.status.state, .downloading)
-        // ... and all three per-torrent queries land in the snapshot.
         XCTAssertEqual(snapshot.files, files)
         XCTAssertEqual(snapshot.pieces, pieces)
         XCTAssertEqual(snapshot.availability, availability)
@@ -315,7 +277,6 @@ final class TorrentPropertiesTests: XCTestCase {
             return
         }
 
-        // A clean pass observes ...
         torrent.setStatusError(nil)
         torrent.setStatus(makeFakeStatus(name: "first", state: .downloading))
         await model.refresh()
@@ -326,8 +287,6 @@ final class TorrentPropertiesTests: XCTestCase {
         }
         XCTAssertEqual(observed.status.name, "first")
 
-        // ... and a LATER throw keeps that last observation untouched
-        // (TorrentListViewModel.refreshStatuses' pattern, applied).
         torrent.setStatus(makeFakeStatus(name: "second", state: .seeding))
         torrent.setStatusError(FakeEngineError.statusThrew)
         await model.refresh()
@@ -344,9 +303,9 @@ final class TorrentPropertiesTests: XCTestCase {
     func testFilesQueryFailurePublishesNilFiles() async throws {
         let engine = FakeEngine()
         let (id, torrent) = try await addFakeTorrent(to: engine)
-        // The no-metadata shape: files() throws (the bridge returns nil),
-        // pieceStatus() would too — but each fails INDEPENDENTLY, and the
-        // status snapshot still publishes. Here: files fails, pieces OK.
+        // The no-metadata shape: each per-torrent query fails
+        // INDEPENDENTLY (files() throws where the bridge returns nil) and
+        // the status snapshot still publishes. Here: files fails, pieces OK.
         torrent.setFilesError(FakeEngineError.filesThrew)
         torrent.setPieceStatus(TorrentPieceStatus(
             pieceCount: 2, pieceLength: 1024, havePieces: [true, false]))
@@ -494,7 +453,6 @@ final class TorrentPropertiesTests: XCTestCase {
         }
         let id = try await viewModel.add(torrentData: Data("x".utf8))
 
-        // The seam resolves the LIVE handle for a known id ...
         let resolved = await holder.torrent(id: id)
         XCTAssertEqual(resolved?.id, id)
         // ... and it IS the session's handle (identity, not a copy — the

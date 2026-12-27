@@ -1,82 +1,49 @@
 // LittleTorrent — app layer: the persisted torrent library (quit/restart
-// persistence requirement, improvements.md 2026-12-26).
+// persistence).
 //
 // WHY THIS FILE EXISTS. The engine deliberately does NOT restore torrents on
 // start: libtorrent documents that torrents are not part of session state
 // (see LibTorrentEngine.start's comment — "a reload starts with zero live
 // torrents; the per-torrent blobs in the same directory are the inputs for
 // re-adding them"). The engine's frozen surface already provides every piece
-// needed to rebuild the list in the APP layer:
-//  - `SessionSettings.resumeDirectory` — the engine auto-persists each
-//    torrent's fast-resume blob there as `<lowercase-id>.resume` whenever a
-//    save_resume_data request completes (Torrent.saveResumeData's doc), and
-//    the session state (`session-state.dat`) on start/stop;
-//  - `TorrentAddOptions.resumeData` — the re-add input that restores
-//    progress without re-checking from scratch;
-//  - `Torrent.saveResumeData()` — the quit-path request that refreshes those
-//    blobs; `TorrentStatus` — the paused/autoManaged/name/savePath facts a
-//    record needs.
-// So persistence is app-owned: this file persists the LIST (identity + add
-// source + state), and the view model re-adds from it at launch. No Engine/
-// surface change is needed.
+// needed to rebuild the list in the APP layer: the resume directory (the
+// engine auto-persists each torrent's fast-resume blob there as
+// `<lowercase-id>.resume` whenever a save_resume_data request completes),
+// `TorrentAddOptions.resumeData` (the re-add input that restores progress
+// without re-checking from scratch), `Torrent.saveResumeData()` (the
+// quit-path blob refresh), and `TorrentStatus` (the paused/autoManaged/
+// name/savePath facts a record needs). So persistence is app-owned: this
+// file persists the LIST (identity + add source + state), and the view
+// model re-adds from it at launch.
 //
 // MECHANISM: one JSON file, `library.json`, in the engine's resume directory
 // (the same Application Support/LittleTorrent home as the engine's own
-// persistence — one persistence home, not two). NOT UserDefaults: the
-// recorded empirical finding (decisions.md, piece 5a) is that cfprefsd's
+// persistence — one persistence home, not two). NOT UserDefaults: cfprefsd's
 // on-disk landing is phase-dependent and `synchronize()` does not accelerate
 // it; a plain file write completes before the call returns, so a file store
-// has no durability caveat at all — a fresh process reading the same path
-// sees the write immediately, which is exactly the cross-instance/cross-
-// process property the requirement needs. Writes are ATOMIC (temp file +
-// replaceItem) so a crash mid-write can never corrupt the library — the
-// previous good content survives.
+// has no durability caveat — a fresh process reading the same path sees the
+// write immediately. Writes are ATOMIC (temp file + replaceItem) so a crash
+// mid-write can never corrupt the library — the previous good content
+// survives.
 //
-// WHAT PERSISTS (per torrent, in add order):
-//  - `id` — the engine-owned TorrentID (info-hash);
-//  - `source` — everything needed to RE-ADD: the `.torrent` file's bytes, or
-//    the magnet link. The source is captured at add time and never changes.
-//  - `savePath` — where the files live (the per-add override / provider
-//    result, so the restart restores the torrent to ITS folder, not the
-//    session default);
-//  - `name` — last observed display name ("" until a refresh saw one);
-//  - `paused` / `autoManaged` — the user-visible state, derived from
-//    `TorrentStatus` (`paused` = `!state.isActive`, i.e. `.paused` or
-//    `.queued`; `autoManaged` from `status.autoManaged`). A PAUSED torrent
-//    (Pause) is `paused=true, autoManaged=false` (the new pause takes the
-//    torrent out of the queue manager's hands — it stays paused until the
-//    user acts); a running torrent is `paused=false`;
-//  - `stopped` — the app-level Stopped flag (2026-12-27 pause/stop fix):
-//    the torrent was removed from the ENGINE's view (resume blob saved
-//    first, files stay on disk) while the app keeps the record. A restart
-//    restores it as a Stopped row WITHOUT re-adding it to the engine.
-//    Decoding-defaults to `false` for pre-feature libraries (the record's
-//    custom Codable — see the type doc).
-//
-// WHEN IT IS WRITTEN:
-//  - on every add/remove (membership + source + savePath — a crash loses
-//    only state changes made since the last write, never the list itself);
-//  - on pause/stop/start (the state flags — see the view model's mutation
-//    hooks);
-//  - on the quit path (`TorrentListViewModel.persistTorrentStates()` —
-//    refreshed state + fresh resume blobs, then the app replies to the
-//    termination and exits).
-// Unclean exit: the last clean-quit state is restored; libtorrent's own
-// resume semantics re-check whatever data is on disk, so progress is never
-// lost — only the most recent state changes may be.
+// WHEN IT IS WRITTEN: on every add/remove (membership + source + savePath —
+// a crash loses only state changes made since the last write, never the list
+// itself); on pause/stop/start (the state flags — see the view model's
+// mutation hooks); and on the quit path (`persistTorrentStates()`). Unclean
+// exit: the last clean-quit state is restored; libtorrent's own resume
+// semantics re-check whatever data is on disk, so progress is never lost —
+// only the most recent state changes may be.
 //
 // CORRUPTION: a missing or undecodable `library.json` loads as the empty
 // list (logged to stderr) — the app starts clean rather than crashing on a
-// bad file. The atomic write makes corruption a crash-theory-only scenario;
-// an external edit is handled honestly.
+// bad file.
 //
-// BOUNDARY DISCIPLINE (2a-Q1(a)): app-layer code in app/Sources/UI/ — pure
-// Foundation, no bridge types, no engine-implementation names. The
-// `<id>.resume` blob file name below RESTATES the engine's auto-persist
-// layout convention (LibTorrentEngine.resumeBlobFileName — engine-internal,
-// not referenceable from here); the `resume` selftest pins the engine side,
-// the tests here pin this side. If the engine ever renames its blobs, both
-// sites must move together.
+// BOUNDARY DISCIPLINE: app-layer code in app/Sources/UI/ — pure Foundation,
+// no bridge types, no engine-implementation names. The `<id>.resume` blob
+// file name below RESTATES the engine's auto-persist layout convention
+// (LibTorrentEngine.resumeBlobFileName — engine-internal, not referenceable
+// from here). If the engine ever renames its blobs, both sites must move
+// together.
 
 import Foundation
 
@@ -96,18 +63,16 @@ enum TorrentSource: Codable, Equatable {
 // MARK: - Record
 
 /// One persisted torrent: identity + re-add source + the state a restart
-/// must restore. Value type; `Equatable` so the round-trip tests can assert
-/// whole records.
+/// must restore.
 ///
-/// SCHEMA EVOLUTION (the `stopped` field, 2026-12-27 pause/stop fix): the
-/// Codable conformance is CUSTOM so a library.json written before the field
-/// existed still decodes — `stopped` defaults to `false` when the key is
-/// missing. Without this, adding a REQUIRED field would make every
-/// pre-existing library undecodable, and `load()`'s corruption rule would
-/// drop the user's ENTIRE list to the empty state (the file store is one
-/// JSON array, not per-key like PreferencesStore — there is no per-field
-/// degrade). Encoding always writes the field; only decoding tolerates its
-/// absence.
+/// SCHEMA EVOLUTION: the Codable conformance is CUSTOM so a library.json
+/// written before the `stopped` field existed still decodes — `stopped`
+/// defaults to `false` when the key is missing. Without this, adding a
+/// REQUIRED field would make every pre-existing library undecodable, and
+/// `load()`'s corruption rule would drop the user's ENTIRE list to the
+/// empty state (the file store is one JSON array, not per-key like
+/// PreferencesStore — there is no per-field degrade). Encoding always
+/// writes the field; only decoding tolerates its absence.
 struct TorrentLibraryRecord: Codable, Equatable {
     /// Engine-owned torrent id (lowercase-hex info-hash string).
     var id: TorrentID
@@ -128,14 +93,14 @@ struct TorrentLibraryRecord: Codable, Equatable {
     /// (there is no engine presence to manage) — the value at Stop time
     /// is kept as-is rather than invented.
     var autoManaged: Bool
-    /// App-level Stopped (2026-12-27 pause/stop fix): the torrent was
-    /// removed from the ENGINE's view (resume blob saved first, files stay
-    /// on disk) while the app keeps the record. A restart restores such a
-    /// torrent as a Stopped row WITHOUT re-adding it to the engine —
-    /// `restoreLibrary` branches on this flag. The existing
-    /// paused+autoManaged pair cannot express it (both describe in-engine
-    /// states), which is why the field exists. Decoding-defaults to
-    /// `false` for pre-feature libraries (see the type doc).
+    /// App-level Stopped: the torrent was removed from the ENGINE's view
+    /// (resume blob saved first, files stay on disk) while the app keeps
+    /// the record. A restart restores such a torrent as a Stopped row
+    /// WITHOUT re-adding it to the engine — `restoreLibrary` branches on
+    /// this flag. The existing paused+autoManaged pair cannot express it
+    /// (both describe in-engine states), which is why the field exists.
+    /// Decoding-defaults to `false` for pre-feature libraries (see the
+    /// type doc).
     var stopped: Bool
 
     init(id: TorrentID, source: TorrentSource, savePath: URL, name: String,
@@ -188,9 +153,8 @@ struct TorrentLibraryRecord: Codable, Equatable {
 ///
 /// A value type over an immutable directory: every load reads the file
 /// fresh, so a SECOND store instance over the same directory observes what
-/// the first wrote — the cross-instance durability check the persistence
-/// tests are required to use (decisions.md: the honest check is a
-/// cross-instance read, never an on-disk-plist timing race).
+/// the first wrote — the honest cross-instance durability check (never an
+/// on-disk-plist timing race).
 ///
 /// Threading: callers are @MainActor (the view model and the bootstrap);
 /// the file I/O is small and synchronous, and no locking machinery is built
@@ -211,7 +175,6 @@ struct TorrentLibraryStore {
 
     // MARK: Library file
 
-    /// The library file's URL.
     var libraryURL: URL {
         directory.appendingPathComponent(Self.libraryFileName)
     }

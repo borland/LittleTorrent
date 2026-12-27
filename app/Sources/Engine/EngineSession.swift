@@ -1,19 +1,16 @@
 // LittleTorrent — engine boundary: session-level value types.
 //
-// Piece 2b. Pure Swift only: no bridge/Obj-C imports, no engine-implementation
+// Pure Swift only: no bridge/Obj-C imports, no engine-implementation
 // concepts. Foundation is limited to portable types (Data, URL, Date).
-// The UI interacts with the engine exclusively through these types and the
-// protocols in EngineProtocols.swift — nothing here names an implementation.
 
 import Foundation
 
 // MARK: - Torrent identity
 
 /// Engine-owned torrent identity: the info-hash as a **lowercase-hex string**
-/// (e.g. `f6a86eee64d65f3f970f22f64e584dfbf3a76d84`, 40 characters for
-/// v1 torrents). Deliberately a plain string alias rather than an opaque
-/// handle — implementations must be able to hand these across the eventual
-/// bridge as annotated `NSString`s without wrapper types.
+/// (40 characters for v1 torrents). Deliberately a plain string alias rather
+/// than an opaque handle — implementations must be able to hand these across
+/// the bridge as annotated `NSString`s without wrapper types.
 typealias TorrentID = String
 
 // MARK: - Engine identity & capabilities
@@ -26,13 +23,11 @@ struct EngineInfo: Sendable, Hashable {
     var versionString: String
 }
 
-/// Feature flags the engine can honestly report at runtime. The UI should
-/// consult these rather than assuming a feature exists — capabilities may
-/// differ across engine implementations.
-///
-/// Note: crypto-backend identity is deliberately **not** part of this set.
-/// The UI only ever sees feature flags such as HTTPS-tracker support, never
-/// which cryptographic backend provides them.
+/// Feature flags the engine can honestly report at runtime — the UI should
+/// consult these rather than assuming (capabilities differ across engine
+/// implementations). Crypto-backend identity is deliberately NOT part of
+/// this set: the UI only ever sees feature flags, never which backend
+/// provides them.
 struct EngineCapabilities: OptionSet, Sendable, Hashable {
     let rawValue: Int
 
@@ -66,11 +61,11 @@ struct SessionSettings: Sendable {
     /// an ephemeral port.
     var listenPort: Int?
     /// Maximum number of torrents downloading simultaneously; `nil` =
-    /// UNLIMITED (the engine passes libtorrent's documented -1 sentinel
-    /// through — settings_pack.hpp @ 87b77c0:1403, "Setting the value to
-    /// -1 means unlimited"). Not "libtorrent's default": the app's own
-    /// documented default (3) flows through the preferences layer into
-    /// this field before start — see AppPreferences.queueLimits.
+    /// UNLIMITED — the engine passes libtorrent's documented -1 sentinel
+    /// through (settings_pack.hpp @ 87b77c0:1403, "Setting the value to -1
+    /// means unlimited"), NOT libtorrent's default. The app's own default
+    /// (3) arrives via the preferences layer (AppPreferences.queueLimits)
+    /// before start.
     var maxActiveDownloads: Int?
     /// Maximum number of torrents seeding simultaneously; `nil` =
     /// UNLIMITED (same -1 sentinel semantics as `maxActiveDownloads`).
@@ -106,48 +101,34 @@ struct SessionSettings: Sendable {
 
 // MARK: - Queue limits
 
-/// Session-scope queue-management limits: the upper bounds the engine's
-/// queue manager applies to how many auto-managed torrents of each kind may
-/// be active (downloading / seeding) at once.
+/// Session-scope queue-management limits: how many auto-managed torrents of
+/// each kind (downloading / seeding) may be active at once. Authorized
+/// boundary addition — the frozen surface only expressed these at
+/// construction, but the settings screen needs to change them live.
 ///
-/// 🔴 BOUNDARY ADDITION (authorized, 2026-12-27 "Queue management and
-/// limiting"): the second member-adding change to the frozen 2b surface
-/// after `Torrent.pieceAvailability()`. Justification: the frozen surface
-/// expresses the limits ONLY at construction (SessionSettings' three
-/// maxActive* fields) — there is no way to express "set the queue limits"
-/// on a running session, which the settings screen requires. The shape
-/// follows the house rules: portable Foundation value type (`Int?` members,
-/// nothing engine-specific), the same `nil` = unlimited convention the
-/// session speed limits already use (`setGlobalDownloadLimit(nil)`).
+/// UNLIMITED is `nil`, mapped to libtorrent's documented sentinel —
+/// settings_pack.hpp @ 87b77c0:1403, "Setting the value to -1 means
+/// unlimited" (session_impl.cpp @ 87b77c0:4225-4230 treats ANY negative as
+/// unlimited, mapping it to INT_MAX) — so "unlimited" here is the real
+/// semantics, not a clamped approximation.
 ///
-/// UNLIMITED REPRESENTATION: `nil`. The engine maps it to libtorrent's
-/// documented sentinel — settings_pack.hpp @ 87b77c0:1403, "Setting the
-/// value to -1 means unlimited" (and session_impl.cpp @ 87b77c0:4225-4230
-/// treats ANY negative value as unlimited, mapping it to INT_MAX) — so
-/// "unlimited" here is the engine's true semantics, not a clamped
-/// approximation.
-///
-/// SCOPE: the limits govern AUTO-MANAGED torrents only. A torrent the user
-/// hard-paused (auto-manage cleared) or stopped is outside the queue
-/// manager's lists entirely and never counts against these limits
-/// (torrent.cpp @ 87b77c0:8895 — the auto-managed lists admit only
+/// SCOPE: the limits govern AUTO-MANAGED torrents only. Hard-paused or
+/// stopped torrents sit outside the queue manager's lists entirely and never
+/// count (torrent.cpp @ 87b77c0:8895 — the lists admit only
 /// `is_auto_managed() && !has_error()` torrents); a QUEUED torrent (the
 /// queue manager's own graceful pause) stays a list member and keeps its
 /// slot-claim readiness.
 ///
-/// ADD-TIMING NOTE (verified against the vendored source): libtorrent's
-/// add-time early re-queue heuristic reads the RAW settings values
-/// (session_impl.cpp @ 87b77c0:5221-5238 — `settings().get_int`, NOT the
-/// negative-to-INT_MAX reader), so with BOTH limits unlimited (-1) its
-/// "something might change" test (:5234-5236) is false and the early
-/// trigger is SKIPPED; the 30 s `auto_manage_interval` tick
-/// (settings_pack.cpp @ 87b77c0:278) is the backstop, and `files_checked`
-/// (torrent.cpp @ 87b77c0:9293-9297 — the auto-managed block inside the
-/// function starting at :9275) forces a recalculation for every
-/// auto-managed torrent when its check completes. Behaviourally harmless
-/// for this app: the skip only occurs when both limits are unlimited — and
-/// then there is nothing for the queue manager to pause — while any finite
-/// limit (>= 1, the app's band) makes the early trigger fire on add.
+/// ADD-TIMING QUIRK: libtorrent's add-time early re-queue heuristic reads
+/// the RAW settings values (session_impl.cpp @ 87b77c0:5221-5238 —
+/// `settings().get_int`, not the negative-to-INT_MAX reader), so with BOTH
+/// limits unlimited (-1) the early trigger is skipped; the 30 s
+/// `auto_manage_interval` tick (settings_pack.cpp @ 87b77c0:278) is the
+/// backstop, and `files_checked` (torrent.cpp @ 87b77c0:9293-9297) forces
+/// a recalculation when each auto-managed torrent's check completes.
+/// Harmless in practice: the skip only happens when both limits are
+/// unlimited — and then there's nothing for the queue manager to pause —
+/// while any finite limit makes the early trigger fire on add.
 struct QueueLimits: Sendable, Equatable, Codable {
     /// Maximum simultaneously downloading torrents; `nil` = unlimited.
     var maxActiveDownloads: Int?

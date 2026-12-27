@@ -1,13 +1,12 @@
 // LittleTorrent — app layer: the default-handler registration behind the
-// settings-dialog button (default-handler requirement, 2026-12-26).
+// settings-dialog button.
 //
-// Boundary discipline (2a-Q1(a)): this lives in app/Sources/UI/ and must
-// never name a bridge type — only EngineLibtorrent/ touches the bridge.
-// It names only AppKit/UniformTypeIdentifiers platform APIs and the app's
-// own bundle.
+// Boundary discipline: this lives in app/Sources/UI/ and must never name a
+// bridge type — only EngineLibtorrent/ touches the bridge. It names only
+// AppKit/UniformTypeIdentifiers platform APIs and the app's own bundle.
 //
-// WHAT macOS ACTUALLY OFFERS (researched against the macOS 27.2 SDK,
-// 2026-12-26 — read this before "simplifying" the approach):
+// WHAT macOS ACTUALLY OFFERS (read this before "simplifying" the
+// approach):
 //  - Declaring CFBundleURLTypes / CFBundleDocumentTypes (project.yml)
 //    makes the app a LAUNCHSERVICES CANDIDATE for magnet: and .torrent.
 //    The system picks the default; there is no install-time "make me the
@@ -16,19 +15,18 @@
 //    entry has no documented rank key, so the magnet: default follows the
 //    user's choice (the sheet's guidance says exactly that).
 //  - The old C APIs (LSSetDefaultHandlerForURLScheme,
-//    LSSetDefaultRoleHandlerForContentType) are DEPRECATED in the SDK
-//    ("API_TO_BE_DEPRECATED") and their deprecation notes point at the
-//    macOS 12+ NSWorkspace replacements — those are the sanctioned,
-//    public, non-private route, and they are what this file uses.
-//  - The NSWorkspace setters are ASKS, NOT GUARANTEES: their SDK docs
-//    say "Some UTTypes require user consent before you can change their
-//    handlers. If a change requires user consent, the system will ask
-//    the user asynchronously before invoking the completion handler."
-//    So the honest contract is: ASK the system, then READ THE RESULT
-//    BACK and report what is actually true — never claim success the
-//    read-back does not confirm. That is exactly what `register()` does:
-//    set (both types) → read back (both) → classify each against this
-//    app's own bundle → the report the settings sheet renders.
+//    LSSetDefaultRoleHandlerForContentType) are DEPRECATED in the SDK,
+//    and their deprecation notes point at the macOS 12+ NSWorkspace
+//    replacements — those are the sanctioned, public, non-private route,
+//    and they are what this file uses.
+//  - The NSWorkspace setters are ASKS, NOT GUARANTEES: some UTTypes
+//    require user consent, and then the system asks the user
+//    asynchronously before invoking the completion handler. So the honest
+//    contract is: ASK the system, then READ THE RESULT BACK and report
+//    what is actually true — never claim success the read-back does not
+//    confirm. That is exactly what `register()` does: set (both types) →
+//    read back (both) → classify each against this app's own bundle →
+//    the report the settings sheet renders.
 //  - The read-back APIs are public: `urlForApplication(toOpen:)`
 //    (URL-scheme overload for magnet:, UTType overload for the .torrent
 //    content type).
@@ -36,13 +34,9 @@
 // The .torrent side keys on the app's OWN exported UTI
 // (com.littorrent.torrent, declared in project.yml's
 // UTExportedTypeDeclarations): macOS has no system-declared UTI for
-// .torrent on this host (verified: Spotlight resolves the extension to
-// a per-file dynamic uti, and no candidate app exists), so an
-// app-exported type is the only stable identifier to set and read back.
-// The identifier is pinned against the built bundle's plist by
-// testHostAppBundleDeclaresMagnetSchemeAndTorrentDocumentType — a
-// project.yml rename without a code rename fails the test, not the
-// user's default-handler state.
+// .torrent on this host (Spotlight resolves the extension to a per-file
+// dynamic uti, and no candidate app exists), so an app-exported type is
+// the only stable identifier to set and read back.
 
 import AppKit
 import Foundation
@@ -95,8 +89,7 @@ struct DefaultHandlerReport: Identifiable {
 enum DefaultHandlerRegistration {
 
     /// The app's exported .torrent UTI — MUST match project.yml's
-    /// UTExportedTypeDeclarations / CFBundleDocumentTypes entry (pinned
-    /// by testHostAppBundleDeclaresMagnetSchemeAndTorrentDocumentType).
+    /// UTExportedTypeDeclarations / CFBundleDocumentTypes entry.
     /// `nonisolated`: a Sendable constant the synchronous unit tests read
     /// from nonisolated test bodies — no actor state involved.
     nonisolated static let torrentContentTypeIdentifier = "com.littorrent.torrent"
@@ -147,7 +140,7 @@ enum DefaultHandlerRegistration {
                                   setError: await torrentSet, appURL: appURL))
     }
 
-    // MARK: Pure classification (the unit-tested half)
+    // MARK: Pure classification
 
     /// Classifies a read-back handler URL against this app: the SAME
     /// bundle (path-compared — two URL objects for one bundle need not
@@ -195,11 +188,11 @@ enum DefaultHandlerRegistration {
 
     /// The .torrent content-type ask — same bridging. The UTType is
     /// constructed from the app's own exported identifier: `UTType(_:identifier:)`
-    /// fails ONLY on a syntactically INVALID identifier (the constant-rename
-    /// scenario the unit tests pin) — never on an unregistered one — and
-    /// that guard reports the failure honestly rather than guessing at
-    /// another type. A valid-but-unregistered identifier reaches the setter
-    /// and the read-back reports the truth (the SDK's error, or `.noHandler`).
+    /// fails ONLY on a syntactically INVALID identifier — never on an
+    /// unregistered one — and that guard reports the failure honestly
+    /// rather than guessing at another type. A valid-but-unregistered
+    /// identifier reaches the setter and the read-back reports the truth
+    /// (the SDK's error, or `.noHandler`).
     private static func setTorrentDefault(_ appURL: URL) async -> Error? {
         guard let type = UTType(torrentContentTypeIdentifier) else {
             return NSError(
@@ -214,8 +207,7 @@ enum DefaultHandlerRegistration {
             // Swift import name note: the SDK's
             // `setDefaultApplicationAtURL:toOpenContentType:completionHandler:`
             // imports as `setDefaultApplication(at:toOpen:completionHandler:)`
-            // (verified against the macOS 27.2 SDK by compiling the call —
-            // the label is `toOpen:`, NOT `toOpenContentType:`).
+            // — the label is `toOpen:`, NOT `toOpenContentType:`.
             NSWorkspace.shared.setDefaultApplication(
                 at: appURL, toOpen: type
             ) { error in

@@ -1,6 +1,6 @@
 // LittleTorrent — engine boundary: torrent state & status snapshot.
 //
-// Piece 2b. Pure Swift only: no bridge/Obj-C imports, no engine-implementation
+// Pure Swift only: no bridge/Obj-C imports, no engine-implementation
 // concepts. Foundation is limited to portable types (Data, URL, Date).
 
 import Foundation
@@ -9,19 +9,18 @@ import Foundation
 
 /// High-level lifecycle state of a torrent, in UI terms.
 ///
-/// Progress is deliberately **not** part of this enum — it lives in
-/// `TorrentStatus.progress` and is polled via status, not evented.
+/// Progress deliberately lives in `TorrentStatus.progress`, not here —
+/// polled, not evented.
 ///
-/// `.stopped` is the ONE case the engine never reports (the 2026-12-27
-/// pause/stop-semantics fix, user-authorized against this enum's freeze):
-/// libtorrent has no stopped state — its states are flag-derived
-/// (paused/queued read through `torrent_status.paused` +
-/// `is_auto_managed`, the ABI-2 `state_t` set has no stopped member), so
-/// Stopped is an APP-level fact: the app knows about a partially-
-/// completed torrent that has been REMOVED FROM THE ENGINE'S VIEW (the
-/// resume blob is saved first, files stay on disk). A row in `.stopped`
-/// has no engine handle — its state comes from the app's own records,
-/// not from status polling (TorrentListViewModel owns that derivation).
+/// `.stopped` is the one case the engine never reports (user-authorized
+/// addition against this enum's freeze): libtorrent has no stopped state —
+/// its states are flag-derived (paused/queued read through
+/// `torrent_status.paused` + `is_auto_managed`; the ABI-2 `state_t` set has
+/// no stopped member), so Stopped is an APP-level fact: the app knows about
+/// a partially-completed torrent that has been REMOVED FROM THE ENGINE'S
+/// VIEW (resume blob saved first, files stay on disk). A `.stopped` row has
+/// no engine handle — its state comes from the app's own records, not
+/// status polling (TorrentListViewModel owns that derivation).
 enum TorrentState: Sendable, Hashable {
     /// User-paused; no network activity. The app's Pause action lands
     /// here and STAYS here until the user acts (the torrent is out of
@@ -52,10 +51,7 @@ enum TorrentState: Sendable, Hashable {
     /// Moving files to a new save path.
     case moving
 
-    /// Whether the torrent is in any state that touches the network or disk
-    /// (i.e. neither held nor removed). `.stopped` is NOT active — a
-    /// removed torrent does no work at all — and neither are `.paused`
-    /// (held) or `.queued` (waiting for a slot).
+    /// Whether the torrent is in any state that touches the network or disk.
     var isActive: Bool {
         switch self {
         case .paused, .queued, .stopped:

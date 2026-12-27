@@ -1,6 +1,6 @@
 import Foundation
 
-// Headless selftest harness (piece 2c).
+// Headless selftest harness.
 //
 // When the environment variable LT_SELFTEST=<scenario> is set, LittleTorrentApp's
 // init calls SelfTest.run(scenario:) instead of entering the GUI. Each scenario
@@ -9,40 +9,19 @@ import Foundation
 //
 // scripts/run-selftest.sh drives this and additionally requires a positive
 // "SELFTEST[<scenario>]: PASS" line in the output, so a scenario that silently
-// no-ops cannot pass. Later pieces add scenarios to `registry` below without
-// touching the launch code.
+// no-ops cannot pass.
 //
-// 2026-12-26 selftest trim (improvements.md: "move anything that can be done
-// in fast XCtests over there ... only keep a small number of happy-path
-// tests"): the registry went from 16 scenarios to the 6 below. The ten
-// eliminated scenarios' checks went to one of three destinations:
-//  1. pure app-layer logic, now pinned by XCTest (app/Tests/: the view
-//     model incl. the new event-wake-up + polling-timer tests, the
-//     scripting executor + AE codec + record mapping, the library store,
-//     the composition root's directory resolution + settings
-//     construction — AppEnvironmentTests);
-//  2. a real-engine fact a retained scenario still proves (the status
-//     snapshot facts, the per-add save-path echo AND the deleteFiles:false
-//     keep-files leg folded into `addremove`; the on-disk delete semantics
-//     and the added file's displayName inside `scriptingeA`; the real
-//     remove inside `addremove`/`scriptingeA`; the AE bootstrap +
-//     start/stop inside `scriptingeA`; the quit-path persistence inside
-//     `library`);
-//  3. a DEAD bridge surface, dropped with its scenario instead of
-//     migrated — grep-verified at trim time to have NO UI/Scripting
-//     caller or type usage (positive controls: status/pause/resume/
-//     setAutoManage/saveResumeData/add/remove/torrents/torrent DO have
-//     app-layer callers): peers()/trackers() (the `peers` scenario),
-//     files() (the `files` scenario's file-count leg — filePriorities()/
-//     setFileSelection()/pieceStatus() stay exercised by `resume`'s
-//     seeding + blob-consumption legs), and the speed-limit /
-//     queue-position surface (the `limits` scenario; see the
-//     SelfTestEngine.swift header note).
-// What remains here is exactly what NEEDS the real app process / real
-// libtorrent / real AE dispatch:
-//  - session:    bridge statics (version, capabilities) + real start/stop;
+// The registry once held 16 scenarios; the pure-logic ones moved to XCTest
+// (app/Tests/), the real-engine facts they proved were folded into the
+// scenarios below, and a few bridge surfaces with no app caller were dropped
+// with their scenarios (peers()/trackers(), files()' file-count leg, the
+// per-torrent speed-limit / queue-position surface). What remains is exactly
+// what NEEDS the real app process / real libtorrent / real AE dispatch:
+//  - session:    bridge statics (version, capabilities) + real start/stop +
+//                queue-limits construction/live/enforcement/promotion;
 //  - addremove:  real magnet/file add + status-snapshot facts + the
-//                deleteFiles:false keep-files leg + real remove;
+//                deleteFiles:false keep-files leg + real remove + the
+//                ".part" naming legs;
 //  - alerts:     the real alert loop delivering events on the main actor;
 //  - resume:     fastresume blobs, blob consumption, session-state writes;
 //  - scriptingeA: the AE surface end to end (bootstrap, list/stop/start/
@@ -50,8 +29,7 @@ import Foundation
 //  - library:    quit/restart persistence across a real engine rebuild.
 //
 // PASS lines print the asserted values, not just "ok" — a semantically wrong
-// value should be visible in the output (see step 2 executor risks in
-// breakdown-2.md).
+// value should be visible in the output.
 
 enum SelfTest {
 
@@ -88,18 +66,17 @@ enum SelfTest {
     // register its name in the registry table above. This file holds the
     // harness only: entry point, registry, and shared helpers.
     //
-    // Before adding a scenario, ask whether it is unit-expressible: the
-    // 2026-12-26 trim moved the pure-logic scenarios to app/Tests/ (FakeEngine
-    // doubles) because slow selftest iteration slows everything else down.
-    // A scenario earns its place here only by needing the real app process,
-    // the real libtorrent, or the real AE dispatch.
+    // Before adding a scenario, ask whether it is unit-expressible:
+    // pure-logic scenarios live in app/Tests/ (FakeEngine doubles) because
+    // slow selftest iteration slows everything else down. A scenario earns
+    // its place here only by needing the real app process, the real
+    // libtorrent, or the real AE dispatch.
 
     // MARK: - Shared scenario helpers
 
     /// Renders an optional Bool for a PASS line. Deliberately does NOT use
     /// `String.init(Bool)` / `.map(String.init)`: that overload resolution
-    /// times out the type-checker when written inside an interpolation
-    /// (observed in piece 3c's first build).
+    /// times out the type-checker when written inside an interpolation.
     static func boolText(_ value: Bool?) -> String {
         value.map { $0 ? "true" : "false" } ?? "nil"
     }
@@ -129,8 +106,7 @@ enum SelfTest {
 
     /// One-line listing of a directory (files with sizes, subdirectories
     /// one level deep) — printed evidence for the `scriptingeA` delete-files
-    /// check (piece 3d's pattern), so the on-disk shape is visible in the
-    /// output rather than assumed.
+    /// check, so the on-disk shape is visible in the output rather than assumed.
     static func saveDirListing(_ dir: URL) -> String {
         let fm = FileManager.default
         let entries = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
@@ -158,10 +134,8 @@ enum SelfTest {
     /// Normalizes a save path for comparison: resolves symlinks (TMPDIR sits
     /// under /var, itself a symlink to /private/var — libtorrent may echo
     /// either form) and strips any trailing separator. BOTH sides of every
-    /// save-path assertion go through this, so the comparison is honest
-    /// without depending on libtorrent's path-echo quirks. Shared by the
-    /// `addremove` save-path-echo assertion and the `library` persist check
-    /// (piece 5b's `savepath` scenario origin).
+    /// save-path assertion go through this, so the comparison doesn't depend
+    /// on libtorrent's path-echo quirks.
     static func normalizedSavePath(_ url: URL) -> String {
         var path = url.resolvingSymlinksInPath().standardizedFileURL.path
         while path.count > 1, path.hasSuffix("/") {
@@ -171,8 +145,7 @@ enum SelfTest {
     }
 
     /// Prints a state by name so a PASS line shows the transition rather than
-    /// just "ok". Exhaustive over the frozen `TorrentState` plus a `default:`
-    /// for version drift.
+    /// just "ok".
     static func stateName(_ state: TorrentState) -> String {
         switch state {
         case .paused: return "paused"
@@ -193,7 +166,7 @@ enum SelfTest {
     /// main dispatch queue — and therefore `@MainActor` work such as engine
     /// event delivery — keeps running.
     ///
-    /// This is why piece 2f's `alerts` scenario cannot reuse the
+    /// This is why the `alerts` scenario cannot reuse the
     /// `DispatchSemaphore.wait()` pattern the other scenarios use: a semaphore
     /// parks the main thread, which makes main-actor delivery impossible, so
     /// the scenario could never observe an event and would fail for the wrong
@@ -217,9 +190,9 @@ enum SelfTest {
     ///
     /// Lock-guarded so the value can be polled safely across threads. The
     /// `session`/`addremove`/`resume` scenarios read it after a semaphore's
-    /// happens-before edge; piece 2f's `alerts` scenario polls it from the main
-    /// thread while the driving Task writes it from the cooperative pool, where
-    /// there is no such edge.
+    /// happens-before edge; `alerts` polls it from the main thread while the
+    /// driving Task writes it from the cooperative pool, where there is no
+    /// such edge.
     final class SyncFlag: @unchecked Sendable {
         private let lock = NSLock()
         private var stored = false
@@ -238,8 +211,6 @@ enum SelfTest {
         }
     }
 
-    /// Human-readable rendering of capability flags for PASS-line details —
-    /// the asserted values, not just "ok" (step 2 pass/fail discipline).
     static func capabilityDetail(_ caps: EngineCapabilities) -> String {
         "dht=\(caps.contains(.dht)) "
             + "peerEncryptionMSEPE=\(caps.contains(.peerEncryptionMSEPE)) "
@@ -249,8 +220,8 @@ enum SelfTest {
     // MARK: - Reporting
 
     /// Prints one "SELFTEST[<scenario>]: PASS|FAIL <check> <detail>" line and
-    /// flushes stdout (the process exits immediately afterwards; explicit flush
-    /// removes any doubt about buffered output when stdout is a pipe).
+    /// flushes stdout — the process exits right after, and a pipe would
+    /// otherwise buffer the output.
     static func report(_ scenario: String, _ check: String, passed: Bool, detail: String) {
         let suffix = detail.isEmpty ? "" : " \(detail)"
         print("SELFTEST[\(scenario)]: \(passed ? "PASS" : "FAIL") \(check)\(suffix)")

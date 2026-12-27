@@ -1,27 +1,18 @@
 import XCTest
 @testable import LittleTorrent
 
-// ".part" partial-file naming (Enhancement, 2026-12-27) — the pure-logic
-// half pinned here; the real-engine half (the rename primitive actually
-// moving files, the completion rename-back actually firing, resume data
-// actually carrying the renames) lives in the `addremove` and `resume`
-// selftest legs, because only those run the real libtorrent.
+// ".part" partial-file naming — the pure-logic half. The real-engine half
+// (the rename primitive actually moving files, the completion rename-back
+// firing, resume data carrying the renames) lives in the `addremove` and
+// `resume` selftest legs, because only those run real libtorrent.
 //
-// What is pinned:
-//  - the NAMING RULE: ".part" appended AFTER the extension, directories kept
-//    (file.mkv -> file.mkv.part; dir/notes.txt -> dir/notes.txt.part);
-//  - the COMPLETION PREDICATE: state_t {finished=4, seeding=5} only — every
-//    other state (including checking_resume_data=7 and downloading=3) is
-//    incomplete;
-//  - the PLAN's four rules and its IDEMPOTENCE: feeding plan() the state its
-//    own output produced is a no-op (an already-renamed name is NOT renamed
-//    again — the plan comes back empty, which is the documented "no-op"
-//    answer, not an error);
-//  - the NATIVE-PART guard: a torrent file whose canonical name already ends
-//    in ".part" is never suffixed and never stripped (the strip is keyed on
-//    the expected ".part" name this rule created, so a complete file
-//    legitimately named "x.part" is left alone);
-//  - the mismatched-inputs guard (defensive empty plan).
+// Pinned: the NAMING RULE (".part" appended AFTER the extension, directory
+// components kept); the COMPLETION PREDICATE (state_t {finished=4,
+// seeding=5} only); IDEMPOTENCE (feeding plan() the state its own output
+// produced is a no-op — an already-renamed name is not renamed again); the
+// NATIVE-PART guard (a torrent file canonically named "x.part" is never
+// suffixed and never stripped — the strip keys on the expected name this
+// rule created); and the mismatched-inputs guard (defensive empty plan).
 
 final class PartFileNamingTests: XCTestCase {
 
@@ -48,8 +39,8 @@ final class PartFileNamingTests: XCTestCase {
     // MARK: - Completion predicate
 
     func testIsCompleteOnlyForFinishedAndSeeding() {
-        // state_t finished = 4, seeding = 5 (the ABI-2 set the bridge's
-        // stateRaw carries).
+        // state_t finished = 4, seeding = 5 — the ABI-2 set the bridge's
+        // stateRaw carries.
         XCTAssertTrue(PartFileNaming.isComplete(stateRaw: 4))
         XCTAssertTrue(PartFileNaming.isComplete(stateRaw: 5))
         // checking_files=1, downloading_metadata=2, downloading=3,
@@ -74,9 +65,6 @@ final class PartFileNamingTests: XCTestCase {
     }
 
     func testPlanIsIdempotentOnceSuffixApplied() {
-        // The documented idempotence: the state the plan's own output produces
-        // plans NOTHING (renaming an already-renamed name is a no-op, not an
-        // error — the plan is simply empty).
         let first = PartFileNaming.plan(
             originalNames: ["movie.mkv"],
             currentNames: ["movie.mkv"],
@@ -101,14 +89,13 @@ final class PartFileNamingTests: XCTestCase {
     }
 
     func testPlanStripsIsIdempotentAndPartialStripsNothing() {
-        // Already back at the canonical name + complete: no-op.
         XCTAssertTrue(PartFileNaming.plan(
             originalNames: ["movie.mkv"],
             currentNames: ["movie.mkv"],
             complete: true).isEmpty)
-        // Incomplete + already stripped (a foreign state, e.g. the user
-        // renamed it back): re-planned to the ".part" name — the apply rule
-        // keys on current != expected, never on "has a suffix".
+        // Incomplete + already stripped (e.g. the user renamed it back):
+        // re-planned to the ".part" name — the apply rule keys on
+        // current != expected, never on "has a suffix".
         let plan = PartFileNaming.plan(
             originalNames: ["movie.mkv"],
             currentNames: ["movie.mkv"],
@@ -120,9 +107,7 @@ final class PartFileNamingTests: XCTestCase {
 
     func testPlanNeverTouchesNativelyPartialFiles() {
         // A torrent file canonically named "x.part" is natively partial:
-        // incomplete -> NOT suffixed again (no "x.part.part"),
-        // complete -> NOT stripped (its canonical name legitimately ends in
-        // ".part"; stripping is keyed on the expected name THIS rule created).
+        // no double suffix while incomplete, no strip at completion.
         XCTAssertTrue(PartFileNaming.plan(
             originalNames: ["x.part"],
             currentNames: ["x.part"],
@@ -134,17 +119,16 @@ final class PartFileNamingTests: XCTestCase {
     }
 
     func testPlanForeignNameIsReplannedToExpectedNotLeftAlone() {
-        // A file whose current name is neither canonical nor expected (a
-        // rename from outside this rule): the apply rule re-plans it to the
-        // expected ".part" name. libtorrent refuses the rename when the
-        // target exists (storage_utils.cpp file_exists guard), so this is the
-        // honest attempt-and-report behavior, documented in the plan's rules.
+        // Renamed from outside this rule: re-planned to the expected
+        // ".part" name. libtorrent refuses renames onto existing targets
+        // (storage_utils.cpp file_exists guard), so this is the honest
+        // attempt-and-report behavior.
         let plan = PartFileNaming.plan(
             originalNames: ["movie.mkv"],
             currentNames: ["user-renamed.mkv"],
             complete: false)
         XCTAssertEqual(plan.map { $0.newName }, ["movie.mkv.part"])
-        // ...and at completion a FOREIGN name is never stripped (strip keys
+        // ...and at completion a foreign name is never stripped (strip keys
         // on current == expected only).
         XCTAssertTrue(PartFileNaming.plan(
             originalNames: ["movie.mkv"],

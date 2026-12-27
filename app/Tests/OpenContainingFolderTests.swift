@@ -2,22 +2,17 @@ import AppKit
 import XCTest
 @testable import LittleTorrent
 
-// "Open Containing Folder" (enhancement, 2026-12-27) pinned
-// non-vacuously: the pure enablement derivation (any-revealable-target —
-// OpenContainingFolder.swift's decision 1), the revealable-row filter, the
-// three-branch folder resolution (decision 2's ordered disk check: the
-// libtorrent multi-file subfolder wins when it exists; the save path is
-// the single-file fallback; nil when neither is on disk — decision 3), and
-// the toolbar SF Symbol (decision 4 — the StatusPill house pattern: the
-// name is PINNED verbatim and PROBED at runtime against AppKit, so a
-// rename drift or a missing symbol fails here, not as an empty box on
-// screen).
+// "Open Containing Folder", pinned non-vacuously: the pure enablement
+// derivation (any-revealable-target), the revealable-row filter, the
+// three-branch folder resolution (the libtorrent multi-file subfolder
+// wins when it exists; the save path is the single-file fallback; nil
+// when neither is on disk), and the toolbar SF Symbol (pinned verbatim
+// AND probed at runtime against AppKit, StatusPill-style — a rename drift
+// or a missing symbol fails here, not as an empty box on screen).
 //
-// The disk check is driven through the injected `fileExists` seam (the
-// GuiSaveFolderRule D6 discipline): no test touches the real filesystem,
-// so no test can race with it — and the stub RECORDS the queried paths
-// where the branch order is the assertion (the subfolder-before-save-path
-// order test fails under a swapped-order mutation by name).
+// The disk check goes through the injected `fileExists` seam — no test
+// touches the real filesystem — and the stub RECORDS the queried paths
+// where the branch order is the assertion.
 
 final class OpenContainingFolderTests: XCTestCase {
 
@@ -32,14 +27,11 @@ final class OpenContainingFolderTests: XCTestCase {
                    savePath: savePath)
     }
 
-    // MARK: Enablement (decision 1)
+    // MARK: Enablement
 
     func testEnablementIsAnyRevealableTarget() {
-        // The rule BOTH entry points bind: enabled when at least one row
-        // has a known save path. Empty selection -> disabled (nothing to
-        // address); all-nil -> disabled (the nil case cannot be opened);
-        // one known path among nils -> ENABLED (any-target, the house bulk
-        // rule — NOT Properties' exactly-one).
+        // Any-target — the house bulk rule, NOT Properties' exactly-one:
+        // one known path among nils enables.
         XCTAssertFalse(OpenContainingFolder.isEnabled([]))
         XCTAssertFalse(OpenContainingFolder.isEnabled(
             [makeRow(name: "a", savePath: nil),
@@ -48,8 +40,6 @@ final class OpenContainingFolderTests: XCTestCase {
             [makeRow(name: "a"), makeRow(name: "b")]))
         XCTAssertTrue(OpenContainingFolder.isEnabled(
             [makeRow(name: "a", savePath: nil), makeRow(name: "b")]))
-        // The single-target case (the requirement's literal wording) is a
-        // subset of the rule — a one-row selection with a path enables.
         XCTAssertTrue(OpenContainingFolder.isEnabled([makeRow(name: "a")]))
     }
 
@@ -60,17 +50,15 @@ final class OpenContainingFolderTests: XCTestCase {
         let missing = makeRow(id: "bbb", name: "b", savePath: nil)
         let c = makeRow(id: "ccc", name: "c")
         let result = OpenContainingFolder.revealable([a, missing, c])
-        // Order preserved (the bulk action's deterministic per-torrent
-        // effect), nil-savePath rows dropped.
         XCTAssertEqual(result.map(\.id), ["aaa", "ccc"])
-        // The enablement derivation and the filter agree by construction —
-        // a divergence here would let the menu enable an action whose
-        // addressed list is empty.
+        // The enablement derivation and the filter must agree — a
+        // divergence would let the menu enable an action whose addressed
+        // list is empty.
         XCTAssertEqual(OpenContainingFolder.isEnabled([a, missing, c]),
                        !result.isEmpty)
     }
 
-    // MARK: Folder resolution (decisions 2 & 3)
+    // MARK: Folder resolution
 
     func testFolderURLPrefersExistingSubfolder() {
         // The libtorrent multi-file convention: save_path/<name>/ exists
@@ -84,9 +72,9 @@ final class OpenContainingFolderTests: XCTestCase {
     }
 
     func testFolderURLChecksSubfolderBeforeSavePath() {
-        // The ORDER is the assertion: with BOTH on disk, the subfolder
-        // wins (a swapped-order mutation — save path first — fails here).
-        // The stub records the query order as a second, explicit proof.
+        // The ORDER is the assertion: with BOTH on disk the subfolder wins
+        // — a swapped-order mutation fails here. The stub records the query
+        // order as a second, explicit proof.
         let subfolder = base.appendingPathComponent("ubuntu-24.1")
         var queried: [URL] = []
         let url = OpenContainingFolder.folderURL(
@@ -101,8 +89,8 @@ final class OpenContainingFolderTests: XCTestCase {
     }
 
     func testFolderURLFallsBackToSavePathForSingleFile() {
-        // No subfolder on disk (the single-file case — libtorrent places
-        // the file directly in save_path): the save path itself opens.
+        // The single-file case: libtorrent places the file directly in
+        // save_path, so the save path itself opens.
         let url = OpenContainingFolder.folderURL(
             for: makeRow(name: "readme.txt"),
             fileExists: { $0 == self.base })
@@ -110,8 +98,8 @@ final class OpenContainingFolderTests: XCTestCase {
     }
 
     func testFolderURLIsNilWhenNeitherExists() {
-        // Decision 3 (honesty): removed/moved on disk -> nil, the caller's
-        // signal to report, never to claim success.
+        // Removed/moved on disk -> nil: the caller's signal to report,
+        // never to claim success.
         let url = OpenContainingFolder.folderURL(
             for: makeRow(name: "gone"),
             fileExists: { _ in false })
@@ -119,9 +107,8 @@ final class OpenContainingFolderTests: XCTestCase {
     }
 
     func testFolderURLIsNilWithoutSavePath() {
-        // The nil-savePath row (decision 1's nil case) resolves to nothing
-        // — even with a universally-true existence stub, there is no path
-        // to check.
+        // No save path to check — even a universally-true existence stub
+        // yields nothing.
         let url = OpenContainingFolder.folderURL(
             for: makeRow(name: "a", savePath: nil),
             fileExists: { _ in true })
@@ -129,9 +116,8 @@ final class OpenContainingFolderTests: XCTestCase {
     }
 
     func testFolderURLSkipsSubfolderWhenNameEmpty() {
-        // Metadata not fetched (name ""): there is no subfolder NAME to
-        // look for — the subfolder is never queried (the stub records the
-        // queries), and the save-path fallback decides.
+        // Metadata not fetched (name ""): there's no subfolder NAME to look
+        // for, so the subfolder is never queried.
         var queried: [URL] = []
         let url = OpenContainingFolder.folderURL(
             for: makeRow(name: ""),
@@ -144,19 +130,17 @@ final class OpenContainingFolderTests: XCTestCase {
                        "an empty name must not query a subfolder path")
     }
 
-    // MARK: Toolbar symbol (decision 4)
+    // MARK: Toolbar symbol
 
     func testToolbarSymbolNamePinned() {
-        // The name is pinned verbatim: a silent rename would otherwise
-        // still "resolve" (a different valid symbol) while the toolbar's
-        // meaning drifted.
+        // Pinned verbatim: a silent rename would still "resolve" (a
+        // different valid symbol) while the toolbar's meaning drifted.
         XCTAssertEqual(OpenContainingFolder.toolbarSymbolName, "folder")
     }
 
     func testToolbarSymbolResolvesAtRuntime() {
-        // The StatusPill house pattern: availability is a fact worth
-        // pinning, not an assumption — a missing SF Symbol renders as an
-        // empty box.
+        // A missing SF Symbol renders as an empty box — availability is a
+        // fact worth pinning.
         XCTAssertNotNil(
             NSImage(systemSymbolName: OpenContainingFolder.toolbarSymbolName,
                     accessibilityDescription: nil),

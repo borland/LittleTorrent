@@ -1,30 +1,18 @@
 // LittleTorrent — app layer: library-wide footer aggregates + empty-list
-// classification (Minor Aesthetics, improvements.md 2026-12-27: the status
-// bar/footer requirement and the "Blank Canvas" fix).
+// classification.
 //
-// Boundary discipline (2a-Q1(a)): app/Sources/UI/ — pure Foundation only;
-// no bridge, no engine, no views. The display strings reuse the house
-// `RowPresentation` formatters (the footer's speeds are NOT a second speed
-// formatter).
+// Boundary discipline: app/Sources/UI/ — pure Foundation only; no bridge,
+// no engine, no views. The display strings reuse the house `RowPresentation`
+// formatters (the footer's speeds are NOT a second speed formatter).
 //
-// 🔴 THE GLOBAL-STATE SEAM (the user's explicit tweak, recorded verbatim):
-// "this status bar should always show the global state, irrespective of any
-// filters applied to the table."
+// 🔴 THE GLOBAL-STATE SEAM: the status bar must always show the GLOBAL
+// state, irrespective of any filters applied to the table.
 // `LibraryAggregates.totals(for:)` takes the FULL row list, and the view
 // model's `globalTotals` (TorrentListViewModel.swift) feeds it from `rows`
-// — NEVER from `visibleRows`. The filter/sort pipeline derives
-// `visibleRows` only; `rows` is the untouched library (resolution 7's same
-// invariant, for a different consumer). `LibraryTotalsTests` pins the
-// filter-independence at the view-model seam: rewiring `globalTotals` to
-// `visibleRows` fails `testGlobalTotalsIgnoreNameAndStatusFilters` by
-// name.
-//
-// TWO production consumers ride the seam (2026-12-27): the status-bar
-// footer (this file's readouts) and the DOCK-badge overlay (DockBadge.swift
-// — `DockBadgeController.refresh()` reads `globalTotals`; the dock speeds
-// are global for the same reason the footer's are: a filter hiding every
-// torrent must not hide the transfers). No parallel totals computation
-// exists for either consumer.
+// — NEVER from `visibleRows`. Two production consumers ride the seam: the
+// status-bar footer and the DOCK-badge overlay (DockBadge.swift — a filter
+// hiding every torrent must not hide the transfers). No parallel totals
+// computation exists for either consumer.
 
 import Foundation
 
@@ -43,21 +31,18 @@ struct LibraryTotals: Equatable {
     /// Number of rows whose state is ACTIVE — the established predicate
     /// `TorrentState.isActive` (Engine/TorrentStatus.swift): checking,
     /// checkingResumeData, fetchingMetadata, downloading, seeding,
-    /// allocating, moving count; paused, queued, and stopped (added by
-    /// the 2026-12-27 pause/stop fix — a stopped torrent has no engine
-    /// presence and does no work) do NOT; a nil state (no refresh has
-    /// observed one yet — 3b) does NOT (no fact, no count — the same
-    /// "unknown is not a guess" discipline as the status filter's F4
-    /// rule). This is the SAME notion the toolbar's "Active" status
+    /// allocating, moving count; paused, queued, and stopped (a stopped
+    /// torrent has no engine presence and does no work) do NOT; a nil
+    /// state (no refresh has observed one yet) does NOT (no fact, no
+    /// count — the same "unknown is not a guess" discipline as the status
+    /// filter). This is the SAME notion the toolbar's "Active" status
     /// filter rides on (`TorrentStatusFilter.active`), so the footer's
     /// number and the filter's meaning cannot drift.
     var activeCount: Int
 
     /// The footer's download-speed readout ("↓ 1.5 MB/s") — the house
-    /// `RowPresentation.speedText` formatter (binary units, honest zeros,
-    /// clamped negatives) behind the down-arrow glyph. The glyph lives in
-    /// the presentation string, not the formatter — same split as
-    /// `TorrentRow.downSpeedText`.
+    /// `RowPresentation.speedText` formatter behind the down-arrow glyph.
+    /// The glyph lives in the presentation string, not the formatter.
     var downSpeedText: String {
         "↓ " + RowPresentation.speedText(totalDownloadRate)
     }
@@ -78,16 +63,13 @@ struct LibraryTotals: Equatable {
 /// without a window or an engine.
 enum LibraryAggregates {
     /// Totals over `rows` — the FULL library. Pass `visibleRows` and the
-    /// footer would lie about the global state (the user's tweak exists
-    /// precisely to forbid that); the view model's `globalTotals` seam is
-    /// the only production caller and reads `rows`.
+    /// footer would lie about the global state; the view model's
+    /// `globalTotals` seam is the only production caller and reads `rows`.
     ///
     /// Sums are plain `+` over the raw facts: engine rates are never
-    /// negative in practice (the frozen TorrentStatus docs), and
-    /// `RowPresentation.speedText` clamps at display anyway — the
-    /// aggregation does not fabricate corrections the engine did not
-    /// report (the same honesty rule as `peerText`'s inconsistent-input
-    /// case).
+    /// negative in practice, and `RowPresentation.speedText` clamps at
+    /// display anyway — the aggregation does not fabricate corrections
+    /// the engine did not report.
     static func totals(for rows: [TorrentRow]) -> LibraryTotals {
         LibraryTotals(
             totalDownloadRate: rows.reduce(0) { $0 + $1.downloadRate },
@@ -98,9 +80,9 @@ enum LibraryAggregates {
 
 // MARK: - Empty-list classification
 
-/// Which "Blank Canvas" fix (Minor Aesthetics) the empty list area shows —
-/// the two honest cases kept DISTINCT (conflating them would tell a user
-/// with torrents that they have none):
+/// Which empty-state chrome the empty list area shows — the two honest
+/// cases kept DISTINCT (conflating them would tell a user with torrents
+/// that they have none):
 ///  - `.libraryEmpty`   — the library itself is EMPTY (nothing added yet):
 ///                        the onboarding case; the view offers the add
 ///                        action.

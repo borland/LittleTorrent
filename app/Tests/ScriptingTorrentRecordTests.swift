@@ -1,11 +1,9 @@
 import XCTest
 @testable import LittleTorrent
 
-// XCTest migration task, 2026-12-24: the ScriptingTorrentRecord mapping
-// (`init(row:)`) is PURE logic — the single point where a view-model row's
-// derived presentation fields become the scripting list record (B2: the AE
-// output must match what the UI shows, so AE output cannot drift from the
-// UI). No engine involved; asserted against hand-built rows.
+// The row -> scripting record mapping is pure logic — the single point
+// where a view-model row's derived presentation fields become the AE list
+// record, so the AE output can never drift from what the UI shows.
 
 final class ScriptingTorrentRecordTests: XCTestCase {
 
@@ -18,17 +16,14 @@ final class ScriptingTorrentRecordTests: XCTestCase {
         XCTAssertEqual(record.displayName, "test1")
         XCTAssertEqual(record.progressText, "42.4%")
         XCTAssertEqual(record.stateLabel, "Downloading")
-        // .downloading is active -> Start not available, Stop is.
         XCTAssertFalse(record.startEnabled)
         XCTAssertTrue(record.stopEnabled)
     }
 
     func testMappingFromFreshRow() {
-        // The add-just-succeeded row: empty name, nil state (B2 — a row
-        // created by a successful add has no status facts until a refresh
-        // fills them in). The record must carry the PRESENTATION values of
-        // that raw state: metadata fallback name, 0.0%, nil state label,
-        // no enablement — not raw "" / nil leaks.
+        // A just-added row has no status facts until a refresh fills them
+        // in; the record must carry the presentation values of that raw
+        // state, not "" / nil leaks.
         let row = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertEqual(record.id, "abc")
@@ -40,10 +35,8 @@ final class ScriptingTorrentRecordTests: XCTestCase {
     }
 
     func testMappingFromQueuedRow() {
-        // Decision 7's fresh-torrent fact: .queued -> "Queued", Start
-        // available. Stop IS available too (the engine holds it) — the AE
-        // record must carry the same enablement the UI shows (B2: no
-        // AE/UI drift).
+        // Queued: Start available, and Stop too — the engine still holds
+        // the torrent.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertEqual(record.stateLabel, "Queued")
@@ -52,10 +45,6 @@ final class ScriptingTorrentRecordTests: XCTestCase {
     }
 
     func testMappingFromStoppedRow() {
-        // The 2026-12-27 pause/stop fix: a STOPPED row maps to "Stopped"
-        // with Start available (the re-add path) and Stop NOT available (the
-        // view model's idempotent no-op) — the AE record must carry the
-        // same enablement the UI shows (B2: no AE/UI drift).
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .stopped)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertEqual(record.stateLabel, "Stopped")
@@ -66,9 +55,8 @@ final class ScriptingTorrentRecordTests: XCTestCase {
     }
 
     func testMappingUsesRowDisplayNameNotRawName() {
-        // The mapping goes through the row's DERIVED displayName (the
-        // fallback), never the raw name — a record built from row.name
-        // directly would carry "" for a fresh row.
+        // Built from row.name directly, a fresh row's record would carry
+        // ""; the mapping goes through the derived displayName instead.
         let row = TorrentRow(id: "abc", name: "", progress: 0.5, state: nil)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertNotEqual(record.displayName, "")

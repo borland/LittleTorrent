@@ -1,20 +1,17 @@
-// LittleTorrent — app layer: dock-icon speed overlay (enhancement,
-// 2026-12-27: "Add overlays over the dock icon, like Transmission does,
-// showing the global download/upload speeds (if they are non-zero), so I
-// can see if the app is doing anything when it is running but not
-// visible on-screen").
+// LittleTorrent — app layer: dock-icon speed overlay — a
+// Transmission-style badge showing the global download/upload speeds when
+// they are non-zero, so the app's activity is visible while it runs but
+// is not on-screen.
 //
-// Boundary discipline (2a-Q1(a)): app/Sources/UI/ — no bridge, no engine.
+// Boundary discipline: app/Sources/UI/ — no bridge, no engine.
 // The only data dependency is the view model's EXISTING `globalTotals`
-// seam (TorrentListViewModel.swift — rows, never visibleRows; mutation-
-// pinned by LibraryTotalsTests.testGlobalTotalsIgnoreNameAndStatusFilters).
+// seam (TorrentListViewModel.swift — rows, never visibleRows).
 // NO parallel totals computation exists here: the controller reads
 // `viewModel.globalTotals` and nothing else. The badge strings reuse the
 // house `RowPresentation.speedText` formatter, so badge text and row text
 // can never diverge.
 //
-// 🔴 MECHANISM — the sanctioned `NSDockTile.contentView` (the TRANSMISSION
-// precedent, verified against its source on 2026-12-27):
+// 🔴 MECHANISM — the sanctioned `NSDockTile.contentView`:
 //  - Transmission's macOS client draws its dock speeds with a custom
 //    NSView assigned to `NSApp.dockTile.contentView` (macosx/Badger.mm +
 //    macosx/BadgeView.mm on github.com/transmission/transmission): the
@@ -23,29 +20,23 @@
 //    plus badge overlays for the non-zero rates, and calls
 //    `-[NSDockTile display]` after each update. Its `badgeLabel` is used
 //    for a DIFFERENT thing (the completed-torrent count) — the little
-//    system badge only renders ~4-5 characters legibly, which is exactly
+//    system badge only renders ~3-4 characters legibly (the convention
+//    every project follows — e.g. "99+", "42%"), which is exactly
 //    why a "↓ 1.5 MB/s ↑ 340.0 KB/s" pair cannot honestly live there.
 //  - `contentView` / `display` / `size` are PUBLIC AppKit APIs since
-//    macOS 10.5 (NSDockTile.h in the macOS 27 SDK on this host — verified:
-//    they are the ONLY dock-tile content APIs; there is no newer badge-
-//    image API and no private CoreDockServices contact anywhere in this
-//    file). The decision rule's "sanctioned public APIs if they honestly
-//    satisfy the requirement" branch is therefore the one taken: the
-//    overlay CAN show both speeds honestly (custom drawing, no character
-//    cap), exactly like Transmission.
-//  - CORROBORATION (2026-12-27 research): the contentView route is what
-//    the field actually uses — Chromium (chrome/browser/ui/cocoa/
-//    dock_icon.mm: contentView + display, progress-ring badge over the
-//    app icon), Firefox (widget/cocoa/nsMacDockSupport.mm:
-//    MOZDockTileView + MOZProgressDockOverlayView), and current-maintained
-//    apps like AirBattery (NSApp.dockTile.contentView = NSHostingView...).
-//    No breakage reports were found for the Sequoia/Tahoe/Liquid-Glass
-//    era. Research also found ZERO open-source use of any private dock
-//    badge/progress API — nobody needs one; the public route is the whole
-//    story. badgeLabel's practical capacity is ~3-4 characters (the
-//    convention every project follows — e.g. "99+", "42%"), which is why
-//    the speed pair cannot live there (Transmission's badgeLabel is its
-//    COMPLETED COUNT, not its speeds).
+//    macOS 10.5 (NSDockTile.h): they are the ONLY dock-tile content APIs;
+//    there is no newer badge-image API and no private CoreDockServices
+//    contact anywhere in this file. The overlay CAN show both speeds
+//    honestly (custom drawing, no character cap), exactly like
+//    Transmission.
+//  - The contentView route is what the field actually uses: Chromium
+//    (chrome/browser/ui/cocoa/dock_icon.mm: contentView + display,
+//    progress-ring badge over the app icon), Firefox (widget/cocoa/
+//    nsMacDockSupport.mm: MOZDockTileView + MOZProgressDockOverlayView),
+//    and current-maintained apps like AirBattery. No breakage reports
+//    were found for the Sequoia/Tahoe/Liquid-Glass era, and there is
+//    ZERO open-source use of any private dock badge/progress API — the
+//    public route is the whole story.
 //  - Known caveats honored by this implementation: the contentView
 //    REPLACES the tile rendering (the view must draw the app icon
 //    itself — DockBadgeView does, from `NSApp.applicationIconImage`, the
@@ -57,14 +48,13 @@
 //    a tile does not animate (the field's unanimous finding) — hence
 //    hand-drawn text, not a progress view.
 //  - RISK PROFILE (the honest residual): whether the contentView renders
-//    as drawn on a given macOS build (this host's macOS 27 / Darwin 27.3
-//    Dock included) is NOT verifiable headlessly — TCC blocks screenshots
-//    and UI scripting here. The structural proof is the seam (the tests
-//    record the exact strings the real tile would set); the rendering is
-//    USER EYEBALL. Graceful degradation is total: every real-tile call
-//    guards `NSApp?.dockTile` (nil in a context without an application
-//    object -> no badge, never a crash), and the app is functionally
-//    unaffected if the overlay never renders.
+//    as drawn on a given macOS build is NOT verifiable headlessly — TCC
+//    blocks screenshots and UI scripting. The structural proof is the
+//    seam (the tests record the exact strings the real tile would set);
+//    the rendering is USER EYEBALL. Graceful degradation is total: every
+//    real-tile call guards `NSApp?.dockTile` (nil in a context without an
+//    application object -> no badge, never a crash), and the app is
+//    functionally unaffected if the overlay never renders.
 //
 // THREE LAYERS (the house pattern — cf. SleepPrevention.swift):
 //  1. `DockBadgeText` — the PURE string derivation: (downSpeed, upSpeed)
@@ -80,7 +70,7 @@
 //     attach/detach + no-resurrection lifecycle as
 //     `SleepPreventionController`. AppSessionHolder retains it for the
 //     PROCESS LIFETIME: the badge must show with the window CLOSED and the
-//     app not frontmost — that is the requirement's whole point.
+//     app not frontmost — that is the whole point.
 //
 // MAIN-THREAD DISCIPLINE: `NSApp.dockTile` / NSView drawing are main-
 // thread APIs. `TorrentListViewModel` is @MainActor (its `rows` merge
@@ -117,15 +107,15 @@ enum DockBadgeText {
 
     /// The badge string for the two GLOBAL rates, or `nil` = HIDDEN.
     ///
-    /// The hide rule (the requirement's "(if they are non-zero)"): BOTH
-    /// rates zero -> `nil` (the controller clears the overlay). One side
-    /// zero -> only that side's line is omitted — showing "↓ 0 B/s"
-    /// alongside a live upload would state a zero as if it were activity;
-    /// the requirement asks for the NON-ZERO speeds. Rates are compared
-    /// against 0 with `>`: the engine never reports negative rates (the
-    /// frozen `TorrentStatus` docs), and `RowPresentation.speedText`
-    /// clamps negatives to 0 for display anyway — a negative (defensive)
-    /// input is treated as zero, never as activity.
+    /// The hide rule: BOTH rates zero -> `nil` (the controller clears the
+    /// overlay). One side zero -> only that side's line is omitted —
+    /// showing "↓ 0 B/s" alongside a live upload would state a zero as if
+    /// it were activity; only the NON-ZERO speeds belong on the badge.
+    /// Rates are compared against 0 with `>`: the engine never reports
+    /// negative rates (the frozen `TorrentStatus` docs), and
+    /// `RowPresentation.speedText` clamps negatives to 0 for display
+    /// anyway — a negative (defensive) input is treated as zero, never as
+    /// activity.
     static func text(downloadRate: Int, uploadRate: Int) -> String? {
         var lines: [String] = []
         if downloadRate > 0 {
@@ -143,15 +133,14 @@ enum DockBadgeText {
 
 /// The injectable seam the controller drives (the SleepAssertionRunning
 /// precedent): the production implementation is `DockTileBadgeTile`
-/// below; tests inject a recording fake (DockBadgeTests) and never touch
-/// the real dock.
+/// below; tests inject a recording fake and never touch the real dock.
 ///
 /// @MainActor: the real implementation touches `NSApp.dockTile` and an
 /// NSView — main-thread APIs (see the file header's discipline note).
 @MainActor
 protocol DockBadgeTile: AnyObject {
     /// Shows `text` over the dock icon, or CLEARS the overlay when nil
-    /// (both global rates zero — the requirement's hide rule). The
+    /// (both global rates zero — the hide rule). The
     /// controller calls this ONLY when the string changed (its dedupe);
     /// an implementation may still guard internally.
     func setBadge(_ text: String?)
@@ -243,8 +232,8 @@ final class DockBadgeView: NSView {
 /// forth (flicker + icon-style churn). `detach()` (the quit path) removes
 /// the view entirely, restoring the system tile.
 ///
-/// GRACEFUL DEGRADATION (the requirement's "running but not visible" is
-/// optional chrome, never load-bearing): every entry point guards
+/// GRACEFUL DEGRADATION (the badge is optional chrome, never
+/// load-bearing): every entry point guards
 /// `NSApp?.dockTile` — a context without an application object gets no
 /// badge and no crash. Nothing here throws; the quit path stays total.
 @MainActor
@@ -293,8 +282,7 @@ final class DockTileBadgeTile: DockBadgeTile {
 // MARK: - 3. The process-wide controller
 
 /// The dock-badge WIRING: rides the view model's EXISTING refresh path —
-/// NO new timer (the idle-CPU requirement's hard constraint: an ungated
-/// new timer would regress the just-completed CPU work).
+/// NO new timer (an ungated new timer would regress the idle-CPU work).
 ///
 /// Event source: the view model's `rows` publisher. `refreshStatuses()`
 /// merges by EQUALITY (an unchanged pass emits no objectWillChange), so
@@ -314,14 +302,12 @@ final class DockTileBadgeTile: DockBadgeTile {
 /// the controller reads `viewModel.globalTotals` — the seam that sums
 /// `rows`, the FULL library. NEVER `visibleRows`: a name/status filter
 /// that hides every torrent must NOT hide the badge (the transfers are
-/// still running — the requirement's "see if the app is doing anything
-/// when it is running but not visible on-screen" applies with the window
+/// still running — visibility off-screen applies with the window
 /// closed AND with filters applied).
 ///
 /// DEDUPE: tile updates are suppressed by STRING EQUALITY — setting the
-/// same badge text twice is a no-op at the seam (pinned by
-/// DockBadgeTests). The initial state is "hidden" (nil), so an idle first
-/// evaluation calls the tile ZERO times.
+/// same badge text twice is a no-op at the seam. The initial state is
+/// "hidden" (nil), so an idle first evaluation calls the tile ZERO times.
 ///
 /// LIFECYCLE (the SleepPreventionController pattern): `start()` wires the
 /// subscription and evaluates synchronously once; `detach()` is the
@@ -330,7 +316,7 @@ final class DockTileBadgeTile: DockBadgeTile {
 /// no-resurrection guard: a late in-flight evaluation after detach must
 /// NOT touch the dock again. AppSessionHolder retains the controller for
 /// the PROCESS LIFETIME (the badge survives the main window closing —
-/// the requirement's whole point).
+/// the whole point).
 ///
 /// Test path: AppSessionHolder wires this controller ONLY off the test
 /// path (the `PreferencesHolder.isTestPath` guard — a hosted XCTest run
@@ -406,8 +392,8 @@ final class DockBadgeController {
     }
 
     /// The dedupe's apply half: the tile is called ONLY when the string
-    /// changed (string equality — including nil vs nil). Pinned by
-    /// DockBadgeTests (same string twice -> one call).
+    /// changed (string equality — including nil vs nil; the same string
+    /// twice is one call).
     private func apply(_ text: String?) {
         guard text != appliedText else { return }
         appliedText = text

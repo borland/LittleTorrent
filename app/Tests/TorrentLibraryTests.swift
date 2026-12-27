@@ -1,39 +1,18 @@
 import XCTest
 @testable import LittleTorrent
 
-// Quit/restart persistence requirement (improvements.md 2026-12-26): the
-// unit-test surface for the persisted torrent library.
+// The persisted torrent library's unit-test surface.
 //
-// Durability discipline (decisions.md, piece 5a's empirical finding): the
-// honest check is a CROSS-INSTANCE one — a second store over the same
-// directory/suite observes what the first wrote. Every round-trip test here
-// loads through a SECOND TorrentLibraryStore instance, never the one that
-// saved, and never races a file-mtime/on-disk-plist window (a plain file
-// write has completed when the call returns — that is precisely why the
-// library is a file store and not UserDefaults).
+// Durability discipline: the honest check is a CROSS-INSTANCE one — a
+// second store over the same directory/suite observes what the first
+// wrote. Every round-trip test here loads through a SECOND
+// TorrentLibraryStore instance, never the one that saved, and never
+// races a file-mtime/on-disk-plist window (a plain file write has
+// completed when the call returns — that is precisely why the library
+// is a file store and not UserDefaults).
 //
-// Coverage:
-//  - store round-trips (records, sources, blobs), corruption degradation,
-//    upsert/remove semantics, atomic-replace overwrite;
-//  - the view model's library hooks: add/addMagnet write records, remove
-//    drops record+blob (including the stopped-row variant, which skips the
-//    engine call), start/stop/pause mirror the state flags (re-pinned by
-//    the 2026-12-27 pause/stop fix: stop mirrors `stopped`, pause mirrors
-//    paused+autoManaged=false, start-on-stopped is the re-add path), and a
-//    nil store is a total no-op;
-//  - restoreLibrary: re-add with the persisted paused flag + resume blob,
-//    the held (paused) re-application (setAutoManage(false)), the running
-//    enforcement (resume()), the blob-less fallback when the blob-carrying
-//    add fails, and the STOPPED record's restore-without-engine-add
-//    (restart-stays-stopped);
-//  - the schema evolution: a library.json written before the `stopped`
-//    field existed decodes with stopped=false (the whole old library stays
-//    decodable — load()'s corruption rule never fires);
-//  - persistTorrentStates: the state snapshot from live status, the blob
-//    saves requested for every torrent, and the on-disk result read back
-//    through a second store instance;
-//  - AppSessionHolder.persistForTermination (in AppSessionHolderTests):
-//    the quit-path payload — library written + session state saved.
+// The quit-path half (AppSessionHolder.persistForTermination) is covered
+// in AppSessionHolderTests.
 
 final class TorrentLibraryStoreTests: XCTestCase {
 
@@ -139,18 +118,17 @@ final class TorrentLibraryStoreTests: XCTestCase {
     }
 
     func testLibraryJSONWithoutTheStoppedKeyDecodesAsNotStopped() throws {
-        // Schema evolution (the `stopped` field, 2026-12-27 pause/stop fix):
-        // a library.json written BEFORE the field existed must still decode —
-        // every record's `stopped` defaults to false (the honest decode: an
-        // old library only ever held in-engine torrents). Without the
-        // decode-defaulting custom Codable, the missing REQUIRED key would
-        // make the WHOLE file undecodable and load()'s corruption rule would
-        // drop the user's entire list.
+        // Schema evolution: a library.json written BEFORE the `stopped`
+        // field existed must still decode — every record's `stopped`
+        // defaults to false (an old library only ever held in-engine
+        // torrents). Without the decode-defaulting custom Codable, the
+        // missing REQUIRED key would make the WHOLE file undecodable and
+        // load()'s corruption rule would drop the user's entire list.
         //
         // Built the honest way: save through the store (new format, key
-        // present), then strip the key from the file with JSONSerialization
-        // (format-agnostic — no hand-written JSON to drift from the encoder)
-        // and read back through a SECOND store instance.
+        // present), then strip the key with JSONSerialization
+        // (format-agnostic — no hand-written JSON to drift from the
+        // encoder) and read back through a SECOND store instance.
         let writer = TorrentLibraryStore(directory: dir)
         XCTAssertTrue(writer.save([
             record(id: "old-one", paused: true, autoManaged: false),
@@ -180,10 +158,9 @@ final class TorrentLibraryStoreTests: XCTestCase {
         XCTAssertEqual(loaded.map(\.id), ["old-one", "old-two"])
         XCTAssertTrue(loaded.allSatisfy { !$0.stopped },
                       "a record without the key decodes stopped=false")
-        // A decode-default regression degrades the list to empty (the M5
-        // mutation proof showed exactly that). Stop HERE so the indexed
-        // legs below fail as clean assertion messages, not an
-        // index-out-of-range crash.
+        // A decode-default regression degrades the list to empty. Stop
+        // HERE so the indexed legs below fail as clean assertion
+        // messages, not an index-out-of-range crash.
         guard loaded.count == 2 else { return }
         // The other fields still round-trip (only `stopped` was stripped).
         XCTAssertEqual(loaded[0].paused, true)
@@ -295,13 +272,12 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
     }
 
     func testRemoveOnStoppedRowDropsRecordAndBlobWithoutEngineCall() async throws {
-        // The stopped-row remove (2026-12-27 pause/stop fix): the engine
-        // call is SKIPPED (no membership to remove — it would throw
-        // torrentNotFound; the view-model-level skip is pinned by
-        // testRemoveOnStoppedRowSkipsEngineCall), and the persistence half
-        // still runs — record + blob go together (the list is the
-        // authority; a removed torrent must not come back on the next
-        // launch).
+        // The stopped-row remove: the engine call is SKIPPED (no
+        // membership to remove — it would throw torrentNotFound; the
+        // view-model-level skip is pinned by
+        // testRemoveOnStoppedRowSkipsEngineCall), and the persistence
+        // half still runs — record + blob go together (a removed torrent
+        // must not come back on the next launch).
         let engine = FakeEngine()
         let vm = await viewModel(engine: engine)
         let id = try await vm.add(torrentData: Data("x".utf8))
@@ -323,14 +299,13 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
         XCTAssertTrue(rows.isEmpty, "the row is dropped")
     }
 
-    // MARK: Mutation hooks (re-pinned: 2026-12-27 pause/stop fix — the old
-    // single testStartStopPauseMirrorTheStateFlags walked stop->start->pause
-    // under the OLD semantics; the new sequences are pinned per action, and
-    // the stop->start leg is the re-add path with its own test below. The
-    // three cannot share one walk: stop removes the torrent from the engine,
-    // and FakeEngine's re-add mints a NEW id (the real engine returns the
-    // same info-hash), so a post-re-add pause would address an id the fake
-    // session no longer knows.)
+    // MARK: Mutation hooks
+    //
+    // Stop/pause/start-on-stopped are pinned per action, not as one
+    // stop->start->pause walk: stop removes the torrent from the engine,
+    // and FakeEngine's re-add mints a NEW id (the real engine returns
+    // the same info-hash), so a post-re-add pause would address an id
+    // the fake session no longer knows.
 
     func testStopMirrorsTheStoppedFlag() async throws {
         let engine = FakeEngine()
@@ -373,9 +348,6 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
         // The re-add path's persistence half: start on a stopped row
         // re-adds from the record (source + blob, paused: false), enforces
         // running via resume(), and flips the record back to running.
-        // (FakeEngine mints a NEW id on the re-add — the real engine returns
-        // the same info-hash; the ADD's options are the proof, same
-        // discipline as the restore tests.)
         let engine = FakeEngine()
         let vm = await viewModel(engine: engine)
         let blob = Data("fastresume".utf8)
@@ -385,9 +357,7 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
 
         try await vm.start(id: id)
 
-        // The re-add reached the engine with the record's source and the
-        // persisted blob, paused: false (the second add; the first is the
-        // original add).
+        // The second add is the re-add (the first is the original).
         XCTAssertEqual(engine.addedData.count, 2,
                        "start-on-stopped must re-add (a second add)")
         XCTAssertEqual(engine.addedData[1], Data("x".utf8))
@@ -395,10 +365,9 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
                        "the re-add carries the persisted resume blob")
         XCTAssertEqual(engine.addedPaused[1], false,
                        "the re-add asks for a RUNNING torrent")
-        // The fresh engine torrent got the resume() enforcement (the bridge
-        // ORs a blob's paused flag on re-add and never clears it). The
-        // fake's second add is "fake-2" (its id counter — the real engine
-        // would return the same info-hash as the original).
+        // The fresh torrent got the resume() enforcement (the bridge ORs a
+        // blob's paused flag on re-add and never clears it). The fake's
+        // second add is "fake-2" (its id counter).
         XCTAssertEqual(engine.fakeTorrent("fake-2")?.recordedCalls, ["resume"],
                        "the re-added torrent is enforced running")
 
@@ -410,7 +379,6 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
                      "the row's state returns to unknown until a refresh "
                      + "observes the re-added torrent")
 
-        // The record: running again.
         let record = try XCTUnwrap(
             TorrentLibraryStore(directory: dir).load().first)
         XCTAssertEqual(record.stopped, false, "Start leaves the stopped state")
@@ -418,8 +386,8 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
     }
 
     func testStartOnEngineTorrentStillJustResumes() async throws {
-        // The non-stopped start path is UNCHANGED: an engine-held torrent
-        // gets resume() and the paused flag flips — no re-add, no removal.
+        // The non-stopped start path: an engine-held torrent gets
+        // resume() and the paused flag flips — no re-add, no removal.
         let engine = FakeEngine()
         let vm = await viewModel(engine: engine)
         let id = try await vm.add(torrentData: Data("x".utf8))
@@ -438,8 +406,8 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
     }
 
     func testNilLibraryStoreIsATotalNoOp() async throws {
-        // Every pre-feature call site keeps compiling and behaving: with no
-        // store, add/remove/start/stop/pause run and persist nothing.
+        // With no store, add/remove/start/stop/pause run and persist
+        // nothing.
         let engine = FakeEngine()
         let vm = await TorrentListViewModel(engine: engine, savePath: dir)
         let id = try await vm.add(torrentData: Data("x".utf8))
@@ -477,9 +445,9 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
                        "the engine's persisted blob reaches the add options "
                        + "as resumeData")
         XCTAssertEqual(engine.addedData, [Data("bytes".utf8)])
-        // A PAUSED record (held: paused && not auto-managed — the new
-        // Pause's persisted shape) re-applies autoManage(false); paused
-        // records do NOT get resume() (that would undo the pause).
+        // A PAUSED record (held: paused && not auto-managed) re-applies
+        // autoManage(false); paused records do NOT get resume() (that
+        // would undo the pause).
         let torrent = try XCTUnwrap(engine.fakeTorrent(rows.first?.id ?? ""))
         XCTAssertEqual(torrent.recordedCalls, ["setAutoManage(false)"],
                        "the held (out-of-queue-manager) intent is re-applied; "
@@ -548,11 +516,11 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
     }
 
     func testRestoreOfAStoppedRecordRestoresAStoppedRowWithoutEngineAdd() async throws {
-        // The restart-stays-stopped semantics (2026-12-27 pause/stop fix):
-        // a stopped record restores as a `.stopped` ROW with NO engine add —
-        // a restart must not quietly re-queue a torrent the user Stopped.
-        // The row carries the record's name; progress degrades to the 0.0
-        // honest default (the record persists no progress — documented).
+        // Restart-stays-stopped: a stopped record restores as a
+        // `.stopped` ROW with NO engine add — a restart must not quietly
+        // re-queue a torrent the user Stopped. The row carries the
+        // record's name; progress degrades to the 0.0 honest default (the
+        // record persists no progress).
         let engine = FakeEngine()
         try Data("fastresume".utf8).write(to: store.resumeBlobURL(id: "id-1"))
         store.save([TorrentLibraryRecord(
@@ -599,7 +567,6 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
         let vm = await viewModel(engine: engine)
         let id = try await vm.add(torrentData: Data("bytes".utf8))
         let torrent = try XCTUnwrap(engine.fakeTorrent(id))
-        // The live session says: named, paused (held: not auto-managed).
         var status = makeFakeStatus(name: "snapshot-name", progress: 0.42)
         status.state = .paused
         status.autoManaged = false
@@ -650,13 +617,13 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
     }
 
     func testPersistTorrentStatesKeepsAStoppedRecordExactlyAsStopWroteIt() async throws {
-        // The quit path vs a STOPPED record (2026-12-27 pause/stop fix):
-        // the record has NO engine presence, so the status refresh's lookup
-        // misses and the `guard ... else { continue }` keeps it EXACTLY as
-        // Stop wrote it (stopped=true, paused=true) — the quit path never
-        // un-stops or re-queues it. The blob-save loop skips it the same
-        // way: its blob is already on disk from the Stop itself (exactly
-        // ONE saveResumeData on the torrent's log — Stop's, not the quit
+        // The quit path vs a STOPPED record: the record has NO engine
+        // presence, so the status refresh's lookup misses and the
+        // `guard ... else { continue }` keeps it EXACTLY as Stop wrote it
+        // (stopped=true, paused=true) — the quit path never un-stops or
+        // re-queues it. The blob-save loop skips it the same way: its
+        // blob is already on disk from the Stop itself (exactly ONE
+        // saveResumeData on the torrent's log — Stop's, not the quit
         // path's).
         let engine = FakeEngine()
         let vm = await viewModel(engine: engine)

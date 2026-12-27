@@ -1,35 +1,30 @@
-// LittleTorrent — app layer: the Properties sub-window (Properties
-// requirement, improvements.md 2026-12-26).
+// LittleTorrent — app layer: the Properties sub-window.
 //
-// Boundary discipline (2a-Q1(a)): this lives in app/Sources/UI/ and must
+// Boundary discipline: this lives in app/Sources/UI/ and must
 // never name a bridge type — only EngineLibtorrent/ touches the bridge. It
 // names only the app-session holder, the view model's row type, the frozen
 // Engine value types, the properties model (TorrentPropertiesModel.swift),
 // and SwiftUI/AppKit platform APIs.
 //
-// WHAT THIS IS: the requirement's "Properties"/"Info" sub-window — invoked
-// from the list's context menu and toolbar for EXACTLY ONE selected torrent
-// (the requirement's own wording: "When one torrent is selected"). It shows
-// the torrent's name, download location, contents (files/names/sizes/
-// per-file progress), and the piece-status grid (green = present, white =
-// absent — the two-state collapse is documented in TorrentPropertiesModel
-// 's header: the frozen surface's pieceStatus() is a Bool bitmap; libtorrent's
-// richer per-piece states never reach it).
+// WHAT THIS IS: the "Properties"/"Info" sub-window — invoked
+// from the list's context menu and toolbar for EXACTLY ONE selected torrent.
+// It shows the torrent's name, download location, contents (files/names/
+// sizes/per-file progress), and the piece-status grid (green = present,
+// white = absent — the two-state collapse is documented in
+// TorrentPropertiesModel's header: the frozen surface's pieceStatus() is a
+// Bool bitmap; libtorrent's richer per-piece states never reach it).
 //
-// THE AVAILABILITY GRID EXISTS — the original requirement dropped it
-// through its escape hatch ("If not, drop it") because the frozen surface
-// had no per-piece availability data; the 2026-12-26 "Availability grid
-// redux" decision (decisions.md) lifted the freeze for exactly this
-// feature and `Torrent.pieceAvailability()` is on the protocol now. It
-// renders as the SECOND grid, same Canvas/batched-fill pattern and same
-// refresh contract as the piece-status grid, with a four-band count-to-
-// color ramp instead of two states (AvailabilityCellLevel — the mapping
-// is a documented judgment call). The whole-torrent scalar
+// The AVAILABILITY grid renders as the SECOND grid, same Canvas/batched-
+// fill pattern and same refresh contract as the piece-status grid, with a
+// four-band count-to-color ramp instead of two states
+// (AvailabilityCellLevel — the mapping is a documented judgment call).
+// Per-piece availability DOES reach the app: `Torrent.pieceAvailability()`
+// is on the protocol. The whole-torrent scalar
 // TorrentStatus.availability is STILL not displayed (bridge-hardcoded 0.0;
 // the honest-population ambiguity is recorded in TorrentPropertiesModel's
 // header).
 //
-// WINDOW MECHANICS (documented decision): a SINGLE `Window` scene whose
+// WINDOW MECHANICS: a SINGLE `Window` scene whose
 // content follows the torrent whose properties was last invoked, tracked
 // process-wide by AppSessionHolder.propertiesTargetID. The data-driven
 // WindowGroup(id:for:) (one window per torrent) is NOT available in this
@@ -41,13 +36,13 @@
 //    (openWindow activates an already-open scene);
 //  - for ANOTHER torrent it SWITCHES the open window's content (the model
 //    is rebuilt per target via `.id(torrentID)`);
-//  - closing the window never quits the app (req-1's app-alive semantics
-//    live in AppSessionHolder — untouched); the MAIN window keeps req-1's
+//  - closing the window never quits the app (the app-alive semantics
+//    live in AppSessionHolder — untouched); the MAIN window keeps the same
 //    semantics too (its own single Window scene — LittleTorrentApp.swift);
 //  - a relaunch-restored window finds propertiesTargetID nil (the target is
 //    not persisted) and shows the honest "No torrent selected" state.
 //
-// PIECE-GRID RENDERING (the scale decision): ONE `Canvas` view, NOT one
+// PIECE-GRID RENDERING: ONE `Canvas` view, NOT one
 // SwiftUI view per piece — piece counts reach tens of thousands (a 100 GB
 // torrent at 256 KiB pieces is ~400k cells), and per-cell views would
 // instantiate thousands of nodes. The draw batches every cell into TWO
@@ -61,7 +56,7 @@
 //
 // The pure pieces below (PropertiesPresentation, PieceGridMetrics,
 // PieceCellColor, PropertiesEnablement) are static/side-effect-free and
-// unit-tested in app/Tests/TorrentPropertiesTests.swift — the RowPresentation
+// unit-tested — the RowPresentation
 // discipline (formatters and layout math live apart from the views).
 
 import SwiftUI
@@ -129,8 +124,8 @@ enum PropertiesPresentation {
     /// Shown for a metadata-bearing torrent whose availability query
     /// answered EMPTY — the real "not tracked" answer: libtorrent has no
     /// piece picker then — complete/seeding (the picker is dropped once
-    /// every piece is present, torrent.cpp:9486-9500) or seed mode
-    /// (torrent.cpp:2125-2134). The user-facing copy below is deliberately
+    /// every piece is present) or seed mode. The user-facing copy below is
+    /// deliberately
     /// looser ("complete, or it has not started downloading"): it stays
     /// honest for every reachable case — seed-mode torrents fit the second
     /// clause.
@@ -296,8 +291,8 @@ enum PieceGridMetrics {
 /// The piece grid's two representable cell states — the COLOR COLLAPSE,
 /// pinned.
 ///
-/// The requirement asks for "other colors for other statuses if libtorrent
-/// has them". Through the FROZEN boundary it does not: `Torrent.pieceStatus()`
+/// Through the FROZEN boundary libtorrent's richer per-piece states do not
+/// reach the app: `Torrent.pieceStatus()`
 /// returns a Bool presence bitmap (the bridge collapses libtorrent's per-piece
 /// vocabulary — piece_picker's block states state_none/requested/writing/
 /// finished, and the partial-piece bookkeeping around them — into
@@ -309,8 +304,7 @@ enum PieceGridMetrics {
 enum PieceCellColor: Equatable {
     /// The piece is fully present locally — rendered GREEN.
     case downloaded
-    /// The piece is not fully present — rendered WHITE (the requirement's
-    /// literal "non-downloaded ones should be white").
+    /// The piece is not fully present — rendered WHITE.
     case notDownloaded
 
     /// The collapse: present -> .downloaded, absent -> .notDownloaded.
@@ -324,8 +318,7 @@ enum PieceCellColor: Equatable {
 /// are app-layer logic the unit tests pin headlessly, and pinning the Color
 /// mapping instead would drag SwiftUI's Color — a UI type — into the test
 /// target. (Color IS Equatable — the reason is test layering, not
-/// Equatable-ness. The pre-existing PieceCellColor comment above states the
-/// same rule with the older, imprecise rationale.)
+/// Equatable-ness.)
 ///
 /// THE MAPPING IS A DOCUMENTED JUDGMENT CALL. `Torrent.pieceAvailability()`
 /// carries integer COUNTS (peers known to have the piece), unbounded above
@@ -361,8 +354,8 @@ enum AvailabilityCellLevel: Equatable {
     }
 }
 
-/// The Properties invocation's enablement rule — the requirement's own
-/// wording ("When ONE torrent is selected") as a pure function.
+/// The Properties invocation's enablement rule — EXACTLY ONE selected
+/// torrent — as a pure function.
 ///
 /// The context menu feeds it the SELECTION-AWARE target rows
 /// (TorrentListView.targetRows: the whole visible selection when the
@@ -390,7 +383,7 @@ enum PropertiesEnablement {
 /// target to the content and bootstraps the session if needed (the
 /// relaunch-restore case: a restored window with no target still needs the
 /// session up for a LATER invocation to work — startBootstrapIfNeeded is
-/// idempotent, improvement 1).
+/// idempotent).
 struct TorrentPropertiesWindowView: View {
     /// The process-wide session state (the properties target lives here —
     /// the window follows the LAST invoked torrent; see the file header's
@@ -489,11 +482,10 @@ struct TorrentPropertiesContentView: View {
 
     // MARK: Sections
 
-    /// The details block: the requirement's named fields (name, download
+    /// The details block: the named fields (name, download
     /// location) plus the honest supporting facts (info hash, state,
     /// progress, sizes, peers). Speeds/ETA are deliberately NOT repeated —
-    /// the list's caption line already shows them, and the requirement
-    /// names only these.
+    /// the list's caption line already shows them.
     private func detailsSection(_ status: TorrentStatus) -> some View {
         GroupBox("Torrent") {
             VStack(alignment: .leading, spacing: 6) {
@@ -538,9 +530,8 @@ struct TorrentPropertiesContentView: View {
         }
     }
 
-    /// The Contents section: the requirement's "contents (files/names/
-    /// sizes/etc)" — the file list with per-file progress (the frozen
-    /// TorrentFile carries it; "etc" covers showing it). nil files branch
+    /// The Contents section: the file list with per-file progress (the
+    /// frozen TorrentFile carries it). nil files branch
     /// on hasMetadata ("not yet" vs "failed"); an empty list is the real
     /// answer for a metadata-bearing torrent with no files.
     private func contentsSection(_ snapshot: TorrentPropertiesSnapshot) -> some View {
@@ -578,7 +569,7 @@ struct TorrentPropertiesContentView: View {
         }
     }
 
-    /// The Pieces section: the requirement's piece-status grid (green =
+    /// The Pieces section: the piece-status grid (green =
     /// present, white = absent — the two-state collapse is documented on
     /// PieceCellColor). nil pieces branches on hasMetadata like Contents;
     /// an empty bitmap is the real answer for a metadata-bearing torrent
@@ -633,8 +624,8 @@ struct TorrentPropertiesContentView: View {
         .font(.caption)
     }
 
-    /// The Availability section: the requirement's SECOND grid — per-piece
-    /// swarm availability (availability-grid redux, 2026-12-26), the
+    /// The Availability section: per-piece
+    /// swarm availability, the
     /// four-band count-to-color ramp documented on AvailabilityCellLevel.
     /// nil availability branches on hasMetadata like Pieces; an EMPTY
     /// array is the real "engine is not tracking availability" answer

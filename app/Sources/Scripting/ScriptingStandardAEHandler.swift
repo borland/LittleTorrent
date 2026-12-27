@@ -1,109 +1,89 @@
-// LittleTorrent — app layer: standard-suite Apple events (improvement req 4).
+// LittleTorrent — app layer: standard-suite Apple events.
 //
-// WHY THIS FILE EXISTS (req 4): the standard-suite osascript commands
-// `count windows`, `close window 1`, and `activate` must work against the
-// app. The wire formats below were established empirically during
-// discovery with a temporary wire probe (since removed — its disposition
-// is recorded in the handback):
+// `count windows` and `close window 1` must work against the app. The
+// wire formats below were established empirically:
 //
 //  - `count windows` arrives as core/'cnte' carrying a kocl parameter
 //    (a 'type' descriptor holding 'cwin') and a typeNull directObject.
 //  - `close window 1` arrives as core/'clos' whose directObject is an
 //    'obj ' object specifier: a 4-item list
-//    [enum 'indx' (form), type 'cwin' (class), long 1 (value), null].
+//    [enum 'indx' (form), type 'cwin' (class), long N (value), null].
 //  - `activate` sends NO Apple event at all — Launch Services handles it
-//    locally (no aevt-family probe hits for any activate spelling;
-//    osascript exits 0). There is deliberately no handler here: bringing
-//    the app forward is Launch Services' job, and registering anything
-//    for it would be registering for an event that never arrives.
+//    locally. There is deliberately no handler here: bringing the app
+//    forward is Launch Services' job, and registering for an event that
+//    never arrives would be pointless.
 //
 // WHY CARBON (AEInstallEventHandler) AND NOT NSAppleEventManager: the
-// handler contract here returns OSErr — clean, standard error semantics
-// for requests the app does not support (-1708/-1728 below), which the
-// forwarder's void ObjC contract cannot express. The two registration
-// layers coexist: Carbon-registered (class, id) pairs are answered here
-// and never reach NSAppleEventManager's dispatch path, so the req-3
-// dispatch heal (which re-asserts the LTor suite registration after
-// every dispatch the manager performs) is untouched by these handlers.
+// contract here returns OSErr — clean standard error semantics for
+// unsupported requests (-1708/-1728 below), which the forwarder's void
+// ObjC contract cannot express. The layers coexist: Carbon-registered
+// pairs are answered here and never reach NSAppleEventManager's dispatch
+// path, so the dispatch heal is untouched by these handlers. Standard
+// commands the app does NOT register (e.g. GURL/'gurl') still fall
+// through to Cocoa's built-in fallback and still poison the custom
+// surface when they do — the heal keeps protecting the LTor suite
+// exactly as before; the pairs registered here are consumed before any
+// fallback can see them.
 //
-// RELATIONSHIP TO REQ 3 (the dispatch heal): standard commands this app
-// does NOT register (e.g. GURL/'gurl') still fall through to Cocoa's
-// built-in scriptability fallback and still poison the custom surface
-// when they do — the heal keeps protecting the LTor suite exactly as
-// before. The pairs registered here are consumed by these handlers
-// before any fallback can see them.
-//
-// SDEF STANCE: LittleTorrent.sdef keeps declaring ONLY the custom LTor
-// suite. The standard-suite commands compile in osascript from the
-// language's own standard-suite definitions — proven during discovery:
-// the probe app (sdef = LTor only) RECEIVED core/'cnte' and core/'clos'
-// from `count windows` / `close window 1`. Declaring a partial standard
-// suite here would make the dictionary claim support for standard
-// commands the app does not implement; the honest dictionary declares
-// only what the app adds beyond the standard suite.
+// SDEF STANCE: LittleTorrent.sdef declares ONLY the custom LTor suite.
+// Standard-suite commands compile in osascript from the language's own
+// standard-suite definitions; declaring a partial standard suite here
+// would make the dictionary claim support for commands the app doesn't
+// implement. The honest dictionary declares only what the app adds
+// beyond the standard suite.
 //
 // WINDOW SEMANTICS (the documented contract):
-//  - A window is COUNTABLE when it is on screen or minimized
-//    (isVisible || isMiniaturized), is not a sheet (a sheet belongs to
-//    its parent window), and is not an NSPanel (panels are auxiliary UI
-//    — palettes, inspectors — not application windows).
+//  - A window is countable when it's on screen or minimized, is not a
+//    sheet (a sheet belongs to its parent window), and is not an NSPanel
+//    (panels are auxiliary UI — palettes, inspectors — not application
+//    windows).
 //  - `count windows` returns the number of countable windows.
 //  - `close window N` closes the Nth countable window in FRONT-TO-BACK
 //    order (N is 1-based — AppleScript window indices run front to back).
 //    Front-to-back order comes from the window server's on-screen list
-//    (CGWindowListCopyWindowInfo: index 0 = frontmost, verified
-//    empirically — a window ordered front last appears first, and
-//    re-ordering flips it), matched to NSWindow by windowNumber.
-//    NSApp.windows is creation order and is NOT front-to-back (verified:
-//    it does not reorder when windows are ordered front); it serves only
-//    as the tiebreak order for windows missing from the server list
-//    (minimized/off-screen — never frontmost) and as the candidate pool.
-//  - Closing uses performClose — the delegate-respecting close (a
-//    .closable window closes through it; verified: a titled-only window
-//    without .closable declines performClose, and the app's real windows
-//    carry the full SwiftUI style mask). If a delegate vetoes the close,
-//    the window stays and the handler still reports noErr: the standard
-//    suite has no error code for a vetoed close, and the app's windows
-//    set no veto. req-1 semantics are untouched: closing the last window
-//    keeps the app alive with its session (AppSessionHolder retains the
-//    view model and engine), and reopening re-shows the same state.
-//  - Unsupported requests fail cleanly with standard error codes:
-//    -1708 errAEEventNotHandled (wrong class, wrong form, wrong shape)
-//    and -1728 errAENoSuchObject (index outside 1...count). These are
-//    return codes of a REGISTERED handler — the event was consumed at
-//    the Carbon layer and never reaches the fall-through fallback that
-//    req 3 documents as the poison source. (The osascript gauntlet pins
-//    this end-to-end: an unsupported standard request followed by a
-//    healthy custom-suite command.)
+//    (CGWindowListCopyWindowInfo: index 0 = frontmost), matched to
+//    NSWindow by windowNumber. NSApp.windows is creation order and is
+//    NOT front-to-back (it doesn't reorder when windows are ordered
+//    front); it serves only as the tiebreak order for windows missing
+//    from the server list (minimized/off-screen — never frontmost) and
+//    as the candidate pool.
+//  - Closing uses performClose — the delegate-respecting close. If a
+//    delegate vetoes the close, the window stays and the handler still
+//    reports noErr: the standard suite has no error code for a vetoed
+//    close. Closing the last window keeps the app alive with its session
+//    (AppSessionHolder retains the view model and engine).
+//  - Unsupported requests fail cleanly with standard codes: -1708
+//    errAEEventNotHandled (wrong class, form, or shape) and -1728
+//    errAENoSuchObject (index outside 1...count). These are return codes
+//    of a REGISTERED handler — the event is consumed at the Carbon layer
+//    and never reaches the fall-through fallback the dispatch heal
+//    documents as the poison source.
 //
-// DESCRIPTOR READ DISCIPLINE (all verified empirically during
-// discovery; the unit tests synthesize wires that match):
-//  - typeWildCard as a desiredType FAILS on this host (-1700) — every
-//    read below uses an explicit desired type.
-//  - A 'type' descriptor (typeType) stores the 4CC as a native-endian
-//    OSType; reading it back with desiredType typeType yields the OSType
-//    value itself ('cwin' == 0x6377696E).
+// DESCRIPTOR READ DISCIPLINE (all verified empirically; the unit tests
+// synthesize matching wires):
+//  - typeWildCard as a desiredType fails (-1700) — every read uses an
+//    explicit desired type.
+//  - A 'type' descriptor stores the 4CC as a native-endian OSType;
+//    reading it back with desiredType typeType yields the OSType value
+//    itself ('cwin' == 0x6377696E).
 //  - An enum descriptor's typeChar coercion yields the 4CC's ASCII byte
-//    order ('indx' reads back as bytes 69 6E 64 78).
+//    order.
 //  - Parameters are read with AEGetParamPtr/AEGetParamDesc (AEGetAttributePtr
 //    on a parameter fails -1701); list items with AEGetNthPtr.
 //  - Coercing a parameter to typeNull succeeds ONLY for a null parameter
 //    (explicit null -> 0; a list/'obj ' parameter -> -1700; absent ->
-//    -1701) — that is the directObject-is-null check in 'cnte'.
-//  - list-to-'obj ' coercion does not exist on this host (-1700): the
-//    'clos' wire read copies the parameter as 'obj ' (identity for the
-//    real wire), and the specifier parse (parseWindowIndex) is split out
-//    as its own seam so it is testable against a plain-list copy —
-//    AECountItems/AEGetNthPtr read list structure identically.
+//    -1701) — that's the directObject-is-null check in 'cnte'.
+//  - list-to-'obj ' coercion doesn't exist: the 'clos' wire read copies
+//    the parameter as 'obj ' (identity for the real wire), and the
+//    specifier parse (parseWindowIndex) is split out so it's testable
+//    against a plain-list copy — AECountItems/AEGetNthPtr read list
+//    structure identically.
 //
-// THREADING: Carbon AE handlers run on the main thread (probe-verified;
-// the same delivery guarantee the forwarder documents as A4). NSWindow
-// access, performClose, and the CG window-list query all happen on the
-// calling (main) thread.
+// THREADING: Carbon AE handlers run on the main thread. NSWindow access,
+// performClose, and the CG window-list query all happen there.
 //
-// BOUNDARY DISCIPLINE (Q1(a)/D1): app-layer code — AppKit/Foundation/
-// CoreGraphics only; never names a bridge type (the UI boundary audit
-// greps Scripting/ for them, comments included).
+// Boundary rule: app-layer code never names a bridge type (see
+// ScriptingCommands.swift).
 
 import AppKit
 import CoreGraphics
@@ -113,8 +93,7 @@ import Foundation
 
 /// The FourCharCode constants for the standard-suite events handled here
 /// and the descriptor structures osascript puts on the wire. Literal 4CCs
-/// with the ASCII spelling in the comment — the same convention as
-/// ScriptingAE's suite constants and LittleTorrent.sdef's code attributes.
+/// with the ASCII spelling in the comment — the house convention.
 enum ScriptingStandardAE {
     /// 'core' — the standard suite's event class.
     static let eventClassCore: UInt32 = 0x636F7265
@@ -133,39 +112,32 @@ enum ScriptingStandardAE {
     static let formIndex: UInt32 = 0x696E6478
 
     /// errAEEventNotHandled (-1708, MacErrors.h): the event is a valid
-    /// standard-suite request this app does not handle — wrong class,
-    /// wrong form, or wrong shape. The header constant does not import
-    /// into scope; the literal-with-comment is the house convention (cf.
-    /// ScriptingAEDispatchHeal's -1708 guard).
+    /// standard-suite request this app doesn't handle — wrong class,
+    /// form, or shape. The header constant doesn't import into scope;
+    /// the literal-with-comment is the house convention.
     static let notHandled: OSErr = -1708
     /// errAENoSuchObject (-1728, MacErrors.h): the specifier names a
-    /// window that does not exist (index outside 1...count).
+    /// window that doesn't exist (index outside 1...count).
     static let noSuchObject: OSErr = -1728
 }
 
 // MARK: - Window facts + the countable predicate (pure seam)
 
 /// The window properties the countable predicate consults — a value type
-/// so the predicate's truth table is unit-testable without a window
-/// server (the D6 seam discipline, cf. ScriptingAEDispatchHeal's statics).
+/// so the predicate is testable without a window server.
 struct ScriptingWindowFacts {
-    /// NSWindow.isVisible.
     let isVisible: Bool
-    /// NSWindow.isMiniaturized.
     let isMiniaturized: Bool
-    /// NSWindow.sheetParent != nil — the window is presented as a sheet
-    /// attached to a parent.
     let hasSheetParent: Bool
-    /// The window is an NSPanel or subclass.
     let isPanel: Bool
 }
 
 // MARK: - The standard-suite handler
 
-/// The standard-suite Apple-event handlers (improvement req 4): core/'cnte'
-/// (count windows) and core/'clos' (close window N). See the file header
-/// for the wire formats, the registration choice, the window semantics,
-/// and the error-code contract.
+/// The standard-suite Apple-event handlers: core/'cnte' (count windows)
+/// and core/'clos' (close window N). See the file header for the wire
+/// formats, the registration choice, the window semantics, and the
+/// error-code contract.
 enum ScriptingStandardAEHandler {
 
     // MARK: Countable windows
@@ -179,15 +151,12 @@ enum ScriptingStandardAEHandler {
             isPanel: window is NSPanel)
     }
 
-    /// The documented countable contract (file header): on screen or
-    /// minimized, not a sheet, not a panel.
     static func isCountable(_ facts: ScriptingWindowFacts) -> Bool {
         (facts.isVisible || facts.isMiniaturized)
             && !facts.hasSheetParent
             && !facts.isPanel
     }
 
-    /// The countable windows among the given windows, in the given order.
     static func countableWindows(in windows: [NSWindow]) -> [NSWindow] {
         windows.filter { isCountable(facts(for: $0)) }
     }
@@ -195,14 +164,11 @@ enum ScriptingStandardAEHandler {
     // MARK: Front-to-back ordering
 
     /// Orders the candidates front-to-back using the window server's
-    /// on-screen list (the documented `close window N` index order).
-    ///
-    /// CGWindowListCopyWindowInfo(.optionOnScreenOnly,
-    /// .excludeDesktopElements) returns on-screen windows front-to-back
-    /// (index 0 = frontmost — verified empirically); entries carry the
+    /// on-screen list. CGWindowListCopyWindowInfo returns on-screen
+    /// windows front-to-back (index 0 = frontmost); entries carry the
     /// owning pid and the NSWindow.windowNumber, which is the match key.
     /// When the server list is unavailable (nil), the input order is
-    /// returned unchanged — a documented degradation, never a crash.
+    /// returned unchanged — graceful degradation, never a crash.
     static func frontToBack(_ candidates: [NSWindow]) -> [NSWindow] {
         guard let list = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements],
@@ -222,10 +188,9 @@ enum ScriptingStandardAEHandler {
     }
 
     /// The pure ordering step (test seam): candidates whose windowNumber
-    /// appears in cgPosition are placed by that position (front-first;
-    /// equal positions keep input order), and the rest — minimized or
-    /// off-screen windows, which are never frontmost — follow in input
-    /// order.
+    /// appears in cgPosition are placed front-first (equal positions keep
+    /// input order); the rest — minimized or off-screen windows, which
+    /// are never frontmost — follow in input order.
     static func frontToBack(_ candidates: [NSWindow],
                             cgPosition: [Int: Int]) -> [NSWindow] {
         let placed = candidates.enumerated()
@@ -247,18 +212,16 @@ enum ScriptingStandardAEHandler {
     /// Parses an object-specifier descriptor (the 'obj ' copy of a
     /// core/'clos' event's directObject) into a 1-based window index.
     ///
-    /// Wire shape (probe-verified on the real event): a 4-item list
+    /// Wire shape: a 4-item list
     ///   [enum 'indx' (form), type 'cwin' (class), long N (value), null
-    ///   (comparison)].
-    /// Only the index form of the window class is supported. Anything
-    /// else — other forms ('id ' and friends), other classes, malformed
+    ///   (comparison)]. Only the index form of the window class is
+    /// supported; anything else — other forms, other classes, malformed
     /// lists — returns nil, which the caller maps to -1708.
     ///
     /// Reads use explicit desired types (file header, descriptor-read
-    /// discipline): typeChar for the enum form (its coercion yields the
-    /// 4CC's ASCII bytes), typeType for the class (the read yields the
-    /// OSType value), typeSInt32 for the value. Item 4 (the comparison
-    /// slot) is null on the wire and is not read.
+    /// discipline): typeChar for the enum form, typeType for the class,
+    /// typeSInt32 for the value. Item 4 (the comparison slot) is null on
+    /// the wire and is not read.
     static func parseWindowIndex(_ specifier: UnsafePointer<AEDesc>) -> Int? {
         var itemCount: Int = 0
         guard AECountItems(specifier, &itemCount) == noErr, itemCount == 4 else {
@@ -297,12 +260,9 @@ enum ScriptingStandardAEHandler {
     /// Closes the window at the given 1-based front-to-back index among
     /// the ordered candidates. Returns noErr when the close was performed;
     /// -1728 when the index names no window (0, negative, or beyond the
-    /// count — the standard "no such object" answer).
-    ///
-    /// performClose is the delegate-respecting close (file header). The
-    /// caller supplies the front-to-back ordered, countable list — the
-    /// ordering seam (frontToBack) and the selection seam (this function)
-    /// are tested independently and composed in one test.
+    /// count — the standard "no such object" answer). performClose is the
+    /// delegate-respecting close (file header): a vetoed close keeps the
+    /// window and still reports noErr.
     static func close(windowAt index: Int, among candidates: [NSWindow]) -> OSErr {
         guard index >= 1, index <= candidates.count else {
             return ScriptingStandardAE.noSuchObject
@@ -313,15 +273,11 @@ enum ScriptingStandardAEHandler {
 
     // MARK: Wire entry points (the shapes the Carbon handlers call)
 
-    /// Handles core/'cnte' (count elements).
-    ///
-    /// Supported request: kocl == 'cwin' AND a typeNull directObject
-    /// (count all windows). Everything else — another class, a subset
-    /// specifier, a missing kocl — returns -1708: the event is consumed
-    /// at the Carbon layer and answered with a standard error (file
-    /// header, error-code contract).
-    ///
-    /// On success writes the count as a typeSInt32 directObject parameter
+    /// Handles core/'cnte'. Supported request: kocl == 'cwin' AND a
+    /// typeNull directObject (count all windows). Everything else —
+    /// another class, a subset specifier, a missing kocl — returns
+    /// -1708: the event is consumed at the Carbon layer with a standard
+    /// error. On success writes the count as a typeSInt32 directObject
     /// into the reply and returns noErr.
     static func handleCountElements(_ event: UnsafePointer<AppleEvent>,
                                     reply: UnsafeMutablePointer<AppleEvent>,
@@ -358,16 +314,14 @@ enum ScriptingStandardAEHandler {
         return 0 // noErr — see close(windowAt:among:) for the type note
     }
 
-    /// Handles core/'clos' (close).
-    ///
-    /// Supported request: the directObject is an 'obj ' object specifier
-    /// with form 'indx' and class 'cwin' — the wire form of
-    /// `close window N`. The parameter is copied as 'obj ' (identity for
-    /// the real wire; list-to-'obj ' coercion does not exist on this
-    /// host, so a non-'obj ' parameter fails here and is answered -1708
-    /// rather than misparsed). Parse failure -> -1708; index out of
-    /// range -> -1728; otherwise performClose on the selected window ->
-    /// noErr (empty reply — the standard close carries no data).
+    /// Handles core/'clos'. Supported request: the directObject is an
+    /// 'obj ' object specifier with form 'indx' and class 'cwin' — the
+    /// wire form of `close window N`. The parameter is copied as 'obj '
+    /// (identity for the real wire; list-to-'obj ' coercion doesn't
+    /// exist on this host, so a non-'obj ' parameter fails here rather
+    /// than misparsing). Parse failure -> -1708; index out of range ->
+    /// -1728; otherwise performClose -> noErr (empty reply — the
+    /// standard close carries no data).
     static func handleClose(_ event: UnsafePointer<AppleEvent>,
                             windows: [NSWindow]) -> OSErr {
         var specifier = AEDesc()
@@ -387,37 +341,29 @@ enum ScriptingStandardAEHandler {
 
     // MARK: Install (registration + test seam)
 
-    /// The AEInstallEventHandler results, one per registered pair — the
-    /// test seam the host-process pin asserts on (cf. the heal's
-    /// capturedOriginalIMP pin): [noErr, noErr] means both handlers are
-    /// live. internal(get) / private(set).
+    /// The AEInstallEventHandler results, one per registered pair —
+    /// [noErr, noErr] means both handlers are live. Test seam.
     static private(set) var installErrs: [OSErr] = []
 
     /// Guards against a double install: AEInstallEventHandler CHAINS
-    /// handlers for the same (class, id) on repeated calls (a second
-    /// registration would double-handle every event). The app delegate
-    /// fires once per process; the guard makes the once-ness explicit
-    /// rather than relying on the call site (cf. the heal's installed
-    /// guard).
+    /// handlers for the same (class, id) on repeated calls — a second
+    /// registration would double-handle every event.
     private static var installed = false
 
-    /// true when both registrations returned noErr — the host-process
-    /// pin's assertion target.
+    /// true when both registrations returned noErr.
     static var installSucceeded: Bool {
         installErrs.count == 2 && installErrs.allSatisfy { $0 == noErr }
     }
 
-    /// Installs both standard-suite handlers with the Apple Event Manager.
-    /// Called once from ScriptingAppDelegate on the GUI path, beside the
-    /// LTor forwarder registration and the dispatch heal — three
-    /// independent registration layers (file header, "why Carbon").
+    /// Installs both standard-suite handlers with the Apple Event Manager
+    /// — the third of three independent registration layers (file header,
+    /// "why Carbon").
     static func install() {
         guard !installed else { return }
         // AEEventHandlerUPP imports as a plain C function-pointer type
         // whose signature matches the trampolines exactly, so the
         // conversion is direct. (unsafeBitCast of a Swift function VALUE
-        // traps — established during discovery: the original probe's
-        // EXC_BREAKPOINT.)
+        // traps.)
         let countHandler: AEEventHandlerUPP = standardCountHandler
         let closeHandler: AEEventHandlerUPP = standardCloseHandler
         installErrs = [
@@ -441,10 +387,9 @@ private func standardCountHandler(_ theAppleEvent: UnsafePointer<AppleEvent>?,
                                   _ reply: UnsafeMutablePointer<AppleEvent>?,
                                   _ refcon: UnsafeMutableRawPointer?) -> Int16 {
     guard let theAppleEvent, let reply else {
-        // Unreachable in practice: the AE Manager always passes both
-        // descriptors. Defensive answer for the impossible path: the
-        // event goes unhandled rather than fabricating a count (house
-        // discipline, cf. the heal's capturedOriginalIMP guard).
+        // Unreachable in practice — the AE Manager always passes both
+        // descriptors. Defensive answer: leave the event unhandled rather
+        // than fabricate a count.
         return ScriptingStandardAE.notHandled
     }
     return ScriptingStandardAEHandler.handleCountElements(

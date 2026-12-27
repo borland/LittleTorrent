@@ -1,21 +1,18 @@
 import XCTest
 @testable import LittleTorrent
 
-// 5b XCTest surface (breakdown-5.md §5b): the filter/sort pipeline is PURE
-// logic — RowFilter/RowSorting are engine-less, state-less functions (the
-// spec's XCTest surface), and the view-model-level checks drive the in-memory
-// FakeEngine (no libtorrent, no bridge, no window).
+// The filter/sort pipeline is PURE logic — RowFilter/RowSorting are
+// engine-less, state-less functions; the view-model-level checks drive the
+// in-memory FakeEngine (no libtorrent, no bridge, no window).
 //
-// F12 discipline: the ONE test that touches UserDefaults (the write-through
-// check) uses an ephemeral `UserDefaults(suiteName:)` — never `.standard`
-// (the hosted test run launches the real app; `.standard` writes would pollute
-// the real preferences domain). Suite lifecycle follows 5a's pattern: fresh
-// UUID name, domain removed, on-disk plist removed after a short settle.
+// F12 discipline: the ONE UserDefaults-touching test (the write-through
+// check) uses an ephemeral `UserDefaults(suiteName:)` suite — never
+// `.standard` (the hosted run launches the real app; `.standard` writes
+// would pollute the real preferences domain).
 //
-// Resolution 7 (the invariant 5b mutation M3 targets): filtering/sorting
-// derive `visibleRows` ONLY — `rows` itself is NEVER mutated, so AE
-// list/count (which read `rows`) keep listing the session's torrents
-// unfiltered and step 4's proven semantics hold.
+// Invariant: filtering/sorting derive `visibleRows` ONLY — `rows` itself
+// is never mutated, so AE list/count (which read `rows`) keep listing the
+// session's torrents unfiltered.
 
 final class RowFilterSortTests: XCTestCase {
 
@@ -31,8 +28,6 @@ final class RowFilterSortTests: XCTestCase {
     // MARK: name filter (pure)
 
     func testEmptyQueryMatchesAllRows() {
-        // The documented default: an empty query matches every row,
-        // including the metadata-fallback case.
         XCTAssertTrue(RowFilter.matchesName(makeRow(name: "test1"), query: ""))
         XCTAssertTrue(RowFilter.matchesName(makeRow(name: ""), query: ""))
     }
@@ -51,20 +46,19 @@ final class RowFilterSortTests: XCTestCase {
     }
 
     func testNameFilterMatchesFallbackDisplayName() {
-        // F3: an empty name displays "Fetching metadata…" — the filter
-        // matches the DISPLAYED name, fallback included.
+        // The filter matches the DISPLAYED name — the metadata fallback
+        // included.
         let row = makeRow(name: "")
         XCTAssertTrue(RowFilter.matchesName(row, query: "fetching"))
         XCTAssertTrue(RowFilter.matchesName(row, query: "METADATA"))
         XCTAssertFalse(RowFilter.matchesName(row, query: "test"))
     }
 
-    // MARK: status filter (pure — consumes 5a's mapping, never duplicates it)
+    // MARK: status filter (pure — consumes the shared mapping, never duplicates it)
 
     func testStatusFilterNilStateMatchesOnlyAll() {
-        // F4/F3's nil rule: a nil state (no refresh has observed one yet)
-        // matches ONLY .all — treating nil as paused/queued/active would
-        // encode a guess that burned 2f/2i/3c.
+        // A nil state (no refresh has observed one yet) matches ONLY .all
+        // — treating nil as paused/queued/active would encode a guess.
         let nilRow = makeRow(name: "x", state: nil)
         XCTAssertTrue(RowFilter.matchesStatus(nilRow, filter: .all))
         for filter in [TorrentStatusFilter.active, .downloading, .seeding, .paused,
@@ -73,9 +67,9 @@ final class RowFilterSortTests: XCTestCase {
                            "\(filter) must not match a nil state")
         }
 
-        // The mapping IS 5a's matches(_:), consumed: .checking covers
-        // .checkingResumeData; .active rides isActive (allocating/moving);
-        // .stopped (2026-12-27 pause/stop fix) matches ONLY .stopped.
+        // TorrentStatusFilter.matches(_:) consumed, not duplicated:
+        // .checking covers .checkingResumeData; .active rides
+        // isActive; .stopped matches ONLY .stopped.
         XCTAssertTrue(RowFilter.matchesStatus(
             makeRow(name: "x", state: .checkingResumeData), filter: .checking))
         XCTAssertTrue(RowFilter.matchesStatus(
@@ -130,10 +124,9 @@ final class RowFilterSortTests: XCTestCase {
             makeRow(id: "p", name: "p", state: .paused),
             makeRow(id: "st", name: "st", state: .stopped),
         ]
-        // Labels ascending ("Downloading" < "Paused" < "Seeding" <
-        // "Stopped" — the 2026-12-27 label rides the SAME label sort, no
-        // special-casing); a NIL state (no fact observed yet) sorts FIRST —
-        // the documented executor's-latitude rule (RowSorting.sorted).
+        // Labels ascending, no special-casing of any state; a NIL state
+        // (no fact observed yet) sorts FIRST — the documented rule in
+        // RowSorting.sorted.
         XCTAssertEqual(RowSorting.sorted(rows, by: .state).map { $0.id },
                        ["n", "d", "p", "s", "st"])
     }
@@ -156,13 +149,12 @@ final class RowFilterSortTests: XCTestCase {
                        "equal progress must keep add order")
     }
 
-    // MARK: visibleRows composition + resolution-7 invariant (view model)
+    // MARK: visibleRows composition (view model)
 
     @MainActor
     func testVisibleRowsAppliesFilterThenSort() async throws {
         let engine = FakeEngine()
         let vm = TorrentListViewModel(engine: engine, savePath: savePath)
-        // Three torrents with distinct names / progress / state:
         let beta = try await vm.addMagnet(link: "magnet:?xt=urn:btih:b&dn=beta")
         let alpha = try await vm.addMagnet(link: "magnet:?xt=urn:btih:a&dn=Alpha")
         let gamma = try await vm.addMagnet(link: "magnet:?xt=urn:btih:g&dn=gamma")
@@ -174,35 +166,28 @@ final class RowFilterSortTests: XCTestCase {
             makeFakeStatus(name: "gamma", progress: 0.5, state: .paused))
         await vm.refreshStatuses()
 
-        // Defaults: empty query + .all + .none -> visibleRows == rows,
-        // add order.
+        // Defaults: add order, unfiltered.
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["beta", "Alpha", "gamma"])
 
-        // Name filter alone: case-insensitive substring.
         vm.setNameFilter("ALPH")
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["Alpha"])
 
-        // Status filter alone: single bucket.
         vm.setNameFilter("")
         vm.setStatusFilter(.downloading)
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["beta"])
 
-        // Sort by name: case-insensitive ascending.
         vm.setStatusFilter(.all)
         vm.setRowSort(.name)
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["Alpha", "beta", "gamma"])
 
-        // Sort by progress: descending.
         vm.setRowSort(.progress)
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["Alpha", "gamma", "beta"])
 
-        // Sort by state: label ascending (Downloading < Paused < Seeding).
         vm.setRowSort(.state)
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["beta", "gamma", "Alpha"])
 
-        // COMPOSITION (filter ∧ sort at once): .active keeps the
-        // downloading + seeding rows (isActive), drops the paused one;
-        // .progress then orders them most-progressed first.
+        // COMPOSITION: .active keeps the isActive rows, drops the paused
+        // one; .progress then orders most-progressed first.
         vm.setNameFilter("")
         vm.setStatusFilter(.active)
         vm.setRowSort(.progress)
@@ -211,10 +196,9 @@ final class RowFilterSortTests: XCTestCase {
 
     @MainActor
     func testFilteringNeverMutatesRows() async throws {
-        // Resolution 7 — the invariant 5b mutation M3 targets: filtering/
-        // sorting derive visibleRows ONLY. AE list/count read `rows`
-        // (ScriptingCommands.list()/count()) and must keep listing the
-        // session's torrents UNFILTERED, in add order.
+        // The invariant: filtering/sorting derive visibleRows ONLY. AE
+        // list/count read `rows` and must keep listing the session's
+        // torrents UNFILTERED, in add order.
         let engine = FakeEngine()
         let vm = TorrentListViewModel(engine: engine, savePath: savePath)
         let id1 = try await vm.addMagnet(link: "magnet:?xt=urn:btih:1&dn=one")
@@ -239,7 +223,6 @@ final class RowFilterSortTests: XCTestCase {
         vm.setStatusFilter(.all)
         _ = vm.visibleRows
 
-        // rows is untouched: same count, same add order, same facts.
         XCTAssertEqual(vm.rows.count, 2, "filtering/sorting must NEVER mutate rows")
         XCTAssertEqual(vm.rows.map { $0.id }, rowsBefore.map { $0.id },
                        "add order must survive filtering")
@@ -248,11 +231,10 @@ final class RowFilterSortTests: XCTestCase {
 
     @MainActor
     func testJustAddedNilStateRowVanishesFromNonAllFiltersUntilRefresh() async throws {
-        // The documented nil-state behavior (F4 + F3's nil rule): a just-
-        // added row (state nil — no refresh has observed one) matches ONLY
-        // .all, even when the engine's status would match another bucket.
-        // It vanishing from every non-All filter until the first refresh is
-        // correct behavior, not a bug.
+        // A just-added row (state nil — no refresh has observed one)
+        // matches ONLY .all, even when the engine's stored status would
+        // match another bucket. Vanishing from every non-All filter until
+        // the first refresh is correct behavior, not a bug.
         let engine = FakeEngine()
         let vm = TorrentListViewModel(engine: engine, savePath: savePath)
         let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:1&dn=one")
@@ -278,7 +260,7 @@ final class RowFilterSortTests: XCTestCase {
         let suiteName = "com.littorrent.tests.filter-write-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)
         // A nil suite means the daemon rejected the name — fail loudly
-        // rather than skip silently (house discipline, 5a's pattern).
+        // rather than skip silently.
         XCTAssertNotNil(defaults, "ephemeral suite \(suiteName) could not be created")
         defer {
             defaults?.removePersistentDomain(forName: suiteName)
@@ -291,32 +273,26 @@ final class RowFilterSortTests: XCTestCase {
         let seeded = AppPreferences(
             saveLocation: .folder(URL(fileURLWithPath: "/tmp/seeded-folder")),
             nameFilter: "seeded", statusFilter: .seeding, rowSort: .name)
-        // Seed the STORE too (piece 5d): the bootstrap seeds the view model
-        // FROM the store's loaded state, so both start consistent — and the
-        // merge-on-write setters load the store's CURRENT state on every
-        // write (the store, not the view model's copy, is the source of
-        // truth). The cross-holder clobber this prevents is pinned by
-        // PreferencesCompositionTests'
-        // testWindowAndToolbarChangesNeverClobberEachOther.
+        // Seed the STORE too: the bootstrap seeds the view model FROM the
+        // store's loaded state, and the merge-on-write setters load the
+        // store's CURRENT state on every write — the store, not the view
+        // model's copy, is the source of truth. The cross-holder clobber
+        // this prevents is pinned by PreferencesCompositionTests.
         store.save(seeded)
         let engine = FakeEngine()
-        // Primary init form (the convenience `init(engine:savePath:)` takes
-        // no preferences — F2's call sites keep the constant-provider form;
-        // this test needs the seeded/store form).
+        // The convenience init(engine:savePath:) takes no preferences; this
+        // test needs the seeded/store form.
         let vm = TorrentListViewModel(engine: engine, savePathProvider: { self.savePath },
                                       preferences: seeded, preferencesStore: store)
 
-        // Seeded from the injected AppPreferences (5a)...
+        // Seeded from the injected AppPreferences...
         XCTAssertEqual(vm.nameFilter, "seeded")
         XCTAssertEqual(vm.statusFilter, .seeding)
         XCTAssertEqual(vm.rowSort, .name)
 
-        // ...and the setters write through to the store (merge-on-write —
-        // piece 5d): each write loads the store's current state and applies
-        // only the one owned field. saveLocation — seeded INTO the store
-        // above — is untouched by the toolbar's writes: the view model
-        // never writes it (the provider closure / preferences window own
-        // it).
+        // ...and the setters write through (merge-on-write): each write
+        // loads the store's current state and applies only the one owned
+        // field. saveLocation is untouched — the view model never writes it.
         vm.setNameFilter("changed")
         vm.setStatusFilter(.paused)
         vm.setRowSort(.progress)
