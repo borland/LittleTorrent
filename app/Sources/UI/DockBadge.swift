@@ -152,6 +152,63 @@ protocol DockBadgeTile: AnyObject {
     func detach()
 }
 
+/// The badge's PURE geometry derivation: tile height -> line-box, font,
+/// and band sizes (the numbers live HERE, not in `draw`, so the tests can
+/// pin them). Tile-relative on purpose: dock tiles run ~64-128 pt and a
+/// fixed point size would be unreadable at the small end and oversized at
+/// the large end.
+///
+/// The size headroom is spent: 2x the old size (lineHeightFactor 0.30)
+/// would put the two-line band at ~72% of the tile — a full takeover
+/// of the icon, not a band — and the longest realistic line
+/// ("↓ 999.9 MB/s", ~6.5 em wide in bold system) would need ~0.6x
+/// horizontal condensing to stay inside the tile. As set (1.5x the old
+/// size), the band stays a ~54% strip and the condensing mild (~0.8x) —
+/// legible text without eating the icon.
+enum DockBadgeGeometry {
+
+    /// Line-box height as a fraction of the tile height.
+    static let lineHeightFactor: CGFloat = 0.225
+
+    /// Line-box floor for pathologically small tiles. Below ~36 pt of
+    /// tile (8 / 0.225) this floor (not the factor) sets the size; width
+    /// condensing (`textScaleFit`) is what keeps the text inside the tile
+    /// there. (The OLD 0.15 factor's floor bit below ~53 pt — which is
+    /// why the >= 150% size pin only claims heights above that line.)
+    static let lineHeightFloor: CGFloat = 8.0
+
+    /// Font point size as a fraction of the line box — 0.85 lets the
+    /// natural text height fill the line box without the lines overlapping.
+    static let fontToLineRatio: CGFloat = 0.85
+
+    /// Band padding beyond the stacked line boxes (fraction of one line).
+    static let bandPaddingFactor: CGFloat = 0.4
+
+    static func lineHeight(tileHeight: CGFloat) -> CGFloat {
+        max(lineHeightFloor, tileHeight * lineHeightFactor)
+    }
+
+    static func fontSize(tileHeight: CGFloat) -> CGFloat {
+        lineHeight(tileHeight: tileHeight) * fontToLineRatio
+    }
+
+    static func bandHeight(tileHeight: CGFloat, lineCount: Int) -> CGFloat {
+        let lineHeight = lineHeight(tileHeight: tileHeight)
+        return lineHeight * CGFloat(lineCount)
+            + lineHeight * bandPaddingFactor
+    }
+
+    /// Horizontal scale for one line: 1.0 when it fits the tile width,
+    /// else the fraction that makes it fit EXACTLY — condense, never
+    /// clip (AppKit clips drawing to the view, and the tile edge is a
+    /// hard limit; a clipped rate string is unreadable chrome).
+    static func textScaleFit(textWidth: CGFloat,
+                             tileWidth: CGFloat) -> CGFloat {
+        guard textWidth > tileWidth, tileWidth > 0 else { return 1.0 }
+        return tileWidth / textWidth
+    }
+}
+
 /// The overlay view: draws the application icon as the base (the
 /// contentView REPLACES the system tile rendering — the Transmission
 /// BadgeView precedent), plus the speed lines over the bottom when a
@@ -181,14 +238,13 @@ final class DockBadgeView: NSView {
                       fraction: 1.0)
         }
         // Overlay: the speed lines over a dark band at the bottom of the
-        // tile. Font sizes scale with the tile (the dock tile is ~64-128
-        // pt; a fixed size would be unreadable at the small end and
-        // oversized at the large end).
+        // tile — every size comes from DockBadgeGeometry (the derivation
+        // the tests pin), so draw() holds no magic numbers.
         guard let text, !text.isEmpty else { return }
         let lines = text.components(separatedBy: DockBadgeText.lineSeparator)
-        let lineHeight = max(8.0, bounds.height * 0.15)
-        let fontSize = lineHeight * 0.85
-        let bandHeight = lineHeight * CGFloat(lines.count) + lineHeight * 0.4
+        let lineHeight = DockBadgeGeometry.lineHeight(tileHeight: bounds.height)
+        let bandHeight = DockBadgeGeometry.bandHeight(
+            tileHeight: bounds.height, lineCount: lines.count)
         let band = NSRect(x: 0, y: 0,
                           width: bounds.width, height: bandHeight)
         NSColor.black.withAlphaComponent(0.65).setFill()
@@ -198,10 +254,12 @@ final class DockBadgeView: NSView {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.boldSystemFont(ofSize: fontSize),
+            .font: NSFont.boldSystemFont(
+                ofSize: DockBadgeGeometry.fontSize(tileHeight: bounds.height)),
             .foregroundColor: NSColor.white,
             .paragraphStyle: paragraph,
         ]
+        let ctx = NSGraphicsContext.current?.cgContext
         for (index, line) in lines.enumerated() {
             // Lines stack from the BOTTOM of the band up (the download
             // line first — it is the more urgent of the two, matching the
@@ -211,11 +269,23 @@ final class DockBadgeView: NSView {
             let attributed = NSAttributedString(string: line,
                                                 attributes: attributes)
             let size = attributed.size()
+            // A line wider than the tile is condensed around the tile's
+            // midline (centered stays centered); short lines draw as-is.
+            let scaleX = DockBadgeGeometry.textScaleFit(
+                textWidth: size.width, tileWidth: bounds.width)
+            if let ctx, scaleX < 1.0 {
+                ctx.saveGState()
+                ctx.translateBy(x: bounds.midX * (1 - scaleX), y: 0)
+                ctx.scaleBy(x: scaleX, y: 1)
+            }
             attributed.draw(in: NSRect(
                 x: bounds.midX - size.width / 2,
                 y: y,
                 width: size.width,
                 height: lineHeight))
+            if let ctx, scaleX < 1.0 {
+                ctx.restoreGState()
+            }
         }
     }
 }

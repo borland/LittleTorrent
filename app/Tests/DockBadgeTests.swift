@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import LittleTorrent
 
@@ -7,9 +8,11 @@ import XCTest
 // badge can never diverge from row/footer text), the controller over a
 // RECORDING fake tile (dedupe, hide-on-zero, show-on-nonzero,
 // filter-independence, synchronous first evaluation, detach
-// no-resurrection), and the wiring proof that badge updates ride the
+// no-resurrection), the wiring proof that badge updates ride the
 // view model's EXISTING rows publisher with NO direct refresh() call and
-// NO timer.
+// NO timer, and the GEOMETRY pins (font size >= 150% of the original
+// derivation, band stays a strip not a tile takeover, longest realistic
+// strings fit the tile width under mild condensing).
 //
 // 🔴 F12 discipline: NO test touches the real dock. The controller tests
 // inject the recording fake; the production wiring is guarded off the
@@ -395,5 +398,86 @@ final class DockBadgeTests: XCTestCase {
         XCTAssertEqual(wired.tile.badgeCalls,
                        ["↓ 1.5 MB/s", "↓ 5.0 MB/s\n↑ 100.0 KB/s"])
         wired.controller.detach()
+    }
+
+    // MARK: 4. The badge geometry — size, band proportion, width fit
+
+    func testBadgeFontSizeIsAtLeast150PercentOfTheOriginalDerivation() {
+        // The size pin, written against the ORIGINAL inline derivation
+        // (max(8, H*0.15) * 0.85) as literals: reverting any factor of
+        // DockBadgeGeometry toward the old trio fails here, by name.
+        // Heights start at 56: the >= 150% guarantee only holds above
+        // ~53.4 pt (8 / 0.15), where the ORIGINAL derivation still scales
+        // with the factor — below that it clamps at its 8 pt floor while
+        // the new one keeps scaling, so the ratio dips under 1.5 there.
+        // Real dock tiles (~64-128 pt, system-set) are all above the line.
+        for height: CGFloat in [56, 64, 96, 128, 192, 256] {
+            let original = max(8.0, height * 0.15) * 0.85
+            XCTAssertGreaterThanOrEqual(
+                DockBadgeGeometry.fontSize(tileHeight: height),
+                original * 1.5,
+                "H=\(height): badge text must stay >= 150% of the "
+                + "original size (the legibility floor)")
+        }
+    }
+
+    func testBadgeBandStaysABandNotATileTakeover() {
+        // The look contract: the band stays a strip at the bottom of the
+        // tile (~54% of it for two lines at the current factors). A factor
+        // of 0.30 (2x the old 0.15) would push it to ~72% — a full
+        // takeover — and anything past 55% fails here, by name.
+        for height: CGFloat in [36, 48, 56, 64, 96, 128, 256] {
+            let twoLines = DockBadgeGeometry.bandHeight(
+                tileHeight: height, lineCount: 2)
+            XCTAssertLessThanOrEqual(twoLines, height * 0.55,
+                                     "H=\(height): two-line band must stay "
+                                     + "under 55% of the tile")
+            let oneLine = DockBadgeGeometry.bandHeight(
+                tileHeight: height, lineCount: 1)
+            XCTAssertLessThanOrEqual(oneLine, height * 0.55,
+                                     "H=\(height): one-line band must stay "
+                                     + "under 55% of the tile")
+        }
+    }
+
+    func testLongestRealisticStringsFitTheTileWidthWithMildCondensing() {
+        // The fit pin: the longest realistic badge line (12 chars —
+        // "↓ 999.9 MB/s" and friends, the formatter's widest outputs) at
+        // the NEW font size must land inside the tile width once
+        // condensed, and the condensing must stay mild (>= 0.7x) so the
+        // glyphs remain readable — a squashed string is unreadable chrome.
+        let longest = ["↓ 999.9 MB/s", "↑ 999.9 MB/s",
+                       "↓ 1023 B/s", "↑ 340.0 KB/s"]
+        for height: CGFloat in [48, 64, 96, 128, 256] {
+            let font = NSFont.boldSystemFont(
+                ofSize: DockBadgeGeometry.fontSize(tileHeight: height))
+            for string in longest {
+                let width = (string as NSString)
+                    .size(withAttributes: [.font: font]).width
+                let scale = DockBadgeGeometry.textScaleFit(
+                    textWidth: width, tileWidth: height)
+                XCTAssertLessThanOrEqual(width * scale, height + 0.5,
+                                         "H=\(height) \(string): the line "
+                                         + "must fit the tile width")
+                XCTAssertGreaterThanOrEqual(scale, 0.7,
+                                            "H=\(height) \(string): "
+                                            + "condensing must stay mild")
+            }
+        }
+    }
+
+    func testTextScaleFitCondensesOnlyWhenTheLineExceedsTheTile() {
+        // The condense valve's semantics: at-or-under the tile width the
+        // scale is exactly 1.0 (no gratuitous squashing); over it, the
+        // exact fit fraction.
+        XCTAssertEqual(DockBadgeGeometry.textScaleFit(textWidth: 40,
+                                                      tileWidth: 128), 1.0)
+        XCTAssertEqual(DockBadgeGeometry.textScaleFit(textWidth: 128,
+                                                      tileWidth: 128), 1.0)
+        XCTAssertEqual(DockBadgeGeometry.textScaleFit(textWidth: 256,
+                                                      tileWidth: 128), 0.5)
+        XCTAssertEqual(DockBadgeGeometry.textScaleFit(textWidth: 100,
+                                                      tileWidth: 0), 1.0,
+                       "a zero-width tile must not divide by zero")
     }
 }
