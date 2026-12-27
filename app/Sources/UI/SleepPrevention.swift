@@ -6,7 +6,7 @@
 // AppPreferences.swift).
 //
 // THREE LAYERS (the house pattern: pure derivation + thin platform
-// wrapper — cf. RowPresentation, OpenContainingFolder):
+// wrapper — cf. RowPresentation, RevealInFinder):
 //  1. `SleepPreventionMode` (AppPreferences.swift) — the persisted setting
 //     and its per-torrent-state predicate (mapping documented there).
 //  2. `SleepAssertionKeeper` — the assertion STATE MACHINE as a transition

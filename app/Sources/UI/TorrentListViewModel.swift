@@ -127,7 +127,7 @@ struct TorrentRow: Identifiable, Equatable {
     /// from the same `TorrentAddOptions.savePath` the engine was given,
     /// then kept fresh by the refresh pass — the engine's `savePath` is
     /// the source of truth. `nil` means "not known" (test-constructed
-    /// rows); `OpenContainingFolder.isEnabled` derives its nil case from
+    /// rows); `RevealInFinder.isEnabled` derives its nil case from
     /// exactly this.
     var savePath: URL? = nil
 }

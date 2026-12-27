@@ -792,13 +792,13 @@ final class TorrentListViewModelTests: XCTestCase {
                        "an explicit savePath: must win over the provider")
     }
 
-    // MARK: Row save-path wiring (Open Containing Folder)
+    // MARK: Row save-path wiring (Reveal in Finder)
 
     func testAddSeedsRowSavePathOnBothAddPaths() async throws {
         // Every appended row carries the save path it was added with —
         // the provider's value on `add`, the explicit override on
         // `addMagnet` (the same TorrentAddOptions.savePath the engine
-        // received; "Open Containing Folder" addresses rows off this
+        // received; "Reveal in Finder" addresses rows off this
         // field). A row appended without one would silently disable the
         // menu/toolbar action for it.
         let engine = FakeEngine()
