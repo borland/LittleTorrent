@@ -436,11 +436,18 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 let stateData = try? Data(contentsOf: stateURL)
                 // Piece 2i: the frozen SessionSettings DOES carry the three
                 // queuing limits, so they are applied here rather than left
-                // unconsumed. `nil` becomes -1, the bridge's "not specified"
-                // sentinel, which leaves libtorrent's own default in place.
-                // Piece 2j consumes listenPort the same way (the frozen
-                // surface defines it: "nil lets the engine choose an
-                // ephemeral port").
+                // unconsumed. `nil` becomes -1 — which since the 2026-12-27
+                // queue-management enhancement is libtorrent's documented
+                // UNLIMITED sentinel passed THROUGH to the settings pack
+                // (settings_pack.hpp @ 87b77c0:1403), matching the frozen
+                // surface's own "nil = no engine-level cap" wording. (The
+                // bridge's earlier "-1 = unspecified, keep libtorrent's
+                // default" reading is gone — see LTSession.mm's construction
+                // comment.) Piece 2j consumes listenPort the same way (the
+                // frozen surface defines it: "nil lets the engine choose an
+                // ephemeral port") — NOTE listenPort's -1 is still the
+                // bridge's "unspecified" sentinel; only the queue limits
+                // changed meaning.
                 let bridge = LTSession(
                     savePath: settings.savePath.path,
                     dhtEnabled: settings.dhtEnabled,
@@ -1190,12 +1197,12 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
                 guard let session = self.session else {
-                    Self.logLimitFailure("download", reason: "no running session")
+                    Self.logLimitFailure("global download", reason: "no running session")
                     continuation.resume()
                     return
                 }
                 if !session.setGlobalDownloadLimit(bytesPerSecond ?? Self.unlimitedSessionLimit) {
-                    Self.logLimitFailure("download", reason: "bridge refused the write")
+                    Self.logLimitFailure("global download", reason: "bridge refused the write")
                 }
                 continuation.resume()
             }
@@ -1208,12 +1215,12 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
                 guard let session = self.session else {
-                    Self.logLimitFailure("upload", reason: "no running session")
+                    Self.logLimitFailure("global upload", reason: "no running session")
                     continuation.resume()
                     return
                 }
                 if !session.setGlobalUploadLimit(bytesPerSecond ?? Self.unlimitedSessionLimit) {
-                    Self.logLimitFailure("upload", reason: "bridge refused the write")
+                    Self.logLimitFailure("global upload", reason: "bridge refused the write")
                 }
                 continuation.resume()
             }
@@ -1253,12 +1260,91 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    /// Reports a global-limit failure without throwing. The protocol's
-    /// `setGlobal*Limit` members are non-throwing, so there is no channel to
-    /// report through; silence would be worse than a line on stderr.
+    /// Reports a limit failure without throwing. The protocol's
+    /// `setGlobal*Limit` / `setQueueLimits` members are non-throwing, so
+    /// there is no channel to report through; silence would be worse than a
+    /// line on stderr. `kind` names the limit family ("global download",
+    /// "global upload", "queue").
     private static func logLimitFailure(_ kind: String, reason: String) {
         FileHandle.standardError.write(
-            Data("LibTorrentEngine: global \(kind) limit not applied: \(reason)\n".utf8))
+            Data("LibTorrentEngine: \(kind) limit not applied: \(reason)\n".utf8))
+    }
+
+    // MARK: Queue management (2026-12-27 queue-management enhancement)
+
+    /// Sets the session's queue-management limits — live, no restart.
+    ///
+    /// The bridge posts one settings pack through libtorrent's
+    /// `apply_settings`; the registered apply handler for both limits
+    /// (`trigger_auto_manage`, settings_pack.cpp @ 87b77c0:270-271) re-runs
+    /// the queue manager against the new values — over-limit auto-managed
+    /// torrents are gracefully paused, freed slots promote queued ones.
+    /// `nil` members map to -1, libtorrent's documented unlimited sentinel
+    /// (settings_pack.hpp @ 87b77c0:1403) — the honest unlimited, not a
+    /// clamped stand-in.
+    ///
+    /// Same async caveat as the global-limit setters: the write is
+    /// asynchronous inside libtorrent, so this member cannot report a
+    /// delayed failure (stderr instead) and readers must POLL
+    /// `queueLimits()` — and any observed queue effect, which can lag the
+    /// settings read-back by up to ~1 s (libtorrent defers a recalculation
+    /// that ran within the last second; session_impl.cpp @ 87b77c0:
+    /// 6815-6830).
+    func setQueueLimits(_ limits: QueueLimits) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                guard let session = self.session else {
+                    Self.logLimitFailure("queue", reason: "no running session")
+                    continuation.resume()
+                    return
+                }
+                if !session.setQueueLimitsActiveDownloads(limits.maxActiveDownloads ?? -1,
+                                                          activeSeeds: limits.maxActiveSeeds ?? -1) {
+                    Self.logLimitFailure("queue", reason: "bridge refused the write")
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    /// The session's current queue limits — the honest read-back after
+    /// `setQueueLimits` (poll; the write is asynchronous inside libtorrent).
+    ///
+    /// Reads the APPLIED settings pack (`get_settings()` is a synchronous
+    /// read — the bridge's -activeDownloadsLimit / -activeSeedsLimit).
+    /// libtorrent encodes unlimited as any negative value
+    /// (session_impl.cpp @ 87b77c0:4225-4230); every negative collapses to
+    /// `nil` here, the protocol's unlimited convention. With no running
+    /// session the answer is the identity value (both `nil`), the same
+    /// "no fact yet" shape `globalDownloadLimit()` uses.
+    func queueLimits() async -> QueueLimits {
+        await withCheckedContinuation { (continuation: CheckedContinuation<QueueLimits, Never>) in
+            queue.async {
+                guard let session = self.session else {
+                    continuation.resume(
+                        returning: QueueLimits(maxActiveDownloads: nil, maxActiveSeeds: nil))
+                    return
+                }
+                // Parenthesized CALLS, matching the house's import shape for
+                // the bridge's zero-argument getters (-globalDownloadLimit()
+                // is called the same way two sections above).
+                let downloads = session.activeDownloadsLimit()
+                let seeds = session.activeSeedsLimit()
+                continuation.resume(returning: QueueLimits(
+                    maxActiveDownloads: Self.appliedQueueLimit(downloads),
+                    maxActiveSeeds: Self.appliedQueueLimit(seeds)))
+            }
+        }
+    }
+
+    /// The bridge's raw queue-limit read-back (NSNumber; nil = no running
+    /// session) to the protocol's shape: any NEGATIVE is libtorrent's
+    /// unlimited encoding (session_impl.cpp @ 87b77c0:4225-4230), collapsed
+    /// to `nil`; a non-negative value passes through as the applied limit.
+    private static func appliedQueueLimit(_ raw: NSNumber?) -> Int? {
+        guard let raw else { return nil }
+        let value = raw.intValue
+        return value < 0 ? nil : value
     }
 
     // MARK: Session-state persistence (piece 2j)

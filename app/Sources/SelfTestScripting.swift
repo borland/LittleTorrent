@@ -218,7 +218,13 @@ extension SelfTest {
                 // Temp dirs only — the real Application Support directory is
                 // never touched.
                 let environment = try AppEnvironment(resumeDirectory: tempDir)
-                try await environment.startSession(savePath: tempDir)
+                // The queue limits mirror the GUI bootstrap's wiring (it
+                // passes the LOADED preferences' limits); the documented
+                // defaults are the single-source value here — this scenario
+                // tests the AE surface, not the limits (the session scenario
+                // pins those).
+                try await environment.startSession(savePath: tempDir,
+                                                   queueLimits: AppPreferences().queueLimits)
                 // The GUI bootstrap's wiring (AppSessionHolder.bootstrap):
                 // the library store lives in the engine's resume directory.
                 // Check 3's stop and check 4's re-add need it — the record +

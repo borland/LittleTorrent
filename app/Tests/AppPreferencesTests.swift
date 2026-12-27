@@ -94,6 +94,18 @@ final class AppPreferencesTests: XCTestCase {
         // `.never` — a power-management behavior change is opt-in.
         XCTAssertEqual(loaded.sleepPreventionMode, .never,
                        "default sleepPreventionMode must be .never (opt-in)")
+        // Queue limits (2026-12-27 enhancement): a fresh install (no keys)
+        // decodes to the DOCUMENTED defaults — 3 downloads / unlimited
+        // seeds. This pin IS the single-defaults-place discipline: the
+        // values live in exactly one place (AppPreferences.queueLimits'
+        // field default), and an old preferences blob without the keys
+        // must land on them, never degrade. A later user correction of
+        // the defaults reading changes the field default and this pin
+        // together — one line + one expectation.
+        XCTAssertEqual(loaded.queueLimits,
+                       QueueLimits(maxActiveDownloads: 3, maxActiveSeeds: nil),
+                       "an old blob without the queue-limit keys must decode "
+                       + "to the documented defaults (3 downloads / unlimited seeds)")
     }
 
     // MARK: round-trips
@@ -133,6 +145,11 @@ final class AppPreferencesTests: XCTestCase {
         // store's sanitize pass leaves untouched.
         original.columnWidths = TorrentColumnWidths(
             statusWidth: 137, progressWidth: 158)
+        // Queue limits (2026-12-27 enhancement) join the sweep: BOTH
+        // shapes — a numeric downloads limit AND unlimited seeds — so a
+        // write that dropped the sentinel or substituted a number for
+        // "unlimited" fails here.
+        original.queueLimits = QueueLimits(maxActiveDownloads: 7, maxActiveSeeds: nil)
         store.save(original)
 
         let loaded = store.load()
@@ -144,6 +161,8 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertEqual(loaded.rowSort, original.rowSort, "rowSort")
         XCTAssertEqual(loaded.columnWidths, original.columnWidths,
                        "columnWidths")
+        XCTAssertEqual(loaded.queueLimits, original.queueLimits,
+                       "queueLimits (numeric downloads + unlimited seeds)")
     }
 
     func testCorruptKeyDegradesOnlyThatField() {
@@ -157,6 +176,13 @@ final class AppPreferencesTests: XCTestCase {
         // Sleep prevention (enhancement, 2026-12-27) joins the per-field
         // degrade sweep: a corrupt mode raw value.
         defaults.set("sleep-when-you-feel-like-it", forKey: "sleepPreventionMode")
+        // Queue limits (2026-12-27 enhancement) join the sweep: a VALID
+        // downloads key (9 — must survive) beside a CORRUPT seeds key (0 —
+        // below the sentinel's -1 and unreachable from the UI's 1...max
+        // band, so it degrades to the default), proving the two keys
+        // degrade independently.
+        defaults.set(9, forKey: "queueMaxActiveDownloads")
+        defaults.set(0, forKey: "queueMaxActiveSeeds")
 
         let loaded = store.load()
         XCTAssertEqual(loaded.statusFilter, .all,
@@ -169,6 +195,103 @@ final class AppPreferencesTests: XCTestCase {
                        "a corrupt key must not affect the other fields")
         XCTAssertEqual(loaded.rowSort, .name,
                        "a corrupt key must not affect the other fields")
+        XCTAssertEqual(loaded.queueLimits.maxActiveDownloads, 9,
+                       "a VALID queue key must survive the OTHER key's corruption")
+        XCTAssertNil(loaded.queueLimits.maxActiveSeeds,
+                     "a corrupt seeds value (0) must degrade to the default "
+                     + "(unlimited), not to a number")
+    }
+
+    // MARK: queue limits (2026-12-27 queue-management enhancement)
+
+    func testQueueLimitsUnlimitedSentinelRoundTrips() {
+        // The unlimited representation, end to end through the store:
+        // nil (the model's unlimited) persists as the -1 sentinel and
+        // decodes back to nil — both members, both directions. A design
+        // that persisted nil as a number (or dropped the sentinel) fails.
+        let store = PreferencesStore(defaults: defaults)
+        store.save(AppPreferences(queueLimits: QueueLimits(maxActiveDownloads: 3,
+                                                           maxActiveSeeds: nil)))
+        // The persisted FORM is pinned too: -1 is the sentinel, not 0 or
+        // an absent key (an absent key would mean "first run", which
+        // save() never produces).
+        XCTAssertEqual(defaults.object(forKey: "queueMaxActiveSeeds") as? Int, -1,
+                       "unlimited seeds must persist as the -1 sentinel")
+        XCTAssertEqual(defaults.object(forKey: "queueMaxActiveDownloads") as? Int, 3,
+                       "a numeric downloads limit persists as itself")
+        let loaded = store.load()
+        XCTAssertEqual(loaded.queueLimits,
+                       QueueLimits(maxActiveDownloads: 3, maxActiveSeeds: nil),
+                       "the unlimited sentinel must decode back to nil")
+
+        // BOTH unlimited: the sentinel on both keys.
+        store.save(AppPreferences(queueLimits: QueueLimits(maxActiveDownloads: nil,
+                                                           maxActiveSeeds: nil)))
+        let loadedAllUnlimited = store.load()
+        XCTAssertNil(loadedAllUnlimited.queueLimits.maxActiveDownloads,
+                     "nil downloads must survive as unlimited")
+        XCTAssertNil(loadedAllUnlimited.queueLimits.maxActiveSeeds,
+                     "nil seeds must survive as unlimited")
+    }
+
+    func testQueueLimitPolicySanitizeEdges() {
+        // The documented sanitize/clamp rules (QueueLimitPolicy's type
+        // doc), edge by edge:
+        XCTAssertEqual(QueueLimitPolicy.sanitized(-1, fallback: 3), nil,
+                       "the sentinel is unlimited, never a number")
+        XCTAssertEqual(QueueLimitPolicy.sanitized(1, fallback: 3), 1,
+                       "the minimum is a legal limit")
+        XCTAssertEqual(QueueLimitPolicy.sanitized(500, fallback: 3), 500,
+                       "an in-band value survives untouched")
+        XCTAssertEqual(QueueLimitPolicy.sanitized(QueueLimitPolicy.maximum, fallback: 3),
+                       QueueLimitPolicy.maximum,
+                       "the maximum boundary survives")
+        XCTAssertEqual(QueueLimitPolicy.sanitized(QueueLimitPolicy.maximum + 1, fallback: 3),
+                       QueueLimitPolicy.maximum,
+                       "above the band clamps DOWN (the column-widths precedent)")
+        XCTAssertEqual(QueueLimitPolicy.sanitized(0, fallback: 3), 3,
+                       "0 is corrupt (unreachable from the UI) — degrade to default")
+        XCTAssertEqual(QueueLimitPolicy.sanitized(-2, fallback: 3), 3,
+                       "below the sentinel is corrupt — degrade to default")
+        // The unlimited fallback shape: a corrupt value degrades to the
+        // field's default even when that default IS unlimited.
+        XCTAssertNil(QueueLimitPolicy.sanitized(0, fallback: nil),
+                     "corrupt value + unlimited default degrades to unlimited")
+        // persisted(): the inverse mapping.
+        XCTAssertEqual(QueueLimitPolicy.persisted(nil), -1,
+                       "nil persists as the sentinel")
+        XCTAssertEqual(QueueLimitPolicy.persisted(7), 7,
+                       "a number persists as itself")
+    }
+
+    @MainActor
+    func testQueueLimitsModelMutationPreservesOtherHolders() {
+        // The window's queueLimits mutation is merge-on-write: it changes
+        // ITS field only and preserves the toolbar's and list view's
+        // fields from the store's current state (the same contract
+        // testWindowAndToolbarChangesNeverClobberEachOther pins for
+        // saveLocation).
+        let store = PreferencesStore(defaults: defaults)
+        // The toolbar/list-view holder's state, written first.
+        var merged = store.load()
+        merged.nameFilter = "toolbar-mine"
+        merged.columnWidths = TorrentColumnWidths(statusWidth: 111, progressWidth: 222)
+        store.save(merged)
+
+        let model = PreferencesModel(preferences: store.load(), store: store)
+        model.update(queueLimits: QueueLimits(maxActiveDownloads: 5, maxActiveSeeds: 2))
+
+        let after = store.load()
+        XCTAssertEqual(after.queueLimits,
+                       QueueLimits(maxActiveDownloads: 5, maxActiveSeeds: 2),
+                       "the window's queueLimits mutation must persist")
+        XCTAssertEqual(after.nameFilter, "toolbar-mine",
+                       "the queueLimits mutation must NOT clobber the toolbar's field")
+        XCTAssertEqual(after.columnWidths,
+                       TorrentColumnWidths(statusWidth: 111, progressWidth: 222),
+                       "the queueLimits mutation must NOT clobber the list view's fields")
+        XCTAssertEqual(model.preferences.queueLimits.maxActiveDownloads, 5,
+                       "the model's published copy must track the write")
     }
 
     // MARK: sort labels (the "Add Order" rename)

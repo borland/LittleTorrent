@@ -29,6 +29,17 @@
 // (DefaultHandlerRegistration — ask + read back + honest report; see
 // that file's header for the platform research behind the design).
 //
+// The queue-management enhancement (2026-12-27) adds the "Torrent queue"
+// section (placed after "Prevent sleep" — behavior settings group; the
+// section order is Save location / Prevent sleep / Torrent queue /
+// Default handler / Licenses): TWO independent controls (downloads /
+// seeds), each an "Unlimited" toggle beside a stepper. The engine truth
+// the UI states: changes apply IMMEDIATELY to the running session
+// (libtorrent re-runs its queue manager on the settings change — the
+// TorrentEngine.setQueueLimits doc carries the source citations), so the
+// section says so rather than promising a restart. No AE exposure
+// (not requested).
+//
 // The window binds to the process-wide SINGLE instance
 // (PreferencesHolder.shared) — the same one the bootstrap and the GUI add
 // rule (guiSaveFolder) use. Non-sandboxed per resolution 1: the panel's
@@ -41,7 +52,8 @@ import SwiftUI
 
 /// The Settings scene's content (standard ⌘,): the save-location section
 /// bound to the shared preferences instance, the sleep-prevention section,
-/// the default-handler section (default-handler requirement), and the
+/// the torrent-queue section (queue-management enhancement), the
+/// default-handler section (default-handler requirement), and the
 /// licenses section (licenses enhancement — a sub-dialog sheet, no
 /// persisted field: the licenses are static bundle content).
 struct PreferencesView: View {
@@ -56,6 +68,8 @@ struct PreferencesView: View {
                     SaveLocationSection(model: holder.model)
                     Divider()
                     SleepPreventionSection(model: holder.model)
+                    Divider()
+                    QueueLimitsSection(model: holder.model)
                     Divider()
                     DefaultHandlerSection()
                     Divider()
@@ -205,6 +219,134 @@ private struct SleepPreventionSection: View {
                 + "still sleep.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Torrent-queue section (2026-12-27 queue-management enhancement)
+
+/// The "Torrent queue" controls: TWO INDEPENDENT limits (the requirement's
+/// example — "10 downloading and 1 seeding, or vice versa" — only makes
+/// sense if the controls are independent), one row each:
+///  - an "Unlimited" toggle — the requirement's "nice way to represent
+///    'unlimited'": the engine's true semantics (libtorrent's documented
+///    -1 sentinel, settings_pack.hpp @ 87b77c0:1403), not a clamped
+///    stand-in; unlimited is checked by DEFAULT for seeds and unchecked
+///    (3) for downloads — the documented defaults in AppPreferences
+///    .queueLimits (the one place they live);
+///  - a stepper (1...QueueLimitPolicy.maximum), shown only when Unlimited
+///    is OFF.
+///
+/// Every change goes through BOTH halves of the apply path:
+///  1. `PreferencesModel.update(queueLimits:)` — the window's owned field,
+///     merge-on-write (persisted immediately, other holders untouched);
+///  2. `AppSessionHolder.applyQueueLimits(_:)` — the LIVE session applies
+///     the new limits at once (libtorrent re-runs its queue manager on the
+///     settings change — the engine's `setQueueLimits` doc carries the
+///     source citations). The caption states this truth; no restart is
+///     involved. If the session is not up (bootstrap failed), the apply is
+///     a no-op and the persisted value applies at the next launch
+///     (AppSessionHolder.applyQueueLimits' doc).
+///
+/// Turning Unlimited OFF lands the stepper on the field's documented
+/// default when one exists (downloads: 3, via `AppPreferences()` — the
+/// single-source default) and otherwise on the policy minimum (seeds'
+/// documented default IS unlimited, so there is no numeric default to
+/// land on).
+private struct QueueLimitsSection: View {
+    @ObservedObject var model: PreferencesModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Torrent queue")
+                .font(.headline)
+            limitRow(
+                title: "Simultaneous downloads:",
+                limits: model.preferences.queueLimits,
+                isDownloads: true)
+            limitRow(
+                title: "Simultaneous seeds:",
+                limits: model.preferences.queueLimits,
+                isDownloads: false)
+            Text("Limits apply to torrents the app queues automatically. "
+                + "A torrent you pause or stop never counts against a "
+                + "limit; queued torrents wait for a free slot and start "
+                + "on their own. Changes apply immediately — no restart.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// One limit's row: label, Unlimited toggle, and (only when the limit
+    /// is numeric) the stepper.
+    private func limitRow(title: String, limits: QueueLimits, isDownloads: Bool) -> some View {
+        let unlimited = isDownloads ? limits.maxActiveDownloads == nil
+                                    : limits.maxActiveSeeds == nil
+        return HStack(spacing: 12) {
+            Text(title)
+            Toggle("Unlimited", isOn: Binding(
+                get: { unlimited },
+                set: { setUnlimited(isDownloads: isDownloads, $0) }))
+            if !unlimited {
+                Stepper(value: Binding(
+                    get: { numericValue(isDownloads: isDownloads, limits: limits) },
+                    set: { setNumeric(isDownloads: isDownloads, $0) }),
+                        in: QueueLimitPolicy.minimum...QueueLimitPolicy.maximum) {
+                    Text("\(numericValue(isDownloads: isDownloads, limits: limits))")
+                        .monospacedDigit()
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+            Spacer()
+        }
+    }
+
+    /// The stepper's displayed value for a limit: the persisted numeric
+    /// value, else the documented default when one exists (downloads),
+    /// else the policy minimum (seeds — its default IS unlimited).
+    private func numericValue(isDownloads: Bool, limits: QueueLimits) -> Int {
+        let current = isDownloads ? limits.maxActiveDownloads : limits.maxActiveSeeds
+        if let current { return current }
+        let documented = isDownloads
+            ? AppPreferences().queueLimits.maxActiveDownloads
+            : AppPreferences().queueLimits.maxActiveSeeds
+        return documented ?? QueueLimitPolicy.minimum
+    }
+
+    // MARK: Apply path (persist + live-apply, both halves)
+
+    private func setUnlimited(isDownloads: Bool, _ unlimited: Bool) {
+        var newLimits = model.preferences.queueLimits
+        if isDownloads {
+            newLimits.maxActiveDownloads = unlimited ? nil : numericValue(
+                isDownloads: true, limits: newLimits)
+        } else {
+            newLimits.maxActiveSeeds = unlimited ? nil : numericValue(
+                isDownloads: false, limits: newLimits)
+        }
+        apply(newLimits)
+    }
+
+    private func setNumeric(isDownloads: Bool, _ value: Int) {
+        // Clamp on write — the stepper's range already bounds it; this is
+        // the belt-and-braces for any other producer (the load path
+        // sanitizes independently, QueueLimitPolicy).
+        let clamped = min(max(value, QueueLimitPolicy.minimum), QueueLimitPolicy.maximum)
+        var newLimits = model.preferences.queueLimits
+        if isDownloads {
+            newLimits.maxActiveDownloads = clamped
+        } else {
+            newLimits.maxActiveSeeds = clamped
+        }
+        apply(newLimits)
+    }
+
+    /// The section's single apply point: persist through the owned-field
+    /// mutation, then hand the SAME value to the live session.
+    private func apply(_ newLimits: QueueLimits) {
+        model.update(queueLimits: newLimits)
+        Task { @MainActor in
+            await AppSessionHolder.shared.applyQueueLimits(newLimits)
         }
     }
 }

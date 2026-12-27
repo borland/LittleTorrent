@@ -338,6 +338,9 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 ///   -peersForTorrent               raw peer list (LTPeer)
 ///   -trackersForTorrent            raw announce entries (LTTracker)
 ///   -setGlobalDownloadLimit etc.   session-wide rate limits (piece 2i)
+///   -setQueueLimitsActiveDownloads: / -activeDownloadsLimit /
+///   -activeSeedsLimit   session queue limits, live apply + read-back
+///                      (2026-12-27 queue-management enhancement)
 ///   -setDownloadLimit:forTorrent:   per-torrent rate limits (piece 2i)
 ///   -pauseTorrent: / -resumeTorrent queueing (piece 2i)
 ///   -moveQueuePosition:forTorrent:
@@ -374,23 +377,47 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// settings_pack::enable_dht at -start.
 @property (nonatomic, readonly) BOOL dhtEnabled;
 
-/// Queuing limits applied at -start (piece 2i). Each is a libtorrent setting
-/// — `active_downloads`, `active_seeds` and `active_limit`
-/// (settings_pack.hpp @ f842b09) — and each is **-1 when the caller did not
-/// specify one**, in which case libtorrent's own default is left in place.
+/// Queuing limits applied at -start (piece 2i; semantics REDEFINED by the
+/// 2026-12-27 queue-management enhancement). Each maps to a libtorrent
+/// setting — `active_downloads`, `active_seeds` and `active_limit`
+/// (settings_pack.hpp @ f842b09) — and each value is passed THROUGH to the
+/// settings pack as-is. libtorrent's semantics: upper bounds on how many
+/// torrents of each kind the queue manager may keep active; **-1 (or any
+/// negative value) means UNLIMITED** — settings_pack.hpp @ 87b77c0:1403,
+/// "Setting the value to -1 means unlimited", and the queue manager's own
+/// reader treats any negative as unlimited (session_impl.cpp @ 87b77c0:
+/// 4225-4230, `get_int_setting` maps v < 0 to INT_MAX).
 ///
-/// libtorrent's semantics are upper bounds on how many torrents of each kind
-/// the queue manager may keep active; `active_limit` is a hard cap over all of
-/// them together and a value <= 0 there means "pause everything". They are
-/// write-only as far as the engine protocol is concerned: the frozen surface
-/// has no getter for session settings, so an engine cannot read them back.
+/// ⚠️ SUPERSEDED CLAIM (comment-contract fix, 2026-12-27): an earlier
+/// revision of this doc stated libtorrent "would reject a negative limit
+/// anyway" and used negatives as a "caller specified nothing" sentinel that
+/// left libtorrent's default in place. The vendored source CONTRADICTS
+/// that: negatives are the documented unlimited sentinel, never rejected
+/// (there is no validation/clamping of these settings in
+/// `sanitize_settings`/`validate_settings`, session_impl.cpp @ 87b77c0:
+/// 1524-1566). The engine layer now always passes explicit values —
+/// negative = unlimited — and libtorrent's own defaults (3 / 5 / 500) are
+/// no longer silently inherited.
+///
+/// `active_limit` is a hard cap over the downloading and seeding limits
+/// together; passing -1 (unlimited) is what makes an unlimited
+/// `active_seeds` honest — libtorrent's default 500 would otherwise bound
+/// "unlimited" seeding. A literal 0 would mean "pause everything"
+/// (session_impl.cpp @ 87b77c0:4260-4262 — "if hard_limit is <= 0, all
+/// torrents in these lists should be paused") — the engine layer never
+/// sends 0.
+///
+/// Read-back: -activeDownloadsLimit / -activeSeedsLimit return the APPLIED
+/// values (the engine protocol's `queueLimits()` rides on them).
 ///
 /// `listenPort` (piece 2j) maps to `settings_pack::listen_interfaces` as
 /// "0.0.0.0:<port>" — the wildcard binds every interface on that port. Pass
 /// **-1 when the caller specified no port**, in which case libtorrent's own
 /// default (an ephemeral port) stays in place; the frozen protocol's
 /// SessionSettings.listenPort documents exactly this ("nil lets the engine
-/// choose an ephemeral port").
+/// choose an ephemeral port"). NOTE the asymmetry with the queue limits
+/// above: listen_interfaces has NO unlimited sentinel concept — -1 there
+/// still means "unspecified".
 - (instancetype)initWithSavePath:(NSString * _Nonnull)savePath
                       dhtEnabled:(BOOL)dhtEnabled
                 activeDownloads:(NSInteger)activeDownloads
@@ -665,6 +692,45 @@ typedef NS_ENUM(NSInteger, LTAlertKind) {
 /// The current session-wide upload rate limit; 0 = unlimited. See
 /// -globalDownloadLimit for the not-running sentinel.
 - (NSInteger)globalUploadLimit;
+
+// MARK: Queue limits (2026-12-27 queue-management enhancement)
+
+/// Applies the queue-management limits to a RUNNING session (the
+/// construction-time values from -initWithSavePath:... stay in effect until
+/// this is called). One settings pack carrying both keys goes through
+/// `session_handle::apply_settings` (session_handle.cpp @ f842b09) — the
+/// SAME route the global rate limits take — and libtorrent's registered
+/// apply handler for both settings (`trigger_auto_manage`,
+/// settings_pack.cpp @ 87b77c0:270-271) re-runs the queue manager, so the
+/// new limits take effect immediately: over-limit auto-managed torrents are
+/// gracefully paused, freed slots promote queued ones. No restart needed.
+///
+/// Values carry libtorrent semantics DIRECTLY: **-1 (or any negative) =
+/// unlimited** (settings_pack.hpp @ 87b77c0:1403). The engine layer maps
+/// its `nil` = unlimited convention onto -1; 0 ("pause everything") is
+/// never sent by the app layer.
+///
+/// TIMING — callers MUST poll: `apply_settings` is an `async_call` onto
+/// libtorrent's network thread while the getters below are `sync_call`s
+/// (the same class of trap as -setGlobalDownloadLimit:), so a set-then-read
+/// returns the PREVIOUS values. libtorrent also defers the re-queue itself
+/// by up to ~1 s if a recalculation just ran (session_impl.cpp @
+/// 87b77c0:6815-6830) — the queue EFFECT can lag the settings read-back.
+///
+/// Returns NO if the session is not running.
+- (BOOL)setQueueLimitsActiveDownloads:(NSInteger)activeDownloads
+                          activeSeeds:(NSInteger)activeSeeds;
+
+/// The APPLIED `active_downloads` limit, RAW: any negative value means
+/// unlimited (libtorrent's sentinel — see -setQueueLimitsActiveDownloads:).
+/// Returns nil if the session is not running (a raw negative is a legal
+/// "unlimited" answer here, so the not-running case cannot use one — hence
+/// the nullable NSNumber rather than an NSInteger sentinel).
+- (nullable NSNumber *)activeDownloadsLimit;
+
+/// The APPLIED `active_seeds` limit, RAW. See -activeDownloadsLimit for
+/// the raw-negative encoding and the nil not-running case.
+- (nullable NSNumber *)activeSeedsLimit;
 
 // MARK: Per-torrent speed limits (piece 2i)
 

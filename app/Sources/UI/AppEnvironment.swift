@@ -75,15 +75,30 @@ struct AppEnvironment {
         return dir
     }
 
-    /// Session settings for this environment: the given save path and this
-    /// environment's resume directory.
-    func makeSettings(savePath: URL) -> SessionSettings {
-        SessionSettings(savePath: savePath, resumeDirectory: resumeDirectory)
+    /// Session settings for this environment: the given save path, this
+    /// environment's resume directory, and the queue limits.
+    ///
+    /// The queue limits are REQUIRED (no defaulted parameter — the app's
+    /// documented defaults live in exactly ONE place, the
+    /// `AppPreferences.queueLimits` field default, and every caller passes
+    /// the loaded/persisted value explicitly; a defaulted parameter here
+    /// would invite a second, divergent default). The engine maps each
+    /// `nil` limit to libtorrent's unlimited sentinel at session
+    /// construction (LibTorrentEngine.start — see SessionSettings' field
+    /// docs).
+    func makeSettings(savePath: URL, queueLimits: QueueLimits) -> SessionSettings {
+        SessionSettings(
+            savePath: savePath,
+            resumeDirectory: resumeDirectory,
+            maxActiveDownloads: queueLimits.maxActiveDownloads,
+            maxActiveSeeds: queueLimits.maxActiveSeeds)
     }
 
-    /// Starts the session with settings built by `makeSettings(savePath:)`.
-    func startSession(savePath: URL) async throws {
-        try await engine.start(settings: makeSettings(savePath: savePath))
+    /// Starts the session with settings built by
+    /// `makeSettings(savePath:queueLimits:)`.
+    func startSession(savePath: URL, queueLimits: QueueLimits) async throws {
+        try await engine.start(settings: makeSettings(savePath: savePath,
+                                                      queueLimits: queueLimits))
     }
 
     /// Stops the session.

@@ -65,14 +65,24 @@ struct SessionSettings: Sendable {
     /// Port to listen on for incoming peers. `nil` lets the engine choose
     /// an ephemeral port.
     var listenPort: Int?
-    /// Maximum number of torrents downloading simultaneously; `nil` = no
-    /// engine-level cap.
+    /// Maximum number of torrents downloading simultaneously; `nil` =
+    /// UNLIMITED (the engine passes libtorrent's documented -1 sentinel
+    /// through — settings_pack.hpp @ 87b77c0:1403, "Setting the value to
+    /// -1 means unlimited"). Not "libtorrent's default": the app's own
+    /// documented default (3) flows through the preferences layer into
+    /// this field before start — see AppPreferences.queueLimits.
     var maxActiveDownloads: Int?
-    /// Maximum number of torrents seeding simultaneously; `nil` = no
-    /// engine-level cap.
+    /// Maximum number of torrents seeding simultaneously; `nil` =
+    /// UNLIMITED (same -1 sentinel semantics as `maxActiveDownloads`).
     var maxActiveSeeds: Int?
-    /// Maximum number of torrents active (not paused) overall; `nil` = no
-    /// engine-level cap.
+    /// Maximum number of torrents active (not paused) overall — libtorrent's
+    /// `active_limit` hard cap over the downloading and seeding limits
+    /// together; `nil` = UNLIMITED (same -1 sentinel). Passing -1 here is
+    /// what makes an unlimited `maxActiveSeeds` HONEST: with libtorrent's
+    /// own default (500) the hard cap would silently bound "unlimited"
+    /// seeding at 500. The per-torrent announce protections
+    /// (active_dht_limit / active_tracker_limit / active_lsd_limit) are
+    /// untouched by this field.
     var maxActiveTorrents: Int?
 
     init(
@@ -91,6 +101,62 @@ struct SessionSettings: Sendable {
         self.maxActiveDownloads = maxActiveDownloads
         self.maxActiveSeeds = maxActiveSeeds
         self.maxActiveTorrents = maxActiveTorrents
+    }
+}
+
+// MARK: - Queue limits
+
+/// Session-scope queue-management limits: the upper bounds the engine's
+/// queue manager applies to how many auto-managed torrents of each kind may
+/// be active (downloading / seeding) at once.
+///
+/// 🔴 BOUNDARY ADDITION (authorized, 2026-12-27 "Queue management and
+/// limiting"): the second member-adding change to the frozen 2b surface
+/// after `Torrent.pieceAvailability()`. Justification: the frozen surface
+/// expresses the limits ONLY at construction (SessionSettings' three
+/// maxActive* fields) — there is no way to express "set the queue limits"
+/// on a running session, which the settings screen requires. The shape
+/// follows the house rules: portable Foundation value type (`Int?` members,
+/// nothing engine-specific), the same `nil` = unlimited convention the
+/// session speed limits already use (`setGlobalDownloadLimit(nil)`).
+///
+/// UNLIMITED REPRESENTATION: `nil`. The engine maps it to libtorrent's
+/// documented sentinel — settings_pack.hpp @ 87b77c0:1403, "Setting the
+/// value to -1 means unlimited" (and session_impl.cpp @ 87b77c0:4225-4230
+/// treats ANY negative value as unlimited, mapping it to INT_MAX) — so
+/// "unlimited" here is the engine's true semantics, not a clamped
+/// approximation.
+///
+/// SCOPE: the limits govern AUTO-MANAGED torrents only. A torrent the user
+/// hard-paused (auto-manage cleared) or stopped is outside the queue
+/// manager's lists entirely and never counts against these limits
+/// (torrent.cpp @ 87b77c0:8895 — the auto-managed lists admit only
+/// `is_auto_managed() && !has_error()` torrents); a QUEUED torrent (the
+/// queue manager's own graceful pause) stays a list member and keeps its
+/// slot-claim readiness.
+///
+/// ADD-TIMING NOTE (verified against the vendored source): libtorrent's
+/// add-time early re-queue heuristic reads the RAW settings values
+/// (session_impl.cpp @ 87b77c0:5221-5238 — `settings().get_int`, NOT the
+/// negative-to-INT_MAX reader), so with BOTH limits unlimited (-1) its
+/// "something might change" test (:5234-5236) is false and the early
+/// trigger is SKIPPED; the 30 s `auto_manage_interval` tick
+/// (settings_pack.cpp @ 87b77c0:278) is the backstop, and `files_checked`
+/// (torrent.cpp @ 87b77c0:9293-9297 — the auto-managed block inside the
+/// function starting at :9275) forces a recalculation for every
+/// auto-managed torrent when its check completes. Behaviourally harmless
+/// for this app: the skip only occurs when both limits are unlimited — and
+/// then there is nothing for the queue manager to pause — while any finite
+/// limit (>= 1, the app's band) makes the early trigger fire on add.
+struct QueueLimits: Sendable, Equatable, Codable {
+    /// Maximum simultaneously downloading torrents; `nil` = unlimited.
+    var maxActiveDownloads: Int?
+    /// Maximum simultaneously seeding torrents; `nil` = unlimited.
+    var maxActiveSeeds: Int?
+
+    init(maxActiveDownloads: Int? = nil, maxActiveSeeds: Int? = nil) {
+        self.maxActiveDownloads = maxActiveDownloads
+        self.maxActiveSeeds = maxActiveSeeds
     }
 }
 

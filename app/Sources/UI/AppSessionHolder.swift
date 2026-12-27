@@ -77,6 +77,26 @@ final class AppSessionHolder: ObservableObject {
         return await environment.engine.torrent(id: id)
     }
 
+    /// Applies queue limits to the LIVE session (2026-12-27
+    /// queue-management enhancement) — the Settings window's queue section
+    /// calls this after persisting the change through the preferences
+    /// model. The engine applies them immediately (libtorrent re-runs its
+    /// queue manager on the settings change — see the TorrentEngine
+    /// protocol's `setQueueLimits` doc); no restart.
+    ///
+    /// No-op when the session is not up (bootstrap incomplete or failed —
+    /// the same "no fact yet" posture as `torrent(id:)`): the change is
+    /// ALREADY persisted by then, so the next launch's construction applies
+    /// it. Not @MainActor-guarded against the test path beyond the existing
+    /// discipline: no test drives the Settings window, and on the test path
+    /// the engine is the caller's injected double (AppSessionHolderTests)
+    /// or the real engine over the holder's own bootstrap (hosted run —
+    /// nothing opens the window there).
+    func applyQueueLimits(_ limits: QueueLimits) async {
+        guard let environment else { return }
+        await environment.engine.setQueueLimits(limits)
+    }
+
     /// The composition root factory. Injected for tests (a FakeEngine over
     /// a temp resume directory); production uses the real one.
     private let environmentFactory: @MainActor () throws -> AppEnvironment
@@ -171,7 +191,6 @@ final class AppSessionHolder: ObservableObject {
             // honest if a future path ever omits the option.
             let savePath = environment.downloadDirectory
                 ?? FileManager.default.homeDirectoryForCurrentUser
-            try await environment.startSession(savePath: savePath)
 
             // Piece 5d: composition wiring (F5). The single instance
             // (PreferencesHolder — the settings scene, this bootstrap, and
@@ -187,8 +206,18 @@ final class AppSessionHolder: ObservableObject {
             // suite could not be created (PreferencesHolder's doc) —
             // effectively unreachable; the F9-default fallback below keeps
             // the wiring total and never fires in production.
+            //
+            // 🔴 The load happens BEFORE startSession (2026-12-27
+            // queue-management enhancement): the PERSISTED queue limits
+            // must reach the session at CONSTRUCTION (SessionSettings'
+            // maxActive* fields — the engine applies them into libtorrent's
+            // settings pack at start), so the loaded value feeds
+            // startSession below. Later changes from the Settings window
+            // apply LIVE through applyQueueLimits(_:) instead.
             let holder = PreferencesHolder.shared
             let loaded = holder?.store.load() ?? AppPreferences()
+            try await environment.startSession(savePath: savePath,
+                                               queueLimits: loaded.queueLimits)
             let model = TorrentListViewModel(
                 engine: environment.engine,
                 savePathProvider: {

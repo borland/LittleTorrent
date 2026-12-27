@@ -12,6 +12,11 @@ import Foundation
 // layer never calls (no UI/Scripting usage) — its pause/resume real-engine
 // leg stays proven by `scriptingeA` (AE stop/start) and `library`
 // (pause + stop + restore; restructured by the 2026-12-27 pause/stop fix).
+// (2026-12-27 note: the SESSION-level queue limits are no longer app-dead —
+// the Settings window drives setQueueLimits — and their real-engine proof
+// lives in `session`'s queue-limits legs; the per-torrent
+// speed-limit/queue-position surface this header originally referred to is
+// still app-dead.)
 // One `limits` sub-fact is NOT re-pinned: bare pause() leaving auto_managed
 // set — the engine-level fact is unchanged, but the APP's pause no longer
 // relies on it (the 2026-12-27 fix made pause clear auto-manage first, so
@@ -26,13 +31,41 @@ import Foundation
 // review — without it the flag-off real-engine leg was covered nowhere).
 
 extension SelfTest {
-    /// `session` (piece 2c, extended by 2d): the bridge chain works end to
-    /// end — libtorrent's version is reachable through Swift -> Obj-C++ ->
+    /// `session` (piece 2c, extended by 2d; extended AGAIN by the
+    /// 2026-12-27 queue-management enhancement): the bridge chain works end
+    /// to end — libtorrent's version is reachable through Swift -> Obj-C++ ->
     /// libtorrent and equals the pinned four-component string 2.1.3.0; the
     /// engine reports honest capabilities (exactly {dht, peerEncryptionMSEPE},
     /// and explicitly NOT httpsTrackers on the built-in-crypto build); and the
     /// engine lifecycle (start with a temp save path, then stop) runs cleanly
     /// through the real LTSession bridge.
+    ///
+    /// The queue-management legs (2026-12-27) prove the new engine surface
+    /// against the REAL libtorrent, peer-independent by construction:
+    ///  - `queue-limits-construction` — limits passed in SessionSettings
+    ///    reach the APPLIED settings pack (read back through the engine's
+    ///    `queueLimits()`, which reads libtorrent's live `get_settings()`);
+    ///    the seeds member asserts the unlimited round-trip (nil in, -1
+    ///    sentinel in libtorrent, nil out).
+    ///  - `queue-limits-live` — `setQueueLimits` on a RUNNING session
+    ///    changes the applied pack (polled read-back — the write is async
+    ///    inside libtorrent).
+    ///  - `queue-limits-enforced` — with active_downloads=1, two added
+    ///    auto-managed torrents (test1 fixture + the hand-built partproof
+    ///    torrent, neither with data on disk → both reach the downloading
+    ///    queue) converge to EXACTLY ONE `.queued` (paused + auto-managed —
+    ///    the queue manager's graceful pause) and one not: the limit is
+    ///    HONORED, not just stored.
+    ///  - `queue-limits-promoted` — raising the limit to 2 promotes the
+    ///    queued torrent with NO user action (libtorrent's own auto manager
+    ///    re-runs on the settings change) — the live re-evaluation the
+    ///    idle-CPU attention gate relies on.
+    ///
+    /// Queue management is peer-independent (no peers, trackers, or
+    /// metadata exchange are involved — checking-then-downloading needs
+    /// neither), so these legs are deterministic locally. Timing: bounded
+    /// polls (2 s / 5 s / 5 s ceilings — failure evidence only, never a
+    /// pass risk; typical resolution < 0.5 s each).
     static func sessionScenario(_ scenario: String) -> Bool {
         let expectedVersion = "2.1.3.0"
 
@@ -76,7 +109,163 @@ extension SelfTest {
                    detail: "start+stop ok (savePath: \(tempDir.path))")
         }
 
-        return versionOK && capsOK && lifecycleOK.value
+        // ---- Queue-management legs (2026-12-27 enhancement) ----------------
+        // The enforcement legs need the test1 fixture (the partproof torrent
+        // is hand-built, no fixture) — same LT_FIXTURE_DIR contract as
+        // `addremove`/`library`.
+        guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
+            report(scenario, "fixture-dir", passed: false,
+                   detail: "LT_FIXTURE_DIR not set — run via scripts/run-selftest.sh")
+            return false
+        }
+        let fixtureURL = URL(fileURLWithPath: fixtureDir)
+            .appendingPathComponent("test1.torrent")
+
+        let queueEngine = LibTorrentEngine()
+        let queueBase = tempDir.appendingPathComponent("queue", isDirectory: true)
+        let queueSave = queueBase.appendingPathComponent("save", isDirectory: true)
+        let queueResume = queueBase.appendingPathComponent("resume", isDirectory: true)
+        let queueOutcome = SyncFlag()
+        let queueSemaphore = DispatchSemaphore(value: 0)
+        Task {
+            defer { queueSemaphore.signal() }
+            var ok = true
+            do {
+                try FileManager.default.createDirectory(at: queueSave, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: queueResume, withIntermediateDirectories: true)
+
+                // (a) CONSTRUCTION: the SessionSettings limits reach the
+                // applied pack. Distinctive values (2 downloads / unlimited
+                // seeds) so a construction that dropped or swapped them
+                // cannot pass; the seeds read-back asserts the unlimited
+                // round-trip (nil → libtorrent's -1 sentinel → nil).
+                try await queueEngine.start(settings: SessionSettings(
+                    savePath: queueSave,
+                    resumeDirectory: queueResume,
+                    maxActiveDownloads: 2,
+                    maxActiveSeeds: nil))
+                let constructed = await queueEngine.queueLimits()
+                let constructionOK = constructed.maxActiveDownloads == 2
+                    && constructed.maxActiveSeeds == nil
+                report(scenario, "queue-limits-construction", passed: constructionOK,
+                       detail: "want downloads=2 seeds=unlimited(nil); "
+                             + "read-back downloads=\(constructed.maxActiveDownloads.map(String.init) ?? "nil") "
+                             + "seeds=\(constructed.maxActiveSeeds.map(String.init) ?? "nil")")
+                ok = ok && constructionOK
+
+                // (b) LIVE: setQueueLimits on the running session changes
+                // the applied pack. Polled — the write is an async_call
+                // inside libtorrent (the same polling contract as the
+                // global rate limits).
+                await queueEngine.setQueueLimits(
+                    QueueLimits(maxActiveDownloads: 1, maxActiveSeeds: 4))
+                var liveWaited = 0.0
+                var live = constructed
+                var liveOK = false
+                while liveWaited < 2.0 {
+                    live = await queueEngine.queueLimits()
+                    if live.maxActiveDownloads == 1 && live.maxActiveSeeds == 4 {
+                        liveOK = true
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    liveWaited += 0.1
+                }
+                report(scenario, "queue-limits-live", passed: liveOK,
+                       detail: "want downloads=1 seeds=4 after setQueueLimits; "
+                             + "read-back downloads=\(live.maxActiveDownloads.map(String.init) ?? "nil") "
+                             + "seeds=\(live.maxActiveSeeds.map(String.init) ?? "nil") "
+                             + "waitedS=\(seconds(liveWaited))")
+                ok = ok && liveOK
+
+                // (c) ENFORCED: two auto-managed file torrents, neither with
+                // data on disk (checking finds nothing → both reach the
+                // downloading queue), against active_downloads=1. The queue
+                // manager converges to exactly ONE .queued (paused +
+                // auto-managed — its graceful pause) and one not. The
+                // partproof torrent is the addremove scenario's hand-built
+                // single-file torrent (no announce key); test1 is the
+                // fixture — distinct info-hashes, no fixture collision.
+                let fixtureData = try Data(contentsOf: fixtureURL)
+                let fileID = try await queueEngine.addTorrent(
+                    data: fixtureData,
+                    options: TorrentAddOptions(savePath: queueSave))
+                let partproofID = try await queueEngine.addTorrent(
+                    data: partproofTorrentData(),
+                    options: TorrentAddOptions(savePath: queueSave))
+                let queueIDs = [fileID, partproofID]
+
+                var parkWaited = 0.0
+                var parkOK = false
+                var parkDetail = "timeout"
+                while parkWaited < 5.0 {
+                    var queued: [String] = []
+                    var states: [String] = []
+                    for id in queueIDs {
+                        if let torrent = await queueEngine.torrent(id: id),
+                           let status = try? await torrent.status() {
+                            states.append("\(stateName(status.state))")
+                            if status.state == .queued { queued.append(id) }
+                        }
+                    }
+                    parkDetail = "states=[\(states.joined(separator: " "))]"
+                    if queued.count == 1 {
+                        parkOK = true
+                        parkDetail = "queued=\(queued.count) \(parkDetail) "
+                            + "(downloads limit 1; the other torrent is active)"
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    parkWaited += 0.15
+                }
+                report(scenario, "queue-limits-enforced", passed: parkOK,
+                       detail: "want exactly one .queued of two; \(parkDetail) "
+                         + "waitedS=\(seconds(parkWaited))")
+                ok = ok && parkOK
+
+                // (d) PROMOTED: raising the limit re-runs the queue manager
+                // (libtorrent's registered apply handler) and the queued
+                // torrent starts with NO user action — the live
+                // re-evaluation. Bounded poll: neither torrent .queued.
+                await queueEngine.setQueueLimits(
+                    QueueLimits(maxActiveDownloads: 2, maxActiveSeeds: 4))
+                var promoteWaited = 0.0
+                var promoteOK = false
+                var promoteDetail = "timeout"
+                while promoteWaited < 5.0 {
+                    var allClear = true
+                    var states: [String] = []
+                    for id in queueIDs {
+                        if let torrent = await queueEngine.torrent(id: id),
+                           let status = try? await torrent.status() {
+                            states.append("\(stateName(status.state))")
+                            if status.state == .queued { allClear = false }
+                        } else {
+                            allClear = false
+                        }
+                    }
+                    promoteDetail = "states=[\(states.joined(separator: " "))]"
+                    if allClear {
+                        promoteOK = true
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    promoteWaited += 0.15
+                }
+                report(scenario, "queue-limits-promoted", passed: promoteOK,
+                       detail: "want zero .queued after limit raised to 2; "
+                         + "\(promoteDetail) waitedS=\(seconds(promoteWaited))")
+                ok = ok && promoteOK
+
+                await queueEngine.stop()
+                queueOutcome.value = ok
+            } catch {
+                report(scenario, "queue-limits", passed: false, detail: "error: \(error)")
+            }
+        }
+        queueSemaphore.wait()
+
+        return versionOK && capsOK && lifecycleOK.value && queueOutcome.value
     }
 
     /// `addremove` (piece 2e; extended by the 2026-12-26 selftest trim):

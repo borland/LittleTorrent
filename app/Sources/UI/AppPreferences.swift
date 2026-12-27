@@ -268,6 +268,52 @@ enum SleepPreventionMode: String, Codable, CaseIterable {
     }
 }
 
+// MARK: - Queue-limit validation policy (2026-12-27 queue-management)
+
+/// App-layer validation policy for the persisted/edited queue limits.
+///
+/// The ENGINE accepts any non-negative integer or a negative "unlimited"
+/// sentinel (settings_pack.hpp @ 87b77c0:1403) with no documented upper
+/// bound — the band below is the APP's own honest choice, not libtorrent's:
+///  - the persisted sentinel for "unlimited" is **-1**, mirroring the
+///    engine's own sentinel so a hand-edited plist value means the same
+///    thing at both layers;
+///  - 0 is NOT offerable (the UI's minimum is 1 — a 0 limit would mean
+///    "pause every auto-managed torrent of this kind", a foot-gun no
+///    control in the settings window produces);
+///  - the upper bound (1000) bounds the stepper's range and the persisted
+///    band; libtorrent itself has no such cap, so a stored value above it
+///    clamps DOWN into the band rather than degrading (the
+///    TorrentColumnWidths.sanitized precedent).
+///
+/// Sanitize rules (load path): -1 → unlimited (nil); 1...maximum → the
+/// value; anything above maximum → clamped to maximum; 0 or below -1 →
+/// CORRUPT → the field's default (per-field degrade, the house rule).
+enum QueueLimitPolicy {
+    /// The persisted (and engine) sentinel for "unlimited".
+    static let unlimitedSentinel = -1
+    /// The smallest limit a control can produce (1 = "one at a time").
+    static let minimum = 1
+    /// The largest limit a control can produce (the app's own band —
+    /// libtorrent has no documented upper bound).
+    static let maximum = 1000
+
+    /// The persisted form of a limit: `nil` (unlimited) → the sentinel;
+    /// any value → itself (write paths clamp via the UI's stepper range).
+    static func persisted(_ limit: Int?) -> Int {
+        limit ?? unlimitedSentinel
+    }
+
+    /// The model form of a stored value (see the type's doc for the rules).
+    /// `fallback` is the field's DEFAULT — a corrupt value degrades to it,
+    /// never to another field's value (the per-field rule).
+    static func sanitized(_ stored: Int, fallback: Int?) -> Int? {
+        if stored == unlimitedSentinel { return nil }
+        if stored < unlimitedSentinel || stored == 0 { return fallback }
+        return min(stored, maximum)
+    }
+}
+
 // MARK: - Preferences
 
 /// The user's persisted preferences (breakdown-5.md §5a).
@@ -286,9 +332,33 @@ struct AppPreferences: Codable, Equatable {
     /// Owned by the PREFERENCES WINDOW (via
     /// `PreferencesModel.update(sleepPreventionMode:)`, the same
     /// merge-on-write owned-field rule as `saveLocation` — the window owns
-    /// BOTH fields; the toolbar owns the three filter/sort fields and the
+    /// `saveLocation`, this field, and `queueLimits` (the queue-management
+    /// enhancement joined the SAME holder); the toolbar owns the three
+    /// filter/sort fields and the
     /// list view owns the column widths, all disjoint, all merge-on-write).
     var sleepPreventionMode: SleepPreventionMode = .never
+
+    /// 🔴 THE ONE PLACE the app's queue-limit defaults live (2026-12-27
+    /// queue-management enhancement — a later user correction of the
+    /// defaults reading is a ONE-LINE change HERE). The requirement's two
+    /// bullets read as: **3 simultaneous downloads** ("The app only
+    /// downloads 3 torrents at a time… This is the correct default, but I
+    /// would like this to be controllable in the settings screen") and
+    /// **UNLIMITED seeding** ("We need a nice way to represent
+    /// 'unlimited', which should be the default" — the seeding control is
+    /// the one whose default that sentence governs). The unlimited seeding
+    /// default is a DELIBERATE change from libtorrent's own `active_seeds`
+    /// default of 5 (settings_pack.cpp @ 87b77c0:271); the downloads
+    /// default of 3 coincides with libtorrent's `active_downloads` default
+    /// (settings_pack.cpp @ 87b77c0:270) but is now EXPLICIT (the app used
+    /// to inherit it silently). Persisted as TWO keys (one per limit —
+    /// per-field degrade; -1 = unlimited sentinel, see QueueLimitPolicy);
+    /// `PreferencesStore.load()` sanitizes each into the policy band.
+    /// Owned by the PREFERENCES WINDOW (via
+    /// `PreferencesModel.update(queueLimits:)` — the window already owns
+    /// `saveLocation` + `sleepPreventionMode`; the queue limits join the
+    /// same holder deliberately, same merge-on-write rule).
+    var queueLimits: QueueLimits = QueueLimits(maxActiveDownloads: 3, maxActiveSeeds: nil)
 
     /// Case-insensitive substring filter on the display name. Default:
     /// empty (matches all).
@@ -304,7 +374,8 @@ struct AppPreferences: Codable, Equatable {
     /// The torrent list's resizable column widths (UI bug fix,
     /// 2026-12-27). Owned by the LIST VIEW's drag dividers (the toolbar
     /// owns the three filter/sort fields, the preferences window owns
-    /// `saveLocation` and `sleepPreventionMode` — a THIRD disjoint holder
+    /// `saveLocation`, `sleepPreventionMode` and `queueLimits` — a THIRD
+    /// disjoint holder
     /// under the same merge-on-write rule: every writer loads the store's current state,
     /// applies only its owned field, and saves the merged result, so a
     /// width drag never clobbers a filter and vice versa). Persisted as
@@ -349,6 +420,12 @@ struct PreferencesStore {
         // everything else — a corrupt/missing key degrades exactly this
         // field to `.never`, the other fields survive.
         static let sleepPreventionMode = "sleepPreventionMode" // String: rawValue
+        // Queue limits (2026-12-27 queue-management enhancement): ONE key
+        // per limit (Int; -1 = unlimited sentinel per QueueLimitPolicy) —
+        // not one blob — so a corrupt limit degrades exactly that limit to
+        // its default, the same per-field rule as every other key.
+        static let queueMaxActiveDownloads = "queueMaxActiveDownloads" // Int
+        static let queueMaxActiveSeeds = "queueMaxActiveSeeds" // Int
         static let nameFilter = "nameFilter" // String
         static let statusFilter = "statusFilter" // String: rawValue
         static let rowSort = "rowSort" // String: rawValue
@@ -377,6 +454,22 @@ struct PreferencesStore {
         if let raw = defaults.string(forKey: Key.sleepPreventionMode),
            let mode = SleepPreventionMode(rawValue: raw) {
             preferences.sleepPreventionMode = mode
+        }
+        // The two queue-limit keys (2026-12-27 queue-management
+        // enhancement): each degrades independently — a missing key keeps
+        // the field's default (3 downloads / unlimited seeds, the single
+        // documented place above); a present-but-corrupt value (0, below
+        // the sentinel) degrades to the default; a stored value above the
+        // band clamps down (QueueLimitPolicy.sanitized's documented
+        // rules). An OLD preferences blob without these keys decodes to
+        // exactly the documented defaults — never a degrade.
+        if let stored = defaults.object(forKey: Key.queueMaxActiveDownloads) as? Int {
+            preferences.queueLimits.maxActiveDownloads = QueueLimitPolicy.sanitized(
+                stored, fallback: AppPreferences().queueLimits.maxActiveDownloads)
+        }
+        if let stored = defaults.object(forKey: Key.queueMaxActiveSeeds) as? Int {
+            preferences.queueLimits.maxActiveSeeds = QueueLimitPolicy.sanitized(
+                stored, fallback: AppPreferences().queueLimits.maxActiveSeeds)
         }
         if let name = defaults.string(forKey: Key.nameFilter) {
             preferences.nameFilter = name
@@ -415,6 +508,13 @@ struct PreferencesStore {
         }
         defaults.set(preferences.sleepPreventionMode.rawValue,
                      forKey: Key.sleepPreventionMode)
+        // The two queue limits (2026-12-27 queue-management enhancement) —
+        // each written independently, same per-key rule; nil (unlimited)
+        // persists as the -1 sentinel.
+        defaults.set(QueueLimitPolicy.persisted(preferences.queueLimits.maxActiveDownloads),
+                     forKey: Key.queueMaxActiveDownloads)
+        defaults.set(QueueLimitPolicy.persisted(preferences.queueLimits.maxActiveSeeds),
+                     forKey: Key.queueMaxActiveSeeds)
         defaults.set(preferences.nameFilter, forKey: Key.nameFilter)
         defaults.set(preferences.statusFilter.rawValue, forKey: Key.statusFilter)
         defaults.set(preferences.rowSort.rawValue, forKey: Key.rowSort)
@@ -486,7 +586,7 @@ final class PreferencesModel: ObservableObject {
     /// passed value, so a caller holding a STALE copy clobbers the fields
     /// it did not mean to change. In the GUI the toolbar owns
     /// `nameFilter`/`statusFilter`/`rowSort` and the preferences window
-    /// owns `saveLocation` + `sleepPreventionMode` — the production caller
+    /// owns `saveLocation` + `sleepPreventionMode` + `queueLimits` — the production caller
     /// (PreferencesView) uses the owned-field mutations below, and this
     /// whole-struct form is exercised by tests (single holder, where a
     /// clobber is impossible) only. Documented hazard; the pinning test
@@ -509,7 +609,8 @@ final class PreferencesModel: ObservableObject {
     /// model's `preferences` and the view model's seeded
     /// `persistedPreferences` — are converged views, each refreshed from
     /// the merged state on its own writes. Each holder owns disjoint
-    /// fields (window → `saveLocation` + `sleepPreventionMode`; toolbar →
+    /// fields (window → `saveLocation` + `sleepPreventionMode` +
+    /// `queueLimits`; toolbar →
     /// the three filter/sort fields; list view → the column widths) and
     /// every write merges against the store's current state; all holders
     /// are @MainActor, so there is no true concurrency. Pinned by
@@ -524,10 +625,11 @@ final class PreferencesModel: ObservableObject {
 
     /// The preferences window's OWNED-FIELD mutation for the sleep-
     /// prevention setting (enhancement, 2026-12-27): IDENTICAL
-    /// merge-on-write contract to `update(saveLocation:)` — the window
-    /// owns BOTH of its fields, so this changes `sleepPreventionMode`
-    /// ONLY and preserves everything else (including `saveLocation`, the
-    /// window's other field, and the toolbar's/list view's fields) from
+    /// merge-on-write contract to `update(saveLocation:)` — the window's
+    /// owned fields are `saveLocation`, this one, and `queueLimits`, so
+    /// this changes `sleepPreventionMode`
+    /// ONLY and preserves everything else (including the window's other
+    /// owned fields, and the toolbar's/list view's fields) from
     /// the store's current state. Pinned by SleepPreventionTests
     /// testSleepModeChangeNeverClobbersOtherHolders.
     ///
@@ -540,6 +642,26 @@ final class PreferencesModel: ObservableObject {
     func update(sleepPreventionMode: SleepPreventionMode) {
         var merged = store.load()
         merged.sleepPreventionMode = sleepPreventionMode
+        self.preferences = merged
+        store.save(merged)
+    }
+
+    /// The preferences window's OWNED-FIELD mutation for the queue limits
+    /// (2026-12-27 queue-management enhancement): IDENTICAL
+    /// merge-on-write contract to `update(saveLocation:)` — the window
+    /// owns `saveLocation` + `sleepPreventionMode` + `queueLimits`
+    /// (deliberately the SAME holder, not a fourth one: one window, one
+    /// set of owned fields), so this changes `queueLimits` ONLY and
+    /// preserves everything else from the store's current state.
+    ///
+    /// The LIVE-APPLY side is the caller's (PreferencesView's queue section
+    /// forwards the new value to AppSessionHolder.applyQueueLimits — the
+    /// engine applies it to the running session immediately); the
+    /// construction side is the bootstrap, which passes the LOADED value
+    /// into SessionSettings at session start (AppSessionHolder.bootstrap).
+    func update(queueLimits: QueueLimits) {
+        var merged = store.load()
+        merged.queueLimits = queueLimits
         self.preferences = merged
         store.save(merged)
     }

@@ -309,8 +309,16 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // Lives in the implementation block so LTSession.h stays pure Obj-C —
     // the bridging header must never expose C++ types to Swift.
     std::unique_ptr<lt::session> _session;
-    // Queuing limits supplied at init (piece 2i); -1 means "the caller
-    // specified nothing", which leaves libtorrent's own default in place.
+    // Queuing limits supplied at init (piece 2i; semantics redefined by the
+    // 2026-12-27 queue-management enhancement): passed through to the
+    // settings pack AS-IS — a negative value (the engine layer sends -1)
+    // is libtorrent's documented UNLIMITED sentinel (settings_pack.hpp @
+    // 87b77c0:1403; session_impl.cpp @ 87b77c0:4225-4230 maps any negative
+    // to INT_MAX). The earlier "-1 = unspecified, leave libtorrent's
+    // default" reading is gone: libtorrent does NOT reject negatives (there
+    // is no validation of these settings in validate_settings /
+    // sanitize_settings, session_impl.cpp @ 87b77c0:1524-1566), and the app
+    // layer now always sends explicit values.
     NSInteger _activeDownloads;
     NSInteger _activeSeeds;
     NSInteger _activeLimit;
@@ -405,24 +413,26 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
     // alert_mask is an int_types setting taking an alert_category_t bitmask;
     // settings_pack's public template overload accepts the flag type directly.
     params.settings.set_int(lt::settings_pack::alert_mask, kAlertMask);
-    // Queueing limits (piece 2i). Each is an int_types setting
-    // (settings_pack.hpp @ f842b09); a negative value means "the caller
-    // specified nothing", so libtorrent's own default stays in place rather
-    // than being overwritten with a sentinel. libtorrent would reject a
-    // negative limit anyway, so treating negatives as "unset" is the only
-    // reading that cannot corrupt the session.
-    if (_activeDownloads >= 0) {
-        params.settings.set_int(lt::settings_pack::active_downloads,
-                                 static_cast<int>(_activeDownloads));
-    }
-    if (_activeSeeds >= 0) {
-        params.settings.set_int(lt::settings_pack::active_seeds,
-                                 static_cast<int>(_activeSeeds));
-    }
-    if (_activeLimit >= 0) {
-        params.settings.set_int(lt::settings_pack::active_limit,
-                                 static_cast<int>(_activeLimit));
-    }
+    // Queueing limits (piece 2i; pass-through semantics since the
+    // 2026-12-27 queue-management enhancement). Each is an int_types
+    // setting (settings_pack.hpp @ f842b09) and each value goes in AS-IS:
+    // a negative value (-1 from the engine layer's nil = unlimited) is
+    // libtorrent's documented UNLIMITED sentinel — settings_pack.hpp @
+    // 87b77c0:1403, "Setting the value to -1 means unlimited" — and the
+    // queue manager's reader treats any negative as unlimited
+    // (session_impl.cpp @ 87b77c0:4225-4230). The earlier "negative =
+    // unspecified, skip the key" guard is REMOVED: the claim that
+    // libtorrent rejects negatives was never true (no validation exists for
+    // these settings — validate_settings / sanitize_settings,
+    // session_impl.cpp @ 87b77c0:1524-1566), and skipping the keys silently
+    // inherited libtorrent's defaults (3 / 5 / 500) instead of applying the
+    // caller's explicit values.
+    params.settings.set_int(lt::settings_pack::active_downloads,
+                            static_cast<int>(_activeDownloads));
+    params.settings.set_int(lt::settings_pack::active_seeds,
+                            static_cast<int>(_activeSeeds));
+    params.settings.set_int(lt::settings_pack::active_limit,
+                            static_cast<int>(_activeLimit));
     // Listen port (piece 2j): listen_interfaces is a string_types setting;
     // the IPv4 wildcard binds every interface on the given port. -1 means
     // "unspecified" and leaves libtorrent's ephemeral-port default alone.
@@ -1201,6 +1211,59 @@ static LTAlert* makeAlert(LTAlertKind kind, NSString* torrentID)
 - (NSInteger)globalUploadLimit
 {
     return [self globalRateLimit:lt::settings_pack::upload_rate_limit];
+}
+
+// MARK: Queue limits (2026-12-27 queue-management enhancement)
+
+- (BOOL)setQueueLimitsActiveDownloads:(NSInteger)activeDownloads
+                          activeSeeds:(NSInteger)activeSeeds
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: queue limits applied without a running session\n");
+        return NO;
+    }
+    // One pack with both keys — the same route as the global rate limits
+    // (-applyGlobalRateLimit:bytesPerSecond:): apply_settings posts the pack
+    // to libtorrent's network thread, and apply_pack invokes each changed
+    // setting's registered handler. For active_downloads / active_seeds that
+    // handler is session_impl::trigger_auto_manage (settings_pack.cpp @
+    // 87b77c0:270-271), so the queue manager re-evaluates against the new
+    // limits immediately — this is a LIVE change, no restart. Values carry
+    // libtorrent semantics directly: negative = unlimited (see the header).
+    lt::settings_pack pack;
+    pack.set_int(lt::settings_pack::active_downloads,
+                 static_cast<int>(activeDownloads));
+    pack.set_int(lt::settings_pack::active_seeds,
+                 static_cast<int>(activeSeeds));
+    _session->apply_settings(std::move(pack));
+    return YES;
+}
+
+- (NSNumber *)activeDownloadsLimit
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: active_downloads queried without a running session\n");
+        // nil, not -1: a raw negative IS a legal "unlimited" answer for this
+        // setting (settings_pack.hpp @ 87b77c0:1403), so the not-running
+        // case cannot borrow one the way the rate-limit getters do.
+        return nil;
+    }
+    // Synchronous read of the APPLIED pack (session_impl::get_settings,
+    // session_impl.cpp @ 87b77c0:1463-1484) — same getter route as
+    // -globalRateLimit:. RAW value: negative = unlimited; the Swift engine
+    // layer collapses negatives onto its nil = unlimited convention.
+    return @(static_cast<NSInteger>(
+        _session->get_settings().get_int(lt::settings_pack::active_downloads)));
+}
+
+- (NSNumber *)activeSeedsLimit
+{
+    if (!_session) {
+        fprintf(stderr, "LTSession: active_seeds queried without a running session\n");
+        return nil;
+    }
+    return @(static_cast<NSInteger>(
+        _session->get_settings().get_int(lt::settings_pack::active_seeds)));
 }
 
 // MARK: Per-torrent speed limits (piece 2i)

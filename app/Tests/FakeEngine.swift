@@ -669,4 +669,48 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     func saveSessionState() async throws {
         lock.lock(); storedSaveSessionStateCount += 1; lock.unlock()
     }
+
+    // MARK: Queue management (2026-12-27 queue-management enhancement)
+
+    // 🔴 Recorded via a small synchronous box, NOT the engine's own `lock`
+    // directly: NSLock calls inside `async` functions are the test target's
+    // PRE-EXISTING warning class (FakeEngine NSLock Swift-6 "unavailable
+    // from asynchronous contexts" ×10) and the gate admits ZERO new
+    // warnings from changed files — the box's lock calls live in a SYNC
+    // method, so the async protocol members add none.
+    private let queueLimitsRecorder = QueueLimitsRecorder()
+
+    /// The limits most recently applied via `setQueueLimits(_:)` (nil if
+    /// never applied) — the live-apply proof surface for tests. The
+    /// CONSTRUCTION-side limits are `lastStartSettings` (SessionSettings
+    /// carries them); this records the running-session changes only.
+    var lastQueueLimits: QueueLimits? {
+        queueLimitsRecorder.snapshot()
+    }
+
+    func setQueueLimits(_ limits: QueueLimits) async {
+        queueLimitsRecorder.record(limits)
+    }
+
+    func queueLimits() async -> QueueLimits {
+        queueLimitsRecorder.snapshot()
+            ?? QueueLimits(maxActiveDownloads: nil, maxActiveSeeds: nil)
+    }
+}
+
+/// Lock-guarded queue-limits recorder (see FakeEngine's use site for why
+/// the box exists — zero new NSLock-in-async warnings). `@unchecked
+/// Sendable` over an NSLock-guarded field, the house double's pattern.
+private final class QueueLimitsRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: QueueLimits?
+
+    func record(_ limits: QueueLimits) {
+        lock.lock(); stored = limits; lock.unlock()
+    }
+
+    func snapshot() -> QueueLimits? {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
 }

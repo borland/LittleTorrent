@@ -5,9 +5,13 @@
 // engine-implementation concepts, no libtorrent names. Foundation is limited
 // to portable types (Data, URL, Date). The protocol surface is frozen at
 // piece 2b's commit; later additions are orchestrator-approved boundary
-// changes. The ONE addition the user authorized against this freeze is
-// `Torrent.pieceAvailability()` (2026-12-26 "Availability grid redux",
-// decisions.md) — its doc comment carries the shape rationale.
+// changes. The user-authorized additions against this freeze are:
+//  - `Torrent.pieceAvailability()` (2026-12-26 "Availability grid redux",
+//    decisions.md) — its doc comment carries the shape rationale.
+//  - `TorrentEngine.setQueueLimits(_:)` / `queueLimits()` (2026-12-27
+//    "Queue management and limiting" — the user's requirement text
+//    explicitly includes "You can modify the engine API surface"); their
+//    doc comments carry the rationale.
 //
 // Threading contract (decision 2a-Q3): the whole public API is `async`.
 // Implementations own all engine-internal access on one serial queue and hop
@@ -102,6 +106,43 @@ protocol TorrentEngine: Sendable {
     /// Current session-wide upload limit in bytes/second, or `nil` when
     /// unlimited.
     func globalUploadLimit() async -> Int?
+
+    // MARK: Queue management
+
+    /// Sets the session's queue-management limits (see `QueueLimits`).
+    ///
+    /// 🔴 BOUNDARY ADDITION (authorized, 2026-12-27 "Queue management and
+    /// limiting"): the frozen surface expresses the limits ONLY at session
+    /// construction (`SessionSettings.maxActiveDownloads/maxActiveSeeds`);
+    /// the settings screen needs to change them on a RUNNING session, which
+    /// nothing in the frozen surface can express. Shape follows the
+    /// global-speed-limit members just above (a `nil` = unlimited value
+    /// type in, applied to the session).
+    ///
+    /// APPLIES LIVE: libtorrent registers a re-queue callback for both
+    /// limits (settings_pack.cpp @ 87b77c0:270-271 — the apply handler
+    /// `trigger_auto_manage`), so applying a pack post-start re-runs the
+    /// queue manager immediately; no restart is needed. The application is
+    /// asynchronous inside the engine (the same class of caveat as
+    /// `setGlobalDownloadLimit`): readers must POLL `queueLimits()` — and
+    /// any observed queue effect — rather than assume it landed on return.
+    ///
+    /// Non-throwing by the same precedent as the global-limit setters: a
+    /// failure (no running session) is reported on stderr, and the caller
+    /// can verify with `queueLimits()`.
+    func setQueueLimits(_ limits: QueueLimits) async
+
+    /// The session's current queue-management limits; a `nil` member means
+    /// unlimited.
+    ///
+    /// Reads the engine's live settings back (libtorrent's `get_settings()`
+    /// is a synchronous read of the applied pack), so this is the honest
+    /// verification path after `setQueueLimits` — poll it, don't assume
+    /// (the setter's write is asynchronous inside the engine). With no
+    /// running session the answer is the identity value (both `nil` =
+    /// unlimited — the same "no fact yet" shape `globalDownloadLimit()`
+    /// uses with its `nil`).
+    func queueLimits() async -> QueueLimits
 
     // MARK: Session-state persistence
 

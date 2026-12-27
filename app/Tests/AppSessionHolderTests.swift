@@ -164,6 +164,77 @@ final class AppSessionHolderTests: XCTestCase {
         XCTAssertTrue(installed.first === model)
     }
 
+    // MARK: Queue limits construction flow (2026-12-27 enhancement)
+
+    func testBootstrapFlowsPersistedQueueLimitsIntoSessionStart() async throws {
+        // The construction-side apply path (2026-12-27 queue-management
+        // enhancement): the bootstrap loads the PERSISTED queue limits
+        // BEFORE startSession and passes them into the session settings —
+        // a bootstrap that started the session without them (the pre-
+        // enhancement order: startSession first, prefs loaded after)
+        // cannot pass.
+        //
+        // The persisted values are written into the process-wide holder's
+        // EPHEMERAL suite (PreferencesHolder.testSuiteName — the F12 test
+        // discipline; never `.standard`). The guard test in
+        // PreferencesCompositionTests establishes the same suite-write +
+        // cleanup pattern; tests run serially in this target, and the
+        // defer restores the suite to its pre-test shape (domain removal +
+        // the on-disk plist, 5a's hygiene).
+        await seedEphemeralSuiteQueueLimits()
+        defer { await purgeEphemeralSuite() }
+
+        let engine = FakeEngine()
+        let holder = await AppSessionHolder(
+            environmentFactory: factory(engine: engine),
+            scriptingInstaller: { _ in })
+
+        await holder.startBootstrapIfNeeded()
+
+        let settings = engine.lastStartSettings
+        XCTAssertEqual(settings?.maxActiveDownloads, 6,
+                       "the persisted downloads limit must flow into the "
+                       + "session settings at construction")
+        XCTAssertNil(settings?.maxActiveSeeds,
+                     "the persisted unlimited (-1 sentinel) seeds limit must "
+                     + "arrive as unlimited (nil), never a number")
+    }
+
+    /// Writes the distinctive persisted queue limits (6 downloads,
+    /// UNLIMITED seeds — the -1 sentinel; a flow that dropped the limits,
+    /// swapped them, or turned "unlimited" into a number fails) into the
+    /// holder's EPHEMERAL suite (PreferencesHolder.testSuiteName — the F12
+    /// test discipline; never `.standard`).
+    ///
+    /// `@MainActor` + SYNCHRONOUS on purpose, matching the guard test in
+    /// PreferencesCompositionTests: `PreferencesHolder.testSuiteName` is
+    /// main-actor isolated, and the companion cleanup's `Thread.sleep` is
+    /// flagged by the Swift 6 concurrency checker in async contexts — this
+    /// target tolerates ZERO NEW warnings, so both suite touches live in
+    /// synchronous helpers the async test reaches with `await`.
+    @MainActor
+    private func seedEphemeralSuiteQueueLimits() {
+        let suite = UserDefaults(suiteName: PreferencesHolder.testSuiteName)
+        XCTAssertNotNil(suite,
+                        "the holder's ephemeral suite could not be created")
+        suite?.set(6, forKey: "queueMaxActiveDownloads")
+        suite?.set(-1, forKey: "queueMaxActiveSeeds")
+    }
+
+    /// Restores the ephemeral suite to its pre-test shape (domain removal +
+    /// the on-disk plist, 5a's hygiene). Synchronous @MainActor for the same
+    /// zero-new-warnings reason as the seed helper.
+    @MainActor
+    private func purgeEphemeralSuite() {
+        UserDefaults(suiteName: PreferencesHolder.testSuiteName)?
+            .removePersistentDomain(forName: PreferencesHolder.testSuiteName)
+        Thread.sleep(forTimeInterval: 0.15)
+        let plist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                "Library/Preferences/\(PreferencesHolder.testSuiteName).plist")
+        try? FileManager.default.removeItem(at: plist)
+    }
+
     // MARK: Quit path (quit/restart persistence requirement)
 
     func testPersistForTerminationWritesTheLibraryAndSavesSessionState() async throws {
