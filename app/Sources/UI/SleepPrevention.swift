@@ -241,7 +241,7 @@ final class SleepAssertionKeeper {
 /// Test path: AppSessionHolder wires this controller ONLY off the test
 /// path (the `PreferencesHolder.isTestPath` guard — the hosted XCTest run
 /// launches the REAL app, so a test-driven torrent must never mutate the
-/// test process's power-management state; the same F12 discipline as the
+/// test process's power-management state; the same rule as the
 /// library-restore guard). The keeper's logic and the wiring are
 /// unit-tested directly with the recording fake instead.
 @MainActor

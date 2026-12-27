@@ -342,7 +342,7 @@ private struct QueueLimitsSection: View {
     }
 }
 
-// MARK: - Default-handler section (default-handler requirement)
+// MARK: - Default-handler section
 
 /// The "Default handler" controls: one button asking LaunchServices to
 /// make LittleTorrent the default for magnet: links and .torrent files,

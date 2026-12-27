@@ -204,7 +204,7 @@ struct TorrentListView: View {
         self.viewModel = viewModel
         // Seed the widths from the persisted preferences — the SAME
         // process-wide holder the toolbar/preferences window use (the test
-        // path's F12 guard makes the holder ephemeral there; `shared` is
+        // path's guard makes the holder ephemeral there; `shared` is
         // only nil if the daemon rejected the suite name, effectively
         // unreachable — the fallback is the plain defaults).
         _columnWidths = State(

@@ -14,7 +14,7 @@ import XCTest
 // NOT tested here: the sheet's rendering (user-eyeball — TCC blocks UI
 // automation).
 //
-// F12 discipline: no UserDefaults touches at all — the licenses carry no
+// Test isolation: no UserDefaults touches at all — the licenses carry no
 // persisted field, no engine, no resume dir.
 
 final class LicensesTests: XCTestCase {

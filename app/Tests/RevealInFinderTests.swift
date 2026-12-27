@@ -155,8 +155,8 @@ final class RevealInFinderTests: XCTestCase {
     func testRevealSelectsAllResolvedItemsInExactlyOneCall() {
         // Three rows, two distinct targets (a and b share a folder):
         // the selection MUST be ONE call with the DEDUPED array —
-        // one Finder window with everything selected, the requirement's
-        // "item(s)". Order preserved.
+        // one Finder window with everything selected, the item(s) on
+        // disk. Order preserved.
         let dirA = base.appendingPathComponent("shared")
         let dirC = base.appendingPathComponent("other")
         var calls: [[URL]] = []

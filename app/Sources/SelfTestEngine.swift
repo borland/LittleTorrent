@@ -397,7 +397,7 @@ extension SelfTest {
                              + (status == nil ? " lastError=[\(pollError)]" : ""))
                 ok = ok && fileOK
 
-                // (2c) piece-availability leg: the REAL-engine proof the
+                // The piece-availability leg: the REAL-engine proof the
                 // FakeEngine doubles cannot give — the vendored
                 // empty-vs-count semantics (torrent.cpp piece_availability
                 // clears the vector when there is no piece picker) and the
@@ -428,7 +428,7 @@ extension SelfTest {
                        detail: availabilityDetail)
                 ok = ok && availabilityOK
 
-                // (2b) keep-files leg — remove with deleteFiles: false must
+                // The keep-files leg — remove with deleteFiles: false must
                 // leave the files at their exact fixture sizes: the
                 // data-safety leg of the GUI Remove / AE `remove` paths end
                 // to end (flag-off branch + libtorrent's retention

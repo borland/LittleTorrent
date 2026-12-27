@@ -112,7 +112,7 @@ final class AppSessionHolder: ObservableObject {
     private var environment: AppEnvironment?
 
     /// The sleep-prevention watcher, or nil when not wired: the test path
-    /// (the F12 guard in `bootstrap` — a test-driven torrent must never
+    /// (bootstrap's test-path guard — a test-driven torrent must never
     /// mutate the test process's power-management state) or the holder-nil
     /// case. Retained for the PROCESS LIFETIME like the rest of the
     /// session: the assertion must survive the main window closing
@@ -122,7 +122,7 @@ final class AppSessionHolder: ObservableObject {
     private var sleepController: SleepPreventionController?
 
     /// The dock-badge overlay controller, or nil when not wired: the test
-    /// path (the F12 guard in `bootstrap` — a hosted XCTest run launches
+    /// path (bootstrap's test-path guard — a hosted XCTest run launches
     /// the REAL app, so a test-driven torrent must never mutate the real
     /// dock icon) or a failed bootstrap. Retained for the PROCESS LIFETIME
     /// like the sleep controller: the badge must survive the main window
@@ -238,11 +238,10 @@ final class AppSessionHolder: ObservableObject {
             model.startPolling()
             // Restore side: re-add the persisted library so the list (and
             // each torrent's state) survives the restart. 🔴 GUARDED OFF
-            // THE TEST PATH (the PreferencesHolder F12 discipline): a
-            // hosted XCTest run launches the REAL app, so an unguarded
-            // bootstrap would re-add the user's REAL library into the test
-            // process. The detection is the same three-signal one
-            // PreferencesHolder.isTestPath documents (LT_SELFTEST /
+            // THE TEST PATH: a hosted XCTest run launches the REAL app, so
+            // an unguarded bootstrap would re-add the user's REAL library
+            // into the test process. The detection is the same three-signal
+            // one PreferencesHolder.isTestPath documents (LT_SELFTEST /
             // XCTestBundleInjectPath / XCTestCase registered). The restore
             // logic itself is unit-tested directly over a temp store; the
             // guard only keeps the harness out of the user's real
@@ -257,9 +256,9 @@ final class AppSessionHolder: ObservableObject {
             // `start()`'s synchronous first evaluation then sees the
             // RESTORED library, so a relaunch with downloading torrents
             // holds the assertion immediately.
-            // 🔴 GUARDED OFF THE TEST PATH (the same F12 discipline as the
-            // restore guard above): a hosted XCTest run launches the REAL
-            // app, so a test-driven torrent must never begin a real system
+            // 🔴 GUARDED OFF THE TEST PATH (the same rule as the restore
+            // guard above): a hosted XCTest run launches the REAL app, so
+            // a test-driven torrent must never begin a real system
             // activity assertion in the test process. The watcher's logic
             // is unit-tested directly with a recording fake runner instead.
             if !PreferencesHolder.isTestPath, let holder {
@@ -280,11 +279,11 @@ final class AppSessionHolder: ObservableObject {
             // restore above like the sleep controller, so a relaunch
             // mid-transfer shows the badge on start()'s synchronous first
             // evaluation as soon as rates land.
-            // 🔴 GUARDED OFF THE TEST PATH (the same F12 discipline as
-            // the two guards above): a hosted XCTest run launches the
-            // REAL app, so a test-driven torrent must never mutate the
-            // real dock icon. The controller's logic is unit-tested
-            // directly with a recording fake tile instead.
+            // 🔴 GUARDED OFF THE TEST PATH (the same rule as the two
+            // guards above): a hosted XCTest run launches the REAL app, so
+            // a test-driven torrent must never mutate the real dock icon.
+            // The controller's logic is unit-tested directly with a
+            // recording fake tile instead.
             if !PreferencesHolder.isTestPath {
                 let badgeController = DockBadgeController(
                     viewModel: model,

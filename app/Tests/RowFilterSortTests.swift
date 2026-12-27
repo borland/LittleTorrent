@@ -5,7 +5,7 @@ import XCTest
 // engine-less, state-less functions; the view-model-level checks drive the
 // in-memory FakeEngine (no libtorrent, no bridge, no window).
 //
-// F12 discipline: the ONE UserDefaults-touching test (the write-through
+// Test isolation: the ONE UserDefaults-touching test (the write-through
 // check) uses an ephemeral `UserDefaults(suiteName:)` suite — never
 // `.standard` (the hosted run launches the real app; `.standard` writes
 // would pollute the real preferences domain).
@@ -253,7 +253,7 @@ final class RowFilterSortTests: XCTestCase {
                        "after a refresh observes the state, the bucket matches")
     }
 
-    // MARK: seed + write-through (ephemeral UserDefaults — F12)
+    // MARK: seed + write-through (ephemeral UserDefaults — never .standard)
 
     @MainActor
     func testFilterSortStateSeedsFromPreferencesAndWritesThrough() async throws {

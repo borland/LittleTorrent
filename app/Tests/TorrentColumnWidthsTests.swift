@@ -13,7 +13,7 @@ import XCTest
 //    digits at 13 pt measures 48.19 pt — OVER the old 48 pt text frame.
 //
 // The width MODEL is pure (TorrentColumnWidths.swift); persistence rides
-// the house PreferencesStore pattern (ephemeral UUID suites only — F12).
+// the house PreferencesStore pattern (ephemeral UUID suites only).
 // The live NSFont measurements below run against the HOST's current font:
 // if a future macOS revision changes the metrics, these tests fail loudly
 // and the defaults get re-probed — that is the point of measuring instead

@@ -14,7 +14,7 @@ import XCTest
 // derivation, band stays a strip not a tile takeover, longest realistic
 // strings fit the tile width under mild condensing).
 //
-// 🔴 F12 discipline: NO test touches the real dock. The controller tests
+// 🔴 Test isolation: NO test touches the real dock. The controller tests
 // inject the recording fake; the production wiring is guarded off the
 // test path (PreferencesHolder.isTestPath — a hosted XCTest run launches
 // the REAL app, so a test-driven torrent must never mutate the real dock

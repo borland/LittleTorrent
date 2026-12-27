@@ -2,7 +2,7 @@ import XCTest
 @testable import LittleTorrent
 
 // The preferences model + persistence are PURE logic — ephemeral
-// UserDefaults suites only (F12: the hosted test run launches the real
+// UserDefaults suites only (the hosted test run launches the real
 // app; `.standard` writes would pollute the real preferences domain and
 // make tests order-dependent). Every suite is a fresh UUID name, created
 // in setUp and fully removed in tearDown — domain AND the on-disk plist
@@ -39,7 +39,7 @@ final class AppPreferencesTests: XCTestCase {
         // then remove the on-disk plist (removePersistentDomain alone
         // leaves it). Known residue: the daemon may recreate an EMPTY
         // plist after cleanup — inert, UUID-named, never the app's real
-        // domain (F12 holds).
+        // domain (test isolation holds).
         defaults?.removePersistentDomain(forName: suiteName)
         Thread.sleep(forTimeInterval: 0.15)
         let plist = FileManager.default.homeDirectoryForCurrentUser

@@ -7,7 +7,7 @@ import XCTest
 // (stop() writing session-state.dat) isn't FakeEngine-expressible; the
 // `resume` scenario proves it with the real engine.
 //
-// F12 discipline: resume-directory resolution is asserted with
+// Test isolation: resume-directory resolution is asserted with
 // createIfAbsent: false, so the hosted suite never creates or touches the
 // user's real Application Support directory.
 

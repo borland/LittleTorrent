@@ -123,7 +123,7 @@ enum RevealInFinder {
 
     /// Resolves every row's target and hands the FULL resolved set to
     /// `select` in ONE call — one Finder window with everything selected,
-    /// the requirement's "item(s)". Resolved paths are DEDUPED (order
+    /// the item(s) on disk. Resolved paths are DEDUPED (order
     /// preserved), so several single-file torrents sharing a save folder
     /// select it once. Returns the display names of rows with nothing on
     /// disk — the caller's report material.

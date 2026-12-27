@@ -15,7 +15,7 @@ import XCTest
 //    GUI bootstrap runs inside the test process — the single-instance
 //    holder must NEVER be built against `.standard` during tests.
 //
-// F12 discipline: every UserDefaults touch is an ephemeral
+// Test isolation: every UserDefaults touch is an ephemeral
 // `UserDefaults(suiteName:)` suite — never `.standard`. Cleanup: fresh
 // UUID name, domain removed, on-disk plist removed after a short settle
 // (the daemon may recreate an EMPTY plist after cleanup — inert,
@@ -115,7 +115,7 @@ final class PreferencesCompositionTests: XCTestCase {
         XCTAssertEqual(model.preferences.nameFilter, "mine")
     }
 
-    // MARK: test-path guard pin (F12)
+    // MARK: test-path guard pin
 
     @MainActor
     func testPreferencesHolderIsGuardedForTheTestPath() {

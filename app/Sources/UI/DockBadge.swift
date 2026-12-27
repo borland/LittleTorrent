@@ -391,7 +391,7 @@ final class DockTileBadgeTile: DockBadgeTile {
 /// Test path: AppSessionHolder wires this controller ONLY off the test
 /// path (the `PreferencesHolder.isTestPath` guard — a hosted XCTest run
 /// launches the REAL app, so a test-driven torrent must never mutate the
-/// real dock icon; the same F12 discipline as the sleep-restore guard).
+/// real dock icon; the same rule as the library-restore guard).
 /// The controller's logic is unit-tested directly with the recording
 /// fake tile instead.
 @MainActor

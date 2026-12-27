@@ -151,7 +151,7 @@ final class AppSessionHolderTests: XCTestCase {
         // startSession and pass them into the session settings — starting
         // without them cannot pass.
         //
-        // The values go into the holder's EPHEMERAL suite (F12 discipline
+        // The values go into the holder's EPHEMERAL suite (test isolation
         // — never `.standard`). Tests run serially in this target; the
         // defer restores the suite to its pre-test shape.
         await seedEphemeralSuiteQueueLimits()

@@ -15,7 +15,7 @@ import XCTest
 //     first evaluation at start(), the detach-after-quit no-resurrection
 //     guard, and the light real-NSProcessInfo probe (documented below).
 //
-// F12 discipline: every UserDefaults touch is an ephemeral
+// Test isolation: every UserDefaults touch is an ephemeral
 // `UserDefaults(suiteName:)` suite — never `.standard`. The production
 // wiring is guarded off the test path in AppSessionHolder.bootstrap, so
 // no test ever drives the REAL runner through the bootstrap.
