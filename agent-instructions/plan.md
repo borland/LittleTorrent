@@ -1,5 +1,7 @@
 # LittleTorrent — Plan & Checkpoint
 
+> **Heads up — this file is the initial buildout plan.** It took LittleTorrent from zero to a working end-to-end app. Once the app was mature enough that it worked end-to-end, the project switched to iterative bugfixes and improvements, tracked in `improvements.md` (sibling file in this folder). Everything below is historical record, not a live to-do list.
+
 ## Framing
 
 LittleTorrent is a native macOS BitTorrent client being built from scratch in **Swift + SwiftUI**. It exists because existing clients fail on two axes: Transmission (ugly UI; hangs 30+ s on quit) and qBittorrent (janky cross-platform Qt UI). The goal is a polished, first-class Mac app with a battle-tested torrent core, running as a **single self-contained in-process app** — no daemons, gone the instant you quit.
