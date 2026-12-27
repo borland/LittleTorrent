@@ -8,8 +8,9 @@
 // The requirement: instead of plain text for Status, a small colored Label
 // — the user's examples: teal arrow.down.circle.fill for Downloading, green
 // arrow.up.circle.fill for Seeding, secondary pause.circle.fill for Paused.
-// `TorrentState` (the frozen Engine enum) has NINE states, so this mapping
-// covers all nine plus the nil ("not observed yet") row case:
+// `TorrentState` (the Engine enum) has TEN states since the 2026-12-27
+// pause/stop fix added `.stopped`, so this mapping covers all ten plus the
+// nil ("not observed yet") row case:
 //
 //  - `.downloading`       -> arrow.down.circle.fill, .accent
 //        The user's named mapping. The brand accent (teal) marks the
@@ -19,8 +20,16 @@
 //        The user's named mapping. System green is the universal
 //        torrent-client convention for "complete, uploading".
 //  - `.paused`            -> pause.circle.fill, .secondary
-//        The user's named mapping. Hard-stopped: quiet chrome, the
-//        pre-pill status text was already .secondary.
+//        The user's named mapping. Held: quiet chrome, the pre-pill
+//        status text was already .secondary.
+//  - `.stopped`           -> stop.circle.fill, .secondary
+//        Added with the state itself (2026-12-27 pause/stop fix): the
+//        torrent is out of the ENGINE's view but the app still knows it.
+//        The stop glyph is the only honest name for it (deliberately NOT
+//        pause.circle — that glyph now means "held IN the engine");
+//        secondary keeps the held family quiet, like .paused/.queued.
+//        Symbol probed available on this host alongside the rest (see
+//        below; StatusPillTests re-probes it at runtime).
 //  - `.queued`            -> clock.fill, .secondary
 //        Waiting for an active slot (paused && auto-managed). A clock
 //        reads "waiting"; secondary keeps held states visually quiet —
@@ -103,6 +112,9 @@ struct StatusPill: Equatable, Hashable {
                               tint: .green)
         case .paused:
             return StatusPill(systemImage: "pause.circle.fill",
+                              tint: .secondary)
+        case .stopped:
+            return StatusPill(systemImage: "stop.circle.fill",
                               tint: .secondary)
         case .queued:
             return StatusPill(systemImage: "clock.fill",

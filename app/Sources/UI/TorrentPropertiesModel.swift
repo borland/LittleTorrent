@@ -72,7 +72,12 @@
 //    session not up yet) publishes `.absent` — and KEEPS POLLING: absence
 //    is never terminal, so a torrent that reappears (e.g. library restore)
 //    self-heals on a later pass. The view's absent message says both causes
-//    honestly.
+//    honestly. A STOPPED torrent (2026-12-27 pause/stop fix) lands here
+//    deliberately: Stop removes it from the engine's view, so the lookup
+//    misses and the window shows the honest `.absent` — and Starting it
+//    (re-add) self-heals the window on a later pass, the same as any
+//    reappearance. No code change was needed; the existing nil-lookup rule
+//    already renders stopped correctly.
 //  - A torrent that IS in the session but whose `status()` throws (a
 //    removal racing the pass, or a transient query failure) keeps the LAST
 //    observation — the list view model's documented refresh pattern, applied

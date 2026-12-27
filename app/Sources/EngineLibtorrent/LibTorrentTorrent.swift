@@ -614,8 +614,9 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                 }
                 // Idle-CPU gating: watch + wake. The drain's torrentPaused
                 // probe decides whether the torrent is DEFINITIVELY idle
-                // (hard stop — drop from the set) or queue-eligible (soft
-                // pause — keep watching).
+                // (paused && not auto-managed — drop from the set) or
+                // queue-eligible (bare pause on an auto-managed torrent —
+                // keep watching).
                 self.onMutation(self.id, true)
                 continuation.resume()
             }
@@ -782,7 +783,7 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                 // as long as the blob is in flight (its completing alert can
                 // ONLY be drained by the loop), and marking the torrent
                 // would keep the loop armed past the quit-path blob saves
-                // (the quit path requests blobs for hard-stopped torrents —
+                // (the quit path requests blobs for held/paused torrents —
                 // precisely the idle library the gate exists to silence).
                 self.onMutation(self.id, false)
             }

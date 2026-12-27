@@ -68,19 +68,26 @@ final class RowFilterSortTests: XCTestCase {
         let nilRow = makeRow(name: "x", state: nil)
         XCTAssertTrue(RowFilter.matchesStatus(nilRow, filter: .all))
         for filter in [TorrentStatusFilter.active, .downloading, .seeding, .paused,
-                       .queued, .checking, .fetchingMetadata] {
+                       .queued, .stopped, .checking, .fetchingMetadata] {
             XCTAssertFalse(RowFilter.matchesStatus(nilRow, filter: filter),
                            "\(filter) must not match a nil state")
         }
 
         // The mapping IS 5a's matches(_:), consumed: .checking covers
-        // .checkingResumeData; .active rides isActive (allocating/moving).
+        // .checkingResumeData; .active rides isActive (allocating/moving);
+        // .stopped (2026-12-27 pause/stop fix) matches ONLY .stopped.
         XCTAssertTrue(RowFilter.matchesStatus(
             makeRow(name: "x", state: .checkingResumeData), filter: .checking))
         XCTAssertTrue(RowFilter.matchesStatus(
             makeRow(name: "x", state: .moving), filter: .active))
         XCTAssertFalse(RowFilter.matchesStatus(
             makeRow(name: "x", state: .seeding), filter: .downloading))
+        XCTAssertTrue(RowFilter.matchesStatus(
+            makeRow(name: "x", state: .stopped), filter: .stopped))
+        XCTAssertFalse(RowFilter.matchesStatus(
+            makeRow(name: "x", state: .stopped), filter: .active))
+        XCTAssertFalse(RowFilter.matchesStatus(
+            makeRow(name: "x", state: .paused), filter: .stopped))
     }
 
     // MARK: sort (pure)
@@ -121,11 +128,14 @@ final class RowFilterSortTests: XCTestCase {
             makeRow(id: "n", name: "n", state: nil),
             makeRow(id: "d", name: "d", state: .downloading),
             makeRow(id: "p", name: "p", state: .paused),
+            makeRow(id: "st", name: "st", state: .stopped),
         ]
-        // Labels ascending ("Downloading" < "Paused" < "Seeding"); a NIL
-        // state (no fact observed yet) sorts FIRST — the documented
-        // executor's-latitude rule (RowSorting.sorted).
-        XCTAssertEqual(RowSorting.sorted(rows, by: .state).map { $0.id }, ["n", "d", "p", "s"])
+        // Labels ascending ("Downloading" < "Paused" < "Seeding" <
+        // "Stopped" — the 2026-12-27 label rides the SAME label sort, no
+        // special-casing); a NIL state (no fact observed yet) sorts FIRST —
+        // the documented executor's-latitude rule (RowSorting.sorted).
+        XCTAssertEqual(RowSorting.sorted(rows, by: .state).map { $0.id },
+                       ["n", "d", "p", "s", "st"])
     }
 
     func testSortIsStableOnTies() {

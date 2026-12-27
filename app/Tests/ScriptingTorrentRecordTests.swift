@@ -41,14 +41,28 @@ final class ScriptingTorrentRecordTests: XCTestCase {
 
     func testMappingFromQueuedRow() {
         // Decision 7's fresh-torrent fact: .queued -> "Queued", Start
-        // available. And (Stop-on-paused fix, 2026-12-26) Stop IS
-        // available too — the AE record must carry the same corrected
-        // enablement the UI shows (B2: no AE/UI drift).
+        // available. Stop IS available too (the engine holds it) — the AE
+        // record must carry the same enablement the UI shows (B2: no
+        // AE/UI drift).
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertEqual(record.stateLabel, "Queued")
         XCTAssertTrue(record.startEnabled)
         XCTAssertTrue(record.stopEnabled)
+    }
+
+    func testMappingFromStoppedRow() {
+        // The 2026-12-27 pause/stop fix: a STOPPED row maps to "Stopped"
+        // with Start available (the re-add path) and Stop NOT available (the
+        // view model's idempotent no-op) — the AE record must carry the
+        // same enablement the UI shows (B2: no AE/UI drift).
+        let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .stopped)
+        let record = ScriptingTorrentRecord(row: row)
+        XCTAssertEqual(record.stateLabel, "Stopped")
+        XCTAssertTrue(record.startEnabled,
+                      "Start on a stopped row is the re-add path")
+        XCTAssertFalse(record.stopEnabled,
+                       "Stop on a stopped row is a no-op — disabled")
     }
 
     func testMappingUsesRowDisplayNameNotRawName() {

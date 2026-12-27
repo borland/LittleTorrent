@@ -3,9 +3,16 @@ import XCTest
 @testable import LittleTorrent
 
 // XCTest migration task, 2026-12-24: the view model's PURE logic — the
-// unknown-id guards, the D1 stop ordering, row bookkeeping, and the refresh
-// pass's membership/status-throw behavior — driven against the in-memory
-// FakeEngine (no libtorrent, no bridge, no window).
+// unknown-id guards, the mutation orderings, row bookkeeping, and the
+// refresh pass's membership/status-throw behavior — driven against the
+// in-memory FakeEngine (no libtorrent, no bridge, no window).
+//
+// 2026-12-27 pause/stop fix re-pin: the mutation orderings this file pins
+// changed meaning — stop(id) is now the APP-LEVEL Stopped (saveResumeData
+// THEN removeTorrent(deleteFiles: false); the row shows .stopped), and
+// pause(id) took over the old stop sequence (setAutoManage(false) THEN
+// pause()). The stopped-row refresh guards (refreshStatuses phase 2) and
+// the remove-on-stopped engine skip are pinned here too.
 //
 // 2026-12-26 selftest trim: the `viewmodel` and `uistate` selftest scenarios
 // were retired — their check inventory is covered here (add-failure-no-row,
@@ -19,9 +26,13 @@ import XCTest
 // polling timer (startPolling()'s ~1 s timer fires refreshStatuses on its
 // own).
 //
-// The D1 ordering test (setAutoManage(false) THEN pause) is the unit form of
-// 3c-M5's lesson: a bare pause reads .queued and the auto-manager un-pauses
-// it — the ORDER is load-bearing and now proven without an engine.
+// The pause ordering test (setAutoManage(false) THEN pause — the old D1
+// sequence, now Pause's) is the unit form of 3c-M5's lesson: a bare pause
+// reads .queued and the auto-manager un-pauses it — the ORDER is
+// load-bearing and now proven without an engine. The stop ordering proof
+// (saveResumeData THEN removeTorrent) is the two-sided failure pair:
+// refuse-on-save-failure (no removal recorded) + blob-safe-on-removal-
+// failure (save recorded) — a remove-first mutation fails one of them.
 
 final class TorrentListViewModelTests: XCTestCase {
 
@@ -71,13 +82,137 @@ final class TorrentListViewModelTests: XCTestCase {
         }
     }
 
-    // MARK: D1 stop ordering / start resume
+    // MARK: App-level stop ordering / start resume (2026-12-27 pause/stop fix)
 
-    func testStopOrdersSetAutoManageBeforePause() async throws {
-        // D1 (2i/3c): stop(id) = setAutoManage(false) THEN pause() — in that
-        // order. A bare pause leaves auto_managed set, the torrent reads
-        // .queued, and the auto-manager is entitled to un-pause it (3c-M5).
-        // The recorded call log is the proof; the order is the assertion.
+    func testStopSavesResumeDataThenRemovesFromEngine() async throws {
+        // The 2026-12-27 pause/stop fix: stop(id) = APP-LEVEL Stopped —
+        // saveResumeData() THEN removeTorrent(id:, deleteFiles: false).
+        // The blob save is recorded on the torrent, the removal on the
+        // engine; the ORDER is proven by the two failure-path tests below
+        // (a remove-first mutation records a removal even when the save
+        // fails). The row shows .stopped with honest-zero rates, and the
+        // torrent is gone from the engine.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        // Observed first, so the row's post-stop facts are a real
+        // transition (not a fresh-row default).
+        torrent.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
+                                         state: .downloading,
+                                         downloadRate: 4096, uploadRate: 2048,
+                                         peerCount: 3, seedCount: 1))
+        await vm.refreshStatuses()
+
+        try await vm.stop(id: id)
+
+        XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"],
+                       "stop must save the resume blob (and nothing else "
+                       + "on the torrent — no pause, no setAutoManage)")
+        XCTAssertEqual(engine.removals.map { $0.0 }, [id],
+                       "stop must remove from the engine")
+        XCTAssertEqual(engine.removals.map { $0.1 }, [false],
+                       "with deleteFiles: false")
+        let gone = await engine.torrent(id: id)
+        XCTAssertNil(gone, "the torrent must be gone from the engine's view")
+
+        let rows = await vm.rows
+        XCTAssertEqual(rows.count, 1, "the row SURVIVES the stop (app-level Stopped)")
+        XCTAssertEqual(rows.first?.state, .stopped)
+        XCTAssertEqual(rows.first?.name, "test1",
+                       "the last-observed name remains true of the data on disk")
+        XCTAssertEqual(rows.first?.progress, 0.5,
+                       "the last-observed progress remains true of the data on disk")
+        XCTAssertEqual(rows.first?.downloadRate, 0, "honest-zero rates (no engine presence)")
+        XCTAssertEqual(rows.first?.uploadRate, 0)
+        XCTAssertEqual(rows.first?.peerCount, 0)
+        XCTAssertEqual(rows.first?.seedCount, 0)
+    }
+
+    func testStopRefusesWhenBlobSaveFails() async throws {
+        // REFUSE, DO NOT REMOVE (the documented failure behavior): a failed
+        // saveResumeData THROWS and NOTHING is removed — removing without
+        // the save would silently lose every piece downloaded since the
+        // last blob. This is also the ORDER proof's first side: a
+        // remove-first mutation would record a removal here.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        torrent.setStatus(makeFakeStatus(name: "test1", state: .downloading))
+        await vm.refreshStatuses()
+        torrent.setResumeBlobError(FakeEngineError.resumeSaveFailed)
+
+        do {
+            try await vm.stop(id: id)
+            XCTFail("stop with a failed blob save did not throw")
+        } catch let error as FakeEngineError {
+            // The engine's error surfaces UNTOUCHED (boundary discipline —
+            // the view model never wraps engine-implementation errors).
+            guard case .resumeSaveFailed = error else {
+                XCTFail("wrong engine error surfaced: \(error)")
+                return
+            }
+        } catch {
+            XCTFail("wrong error type: \(error)")
+        }
+
+        XCTAssertTrue(engine.removals.isEmpty,
+                      "a failed save must remove NOTHING (the refuse rule)")
+        XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"],
+                       "the save was attempted (and failed)")
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first?.state, .downloading,
+                       "the row is UNCHANGED by a refused stop — not .stopped")
+    }
+
+    func testStopKeepsBlobWhenRemovalFails() async throws {
+        // The order proof's second side: the removal failing AFTER a
+        // successful save also throws — with the blob safely saved (the
+        // recorded saveResumeData) and the torrent still in the engine
+        // (retry-safe). The row is NOT .stopped (the throw precedes the
+        // row write).
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        torrent.setStatus(makeFakeStatus(name: "test1", state: .downloading))
+        await vm.refreshStatuses()
+        torrent.setResumeBlob(Data("resume-blob".utf8)) // the save succeeds
+        engine.setRemoveError(FakeEngineError.removeRejected)
+
+        do {
+            try await vm.stop(id: id)
+            XCTFail("stop with a failed removal did not throw")
+        } catch let error as FakeEngineError {
+            guard case .removeRejected = error else {
+                XCTFail("wrong engine error surfaced: \(error)")
+                return
+            }
+        } catch {
+            XCTFail("wrong error type: \(error)")
+        }
+
+        XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"],
+                       "the blob save landed BEFORE the failed removal")
+        let stillThere = await engine.torrent(id: id)
+        XCTAssertNotNil(stillThere,
+                        "the torrent is still in the engine (retry-safe)")
+        let rows = await vm.rows
+        XCTAssertNotEqual(rows.first?.state, .stopped,
+                          "a failed stop leaves the row out of the stopped state")
+    }
+
+    func testStopOnStoppedRowIsIdempotentNoOp() async throws {
+        // Stop on an already-stopped row: no engine calls, no extra
+        // removal, no throw — the row stays .stopped (the UI disables the
+        // button there; the programmatic path answers success).
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
         let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
@@ -85,7 +220,15 @@ final class TorrentListViewModelTests: XCTestCase {
             XCTFail("the session has no torrent \(id)"); return
         }
         try await vm.stop(id: id)
-        XCTAssertEqual(torrent.recordedCalls, ["setAutoManage(false)", "pause"])
+        XCTAssertEqual(engine.removals.count, 1)
+        XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"])
+
+        // Second stop: an idempotent no-op — nothing new recorded.
+        try await vm.stop(id: id)
+        XCTAssertEqual(engine.removals.count, 1,
+                       "the second stop must record NO new removal")
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first?.state, .stopped)
     }
 
     func testStartCallsResume() async throws {
@@ -307,13 +450,17 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertTrue(rowsAfterForget.isEmpty)
     }
 
-    // MARK: Pause (improvement 2)
+    // MARK: Pause (improvement 2; re-pinned 2026-12-27 pause/stop fix)
 
-    func testPauseCallsBarePauseWithoutSetAutoManage() async throws {
-        // The soft/hard distinction: pause(id) = the BARE engine pause(),
-        // with NO setAutoManage preamble (contrast stop(id), whose recorded
-        // log is ["setAutoManage(false)", "pause"]). A mutation that made
-        // pause clear auto-manage first fails this test by name.
+    func testPauseAppliesSetAutoManageFalseThenPause() async throws {
+        // The 2026-12-27 pause/stop fix: pause(id) took over the OLD stop
+        // sequence — setAutoManage(false) THEN pause(), in that order. A
+        // bare pause leaves auto_managed set, the torrent reads .queued,
+        // and the auto-manager is entitled to un-pause it (3c-M5); clearing
+        // auto-manage first makes the pause stick and read .paused. The
+        // recorded call log is the proof; the order is the assertion. A
+        // mutation that dropped the setAutoManage preamble fails this by
+        // name. Pause keeps engine membership — NO removal is recorded.
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
         let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
@@ -321,7 +468,9 @@ final class TorrentListViewModelTests: XCTestCase {
             XCTFail("the session has no torrent \(id)"); return
         }
         try await vm.pause(id: id)
-        XCTAssertEqual(torrent.recordedCalls, ["pause"])
+        XCTAssertEqual(torrent.recordedCalls, ["setAutoManage(false)", "pause"])
+        XCTAssertTrue(engine.removals.isEmpty,
+                      "pause keeps engine membership — no removal")
     }
 
     func testPauseUnknownIDThrows() async {
@@ -344,46 +493,78 @@ final class TorrentListViewModelTests: XCTestCase {
         }
     }
 
-    // MARK: Stop-on-paused (improvements.md bug fix, 2026-12-26)
+    // MARK: Held-row enablement + mutations (re-pinned: 2026-12-27
+    // pause/stop fix — the old "Stop-on-paused" section's premise changed:
+    // Pause now clears auto-manage and Stop is the app-level removal)
 
-    func testStopEnabledAndWorkingOnJustPausedQueuedRow() async throws {
-        // The bug's scenario end to end at the view-model layer: an
-        // ACTIVE torrent is bare-paused; libtorrent then reports it
-        // `.queued` (paused && autoManaged — the vendored current_stats_state
-        // fact, LibTorrentTorrent.mapStatus). The pre-fix enablement rule
-        // (stopEnabled == isActive) read that as "nothing to stop" and
-        // DISABLED Stop; the fix keys Stop off "not hard-stopped" instead.
-        // This test pins both halves: the row's stopEnabled is TRUE on the
-        // .queued state, and stop(id:) still applies the D1 ordering to it
-        // (setAutoManage(false) THEN pause — the hard stop makes the bare
-        // pause stick).
+    func testQueuedRowIsPauseableAndPauseSequenceSticks() async throws {
+        // The user's original bug at the view-model layer: "pause" re-
+        // queued. A freshly added (auto-managed) torrent reads `.queued`
+        // (the fake's default status). Under the new rules Pause is
+        // AVAILABLE on it (pauseEnabled — a queued torrent is pauseable:
+        // Pause takes it out of the queue manager's hands), and pause(id)
+        // applies setAutoManage(false)+pause so the hold sticks. (The
+        // REAL libtorrent half — the paused, non-auto-managed torrent
+        // reads .paused and is never promoted — is the `library`
+        // scenario's pause-canary.)
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
         let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
         guard let torrent = engine.fakeTorrent(id) else {
             XCTFail("the session has no torrent \(id)"); return
         }
-        // Active, then bare-paused; the engine now reports .queued — the
-        // just-paused state libtorrent actually produces.
-        torrent.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
-                                         state: .downloading))
-        try await vm.pause(id: id)
-        torrent.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
-                                         state: .queued))
-        await vm.refreshStatuses()
+        await vm.refreshStatuses() // the fake's default status: .queued
         let rows = await vm.rows
         XCTAssertEqual(rows.first?.state, .queued,
-                       "the just-paused torrent must read .queued")
-        XCTAssertTrue(rows.first?.stopEnabled == true,
-                      "Stop MUST be enabled on a just-paused (.queued) row — "
-                      + "the pre-fix isActive rule disabled it (the bug)")
+                       "the freshly added torrent reads .queued")
         XCTAssertTrue(rows.first?.startEnabled == true)
+        XCTAssertTrue(rows.first?.pauseEnabled == true,
+                      "a queued torrent IS pauseable now — Pause removes "
+                      + "it from the queue manager's hands (the old rule "
+                      + "disabled Pause here)")
+        XCTAssertTrue(rows.first?.stopEnabled == true)
+        // Pause WORKS on it: the sequence that makes the hold stick.
+        try await vm.pause(id: id)
+        XCTAssertEqual(torrent.recordedCalls, ["setAutoManage(false)", "pause"])
+        XCTAssertTrue(engine.removals.isEmpty, "pause keeps engine membership")
+    }
+
+    func testPausedRowIsStoppableAndStopMakesItStopped() async throws {
+        // The 2026-12-26 Stop-on-paused fix's hazard is GONE under the new
+        // semantics: Pause now clears auto-manage first (nothing reads
+        // .queued-via-bare-pause anymore), and Stop means "leave the
+        // engine" — meaningful on a PAUSED row (stoppable now). End to end:
+        // a .paused row shows stopEnabled TRUE, and stop(id) applies the
+        // app-level sequence (saveResumeData + removeTorrent), landing the
+        // row on .stopped.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        // The paused shape libtorrent actually produces for a held torrent:
+        // paused && NOT auto-managed (mapStatus: paused+autoManaged would
+        // read .queued instead).
+        torrent.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
+                                         state: .paused, autoManaged: false))
+        await vm.refreshStatuses()
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first?.state, .paused)
+        XCTAssertTrue(rows.first?.stopEnabled == true,
+                      "a paused torrent IS stoppable now — Stop is the "
+                      + "app-level removal, meaningful on anything the "
+                      + "engine still holds")
         XCTAssertFalse(rows.first?.pauseEnabled == true,
-                       "a queued torrent has nothing to pause")
-        // And the Stop the user can now click WORKS on it: the D1 ordering,
-        // no Start-first required.
+                       "an already-paused torrent has nothing to pause")
+        XCTAssertTrue(rows.first?.startEnabled == true)
+        // And the Stop the user can click WORKS on it.
         try await vm.stop(id: id)
-        XCTAssertEqual(torrent.recordedCalls, ["pause", "setAutoManage(false)", "pause"])
+        XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"])
+        XCTAssertEqual(engine.removals.map { $0.0 }, [id])
+        XCTAssertEqual(engine.removals.map { $0.1 }, [false])
+        let rowsAfterStop = await vm.rows
+        XCTAssertEqual(rowsAfterStop.first?.state, .stopped)
     }
 
     // MARK: Bulk actions (improvement 2)
@@ -405,25 +586,40 @@ final class TorrentListViewModelTests: XCTestCase {
         }
     }
 
-    func testBulkStopOrdersSetAutoManageBeforePausePerTorrent() async throws {
-        // The D1 ordering holds for EVERY torrent of a bulk stop — not just
-        // the first.
+    func testBulkStopSavesAndRemovesPerTorrent() async throws {
+        // The app-level stop sequence holds for EVERY torrent of a bulk
+        // stop — not just the first: each torrent's blob is saved, and the
+        // engine sees every removal with deleteFiles: false, in order.
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
         var ids: [TorrentID] = []
+        var torrents: [FakeTorrent] = []
         for _ in 0..<2 {
-            ids.append(try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123"))
+            let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+            ids.append(id)
+            // The references are captured BEFORE the stop: removeTorrent
+            // drops the engine's map entry, so post-stop lookups would be
+            // nil (the FakeTorrent objects live on — their logs are the
+            // proof).
+            guard let torrent = engine.fakeTorrent(id) else {
+                XCTFail("the session has no torrent \(id)"); return
+            }
+            torrents.append(torrent)
         }
         try await vm.stop(ids: ids)
-        for id in ids {
-            XCTAssertEqual(
-                engine.fakeTorrent(id)?.recordedCalls,
-                ["setAutoManage(false)", "pause"],
-                "bulk stop must apply the D1 ordering to torrent \(id)")
+        for (id, torrent) in zip(ids, torrents) {
+            XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"],
+                           "bulk stop must save torrent \(id)'s resume blob")
         }
+        XCTAssertEqual(engine.removals.map { $0.0 }, ids,
+                       "the engine must see every removal, in order")
+        XCTAssertEqual(engine.removals.map { $0.1 }, [false, false],
+                       "bulk stop never deletes files")
     }
 
-    func testBulkPauseAppliesBarePauseToEveryID() async throws {
+    func testBulkPauseAppliesSetAutoManageFalseThenPausePerID() async throws {
+        // The pause sequence (the old D1 ordering) holds for EVERY torrent
+        // of a bulk pause — not just the first.
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
         var ids: [TorrentID] = []
@@ -432,9 +628,10 @@ final class TorrentListViewModelTests: XCTestCase {
         }
         try await vm.pause(ids: ids)
         for id in ids {
-            XCTAssertEqual(engine.fakeTorrent(id)?.recordedCalls, ["pause"],
-                           "bulk pause must bare-pause torrent \(id) " +
-                           "with NO setAutoManage")
+            XCTAssertEqual(engine.fakeTorrent(id)?.recordedCalls,
+                           ["setAutoManage(false)", "pause"],
+                           "bulk pause must apply the setAutoManage(false)-"
+                           + "then-pause sequence to torrent \(id)")
         }
     }
 
@@ -857,6 +1054,95 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertFalse(vm.rows.contains { $0.id == victimID })
     }
 
+    // MARK: Stopped-row refresh guards (2026-12-27 pause/stop fix)
+
+    @MainActor
+    func testStoppedRowIsNotOverwrittenByStaleInFlightStatus() async throws {
+        // Stopped guard (a) — refreshStatuses phase 2: a pass that fetched
+        // a torrent's status BEFORE the user's stop landed must NOT let
+        // that stale status overwrite the row's `.stopped` state. The
+        // interleaving, deterministically: the pass suspends inside
+        // status() (the gate); the stop runs to completion (row ->
+        // .stopped, torrent removed from the engine); the gate releases;
+        // the pass resumes holding the PRE-stop status. The merge skips
+        // the update for a `.stopped` merged row — the row keeps its
+        // app-level state. (Guard (b) — a row stopped at PASS START,
+        // absent from the snapshot — is testPollGateStoppedRowHoldsGateOff
+        // and the stopped-row survival legs below.)
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        let torrent = engine.fakeTorrent(id)
+        torrent?.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
+                                          state: .downloading))
+        await vm.refreshStatuses()
+        XCTAssertEqual(vm.rows.first?.state, .downloading,
+                       "precondition: the row is observed downloading")
+
+        // Arm the gate: the next pass suspends inside status() (phase 1).
+        let gate = SuspensionGate()
+        defer { gate.release() }
+        torrent?.setStatusGate(gate)
+        let pass = Task { await vm.refreshStatuses() }
+        await waitUntil({ gate.hasEntered },
+                        "precondition: the refresh pass must suspend inside status()")
+
+        // The stop lands WHILE the pass is suspended: row -> .stopped,
+        // the torrent leaves the engine, the blob is saved.
+        try await vm.stop(id: id)
+        XCTAssertEqual(vm.rows.first?.state, .stopped,
+                       "precondition: the stop landed mid-pass")
+
+        gate.release()
+        await pass.value
+
+        // The pass's phase-1 status (.downloading, fetched pre-stop) must
+        // NOT have overwritten the row — and must NOT have dropped it
+        // either (the snapshot still holds the torrent; the row is
+        // stopped, so the merge's stopped guard skips the update).
+        let rows = await vm.rows
+        XCTAssertEqual(rows.count, 1, "the stopped row survives the pass")
+        XCTAssertEqual(rows.first?.state, .stopped,
+                       "stale in-flight status must not overwrite .stopped "
+                       + "(stopped guard (a))")
+        XCTAssertEqual(rows.first?.name, "test1",
+                       "the pre-stop facts remain (the stale status was skipped)")
+    }
+
+    @MainActor
+    func testRemoveOnStoppedRowSkipsEngineCall() async throws {
+        // A stopped row has NO engine membership — remove skips the engine
+        // call (it would throw torrentNotFound) and still drops the row
+        // (and, with a store, the record + blob — the library tests pin
+        // that half). The deleteFiles=true leg ALSO skips the engine: the
+        // documented limitation (enumerating the files needs the metadata
+        // Stop released; reported on stderr, recovery = Start -> Remove &
+        // Delete Files).
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        try await vm.stop(id: id) // row -> .stopped; ONE recorded removal
+        XCTAssertEqual(engine.removals.count, 1, "precondition: stop removed it")
+
+        try await vm.remove(id: id, deleteFiles: false)
+        XCTAssertEqual(engine.removals.count, 1,
+                       "remove on a stopped row must NOT call the engine "
+                       + "(no membership to remove)")
+        XCTAssertTrue(vm.rows.isEmpty, "the row is still dropped")
+
+        // The deleteFiles=true leg: same engine skip (documented
+        // limitation — the files stay on disk).
+        let id2 = try await vm.add(torrentData: Data("bytes2".utf8))
+        try await vm.stop(id: id2)
+        let removalsBefore = engine.removals.count
+        try await vm.remove(id: id2, deleteFiles: true)
+        XCTAssertEqual(engine.removals.count, removalsBefore,
+                       "deleteFiles on a stopped row still skips the engine "
+                       + "(documented limitation)")
+        XCTAssertTrue(vm.rows.isEmpty)
+    }
+
     @MainActor
     func testPollingTimerFiresRefreshWithoutManualCall() async throws {
         // The retired `uistate` scenario's polling-smoke check, in STRONGER
@@ -900,7 +1186,10 @@ final class TorrentListViewModelTests: XCTestCase {
     //     NO objectWillChange (the pre-gate code assigned `rows = merged`
     //     unconditionally, churning every observing view once per tick);
     //  2. the poll-gate PREDICATE — the exact row-state truth table
-    //     (empty off; all-hard-stopped off; active/queued/unknown on);
+    //     (empty off; all-held — paused OR stopped — off;
+    //     active/queued/unknown on; the stopped leg is additionally pinned
+    //     end-to-end through the real stop() path by
+    //     testPollGateStoppedRowHoldsGateOff, 2026-12-27 pause/stop fix);
     //  3. the gate's ARM/DISARM behavior through the public surface
     //     (startPolling + refreshStatuses) — the gate's DECISION, never
     //     timer timing (the house rule).
@@ -976,16 +1265,18 @@ final class TorrentListViewModelTests: XCTestCase {
     @MainActor
     func testPollGatePredicateOverRowStates() async throws {
         // The gate's truth table over the row-state facts — the resolved
-        // design (TorrentListViewModel.pollNeedsToRun's doc):
+        // design (TorrentListViewModel.pollNeedsToRun's doc), extended by
+        // the 2026-12-27 pause/stop fix:
         //  - empty library: OFF;
-        //  - every row .paused (the hard-stop shape — paused AND not
-        //    auto-managed, which libtorrent's queue manager never starts):
-        //    OFF — the idle win;
+        //  - every row .paused (paused AND not auto-managed, which
+        //    libtorrent's queue manager never starts): OFF — the idle win;
+        //  - every row .stopped (the app-level state — NO engine presence,
+        //    a static row until the user Starts it): OFF — same idle win
+        //    (2026-12-27 pause/stop fix);
         //  - .downloading / .seeding (isActive — seeding INCLUDED, the
         //    requirement's "active torrent"): ON;
-        //  - .queued (queue-eligible; a soft pause reads it; libtorrent may
-        //    promote it with no user action): ON — OFF here would starve
-        //    the promotion chain;
+        //  - .queued (queue-eligible; libtorrent may promote it with no
+        //    user action): ON — OFF here would starve the promotion chain;
         //  - nil state (fresh row, not yet observed): ON — unknown is never
         //    idle.
         let engine = FakeEngine()
@@ -1002,7 +1293,7 @@ final class TorrentListViewModelTests: XCTestCase {
             await vm.refreshStatuses()
             if state == .paused {
                 XCTAssertFalse(vm.pollNeedsToRun,
-                               "all rows .paused (hard-stopped): gate OFF")
+                               "all rows .paused (held in the engine): gate OFF")
             } else {
                 XCTAssertTrue(vm.pollNeedsToRun,
                               "a \(state) row: gate ON")
@@ -1028,6 +1319,57 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertTrue(vm.visibleRows.isEmpty, "precondition: the filter hides everything")
         XCTAssertTrue(vm.pollNeedsToRun,
                       "the gate reads rows (FULL library), never visibleRows")
+
+        // The 2026-12-27 pause/stop fix's addition: .stopped is
+        // DEFINITIVELY idle too (no engine presence — a static row until
+        // the user Starts it). Observed LAST on purpose: a .stopped row is
+        // immutable to status updates (refreshStatuses' stopped guard (a) —
+        // in the real world a stopped row is never in the engine snapshot,
+        // so no phase-1 status ever addresses it; the fake here keeps the
+        // torrent in the session, which is why this must be the final
+        // observation). The REAL stopped shape — made by stop(), gone from
+        // the engine, surviving refresh passes — is the dedicated
+        // testPollGateStoppedRowHoldsGateOff / stopped-row refresh tests.
+        torrent?.setStatus(makeFakeStatus(name: "n", state: .stopped))
+        await vm.refreshStatuses()
+        XCTAssertFalse(vm.pollNeedsToRun,
+                       "all rows .stopped (2026-12-27 addition): gate OFF")
+    }
+
+    @MainActor
+    func testPollGateStoppedRowHoldsGateOff() async throws {
+        // The gate's stopped leg END TO END through the real stop() path
+        // (the only way a row becomes .stopped): an observed-downloading
+        // row is stopped (blob saved, torrent removed from the engine), the
+        // gate switches OFF (no engine presence to poll), and a refresh
+        // pass neither drops the row nor re-arms the gate (the stopped
+        // guards — guard (b): the row was stopped at pass start and is
+        // absent from the snapshot; the drop is skipped).
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        vm.startPolling()
+
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        XCTAssertTrue(vm.isPolling, "fresh row: gate ON")
+
+        engine.fakeTorrent(id)?.setStatus(
+            makeFakeStatus(name: "n", state: .downloading))
+        await vm.refreshStatuses()
+        XCTAssertTrue(vm.isPolling, "a downloading row: gate ON")
+
+        // The REAL stop: row -> .stopped, torrent leaves the engine.
+        try await vm.stop(id: id)
+        XCTAssertFalse(vm.isPolling,
+                       "the stopped row: the timer cancels itself (static row)")
+
+        // Refresh passes keep the row (guard (b)) and leave the gate OFF.
+        await vm.refreshStatuses()
+        await vm.refreshStatuses()
+        XCTAssertFalse(vm.isPolling, "a stopped row must not re-arm the gate")
+        let rows = await vm.rows
+        XCTAssertEqual(rows.count, 1, "the stopped row SURVIVES refresh passes")
+        XCTAssertEqual(rows.first?.state, .stopped)
+        vm.stopPolling() // teardown hygiene (idempotent)
     }
 
     @MainActor
@@ -1047,7 +1389,9 @@ final class TorrentListViewModelTests: XCTestCase {
         torrent?.setStatus(makeFakeStatus(name: "n", state: .paused))
         await vm.refreshStatuses()
         XCTAssertFalse(vm.isPolling,
-                       "the last hard-stopped row observed: the timer cancels itself")
+                       "the last held row observed: the timer cancels itself "
+                       + "(the stopped-row leg is the dedicated "
+                       + "testPollGateStoppedRowHoldsGateOff)")
 
         torrent?.setStatus(makeFakeStatus(name: "n", state: .downloading))
         await vm.refreshStatuses()

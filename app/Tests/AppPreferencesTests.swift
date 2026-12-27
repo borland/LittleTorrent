@@ -266,11 +266,15 @@ final class AppPreferencesTests: XCTestCase {
     // MARK: status filter mapping
 
     func testStatusFilterBucketMapping() {
-        // .all matches every state AND nil (F4).
+        // .all matches every state AND nil (F4). The list carries all TEN
+        // states since the 2026-12-27 pause/stop fix added .stopped.
         let allStates: [TorrentState] = [
-            .paused, .checking, .checkingResumeData, .fetchingMetadata,
-            .queued, .downloading, .seeding, .allocating, .moving,
+            .paused, .stopped, .checking, .checkingResumeData,
+            .fetchingMetadata, .queued, .downloading, .seeding,
+            .allocating, .moving,
         ]
+        XCTAssertEqual(allStates.count, 10,
+                       "the table must cover every TorrentState case")
         for state in allStates {
             XCTAssertTrue(TorrentStatusFilter.all.matches(state),
                           ".all must match \(state)")
@@ -279,7 +283,9 @@ final class AppPreferencesTests: XCTestCase {
                       ".all must match a nil state")
 
         // .active rides on isActive: allocating/moving included (they have
-        // no bucket of their own); paused/queued/nil excluded.
+        // no bucket of their own); paused/queued/STOPPED/nil excluded —
+        // stopped is deliberately NOT in isActive (2026-12-27 pause/stop
+        // fix), so it never rides .active.
         for state in [TorrentState.checking, .checkingResumeData, .fetchingMetadata,
                       .downloading, .seeding, .allocating, .moving] {
             XCTAssertTrue(TorrentStatusFilter.active.matches(state),
@@ -289,6 +295,9 @@ final class AppPreferencesTests: XCTestCase {
                        ".active must not match .paused")
         XCTAssertFalse(TorrentStatusFilter.active.matches(.queued),
                        ".active must not match .queued")
+        XCTAssertFalse(TorrentStatusFilter.active.matches(.stopped),
+                       ".active must not match .stopped (2026-12-27 fix: "
+                       + "stopped is not isActive)")
         XCTAssertFalse(TorrentStatusFilter.active.matches(nil),
                        ".active must not match a nil state")
 
@@ -301,6 +310,11 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertFalse(TorrentStatusFilter.paused.matches(.queued))
         XCTAssertTrue(TorrentStatusFilter.queued.matches(.queued))
         XCTAssertFalse(TorrentStatusFilter.queued.matches(.paused))
+        // The 2026-12-27 addition: .stopped is its own bucket — the only
+        // place stopped torrents surface besides .all.
+        XCTAssertTrue(TorrentStatusFilter.stopped.matches(.stopped))
+        XCTAssertFalse(TorrentStatusFilter.stopped.matches(.paused))
+        XCTAssertFalse(TorrentStatusFilter.stopped.matches(.queued))
 
         // .checking covers .checking AND .checkingResumeData (spec-named).
         XCTAssertTrue(TorrentStatusFilter.checking.matches(.checking))
@@ -314,9 +328,17 @@ final class AppPreferencesTests: XCTestCase {
         // row (no status observed yet) vanishes from every non-All filter
         // until the first refresh. Documented behavior, not a bug.
         for filter in [TorrentStatusFilter.active, .downloading, .seeding, .paused,
-                       .queued, .checking, .fetchingMetadata] {
+                       .queued, .stopped, .checking, .fetchingMetadata] {
             XCTAssertFalse(filter.matches(nil),
                            "\(filter) must not match a nil state")
         }
+
+        // The raw value is stable and additive: "stopped" decodes, and the
+        // pre-fix raw values are untouched (the enum is additive — an old
+        // stored filter value decodes exactly as before).
+        XCTAssertEqual(TorrentStatusFilter.stopped.rawValue, "stopped")
+        XCTAssertEqual(TorrentStatusFilter(rawValue: "stopped"), .stopped)
+        XCTAssertEqual(TorrentStatusFilter(rawValue: "paused"), .paused)
+        XCTAssertEqual(TorrentStatusFilter(rawValue: "queued"), .queued)
     }
 }

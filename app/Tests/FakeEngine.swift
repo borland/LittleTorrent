@@ -23,6 +23,11 @@ enum FakeEngineError: Error {
     case addRejected
     case removeRejected
     case statusThrew
+    /// saveResumeData()' throw switch (2026-12-27 pause/stop fix): the
+    /// stop-refuses-on-save-failure leg — a failed blob save must remove
+    /// NOTHING (the refuse rule), and the error surfaces untouched
+    /// (boundary discipline).
+    case resumeSaveFailed
     /// files()' throw switch — the Properties requirement's no-metadata /
     /// query-failure case (the real bridge returns nil and the engine
     /// throws; TorrentPropertiesModel publishes nil files).
@@ -100,7 +105,12 @@ func makeFakeStatus(
     // Configurable since "Open Containing Folder" (2026-12-27): the
     // refresh pass re-reads the row's save path from the status, and the
     // wiring test needs a value distinct from the default.
-    savePath: URL = URL(fileURLWithPath: "/tmp")
+    savePath: URL = URL(fileURLWithPath: "/tmp"),
+    // Configurable since the 2026-12-27 pause/stop fix: the paused shape
+    // libtorrent actually produces is paused && NOT auto-managed (a paused
+    // AUTO-managed torrent reads .queued instead — LibTorrentTorrent.
+    // mapStatus), so the held-row tests need to build the honest shape.
+    autoManaged: Bool = true
 ) -> TorrentStatus {
     TorrentStatus(
         name: name,
@@ -116,7 +126,7 @@ func makeFakeStatus(
         etaSeconds: nil,
         availability: 0.0,
         queuePosition: 0,
-        autoManaged: true,
+        autoManaged: autoManaged,
         hasMetadata: !name.isEmpty
     )
 }
@@ -125,8 +135,11 @@ func makeFakeStatus(
 
 /// A `Torrent` double: a configurable status snapshot, a status-throw
 /// switch, and a recorded call log (the ORDER of pause/setAutoManage calls
-/// is what `testStopOrdersSetAutoManageBeforePause` proves — the D1
-/// ordering, 2i/3c). The Properties requirement (2026-12-26) added
+/// is what `testPauseAppliesSetAutoManageFalseThenPause` proves — the
+/// 2i/3c ordering, now Pause's after the 2026-12-27 pause/stop fix; the
+/// saveResumeData leg of stop is proven by
+/// `testStopSavesResumeDataThenRemovesFromEngine` + the refuse/keep
+/// failure pair). The Properties requirement (2026-12-26) added
 /// configurable files()/pieceStatus() values + throw switches + call
 /// counts (TorrentPropertiesModel's per-pass queries). Everything the app
 /// layer never calls is an inert stub.

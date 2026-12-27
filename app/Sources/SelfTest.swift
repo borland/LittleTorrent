@@ -176,6 +176,7 @@ enum SelfTest {
     static func stateName(_ state: TorrentState) -> String {
         switch state {
         case .paused: return "paused"
+        case .stopped: return "stopped"
         case .checking: return "checking"
         case .checkingResumeData: return "checkingResumeData"
         case .fetchingMetadata: return "fetchingMetadata"

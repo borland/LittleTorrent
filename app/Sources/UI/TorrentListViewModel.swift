@@ -24,25 +24,19 @@
 //    later pass can re-read it.
 //
 // Piece 3c adds the presentation-adjacent behavior that lives on the model:
-//  - `start(id)` = engine `resume()`.
-//  - `stop(id)` = `setAutoManage(false)` THEN `pause()` — the 2i-established
-//    pattern. A bare `pause()` on an auto-managed torrent reads `.queued`
-//    (paused && autoManaged) and libtorrent's auto-manager is entitled to
-//    un-pause it, so the user's stop intent is not observably honored. The
-//    ORDER is load-bearing (2i mutation M6). Do not "simplify" this.
+//  - `start(id)` = engine `resume()` — or, on a STOPPED row, a re-add from
+//    the library record with the saved resume blob (see `start(id:)`).
 //  - `startPolling()`/`stopPolling()` — a ~1 s main-actor timer calling
 //    `refreshStatuses()`, IDLE-GATED since the 2026-12-27 idle-CPU
 //    requirement: the timer runs only while `pollNeedsToRun` (any row
-//    active, queued, or not yet observed; an empty or all-hard-stopped
-//    library runs NO timer) and its refresh merges by EQUALITY (an unchanged
-//    pass emits no objectWillChange). See the Polling section's convergence
-//    audit. The timer is GUI-only sugar: tests call `refreshStatuses()`
-//    directly and assert on bounded polls, never on timer timing.
-//  - Row enablement (start/stop availability) is presentation and lives in
-//    RowPresentation.swift: Start/Pause derive from `TorrentState.isActive`;
-//    Stop derives from "not already hard-stopped" (`state != .paused`) — the
-//    Stop-on-paused bug fix (improvements.md, 2026-12-26): a bare pause
-//    reads `.queued` (isActive false), and Stop must still apply to it.
+//    active, queued, or not yet observed; an empty, all-paused, or
+//    all-STOPPED library runs NO timer) and its refresh merges by EQUALITY
+//    (an unchanged pass emits no objectWillChange). See the Polling
+//    section's convergence audit. The timer is GUI-only sugar: tests call
+//    `refreshStatuses()` directly and assert on bounded polls, never on
+//    timer timing.
+//  - Row enablement (start/stop/pause availability) is presentation and
+//    lives in RowPresentation.swift.
 //
 // Improvement 2 (multi-selection) adds:
 //  - `selection` — the published Set of selected torrent ids, set through
@@ -50,18 +44,50 @@
 //    PRUNED to surviving rows whenever rows leave the model (a removed
 //    torrent, or one vanished from the session at a refresh pass), so the
 //    selection never carries a stale id.
-//  - `pause(id:)` — the bare engine `pause()`, WITHOUT the stop
-//    setAutoManage(false) preamble: a soft, queue-respecting pause
-//    (contrast `stop(id:)`, the 2i-established hard stop). The soft/hard
-//    distinction is the 2i/3c finding applied deliberately: Stop exists
-//    BECAUSE a bare pause leaves the torrent auto-managed (it reads
-//    `.queued`) and libtorrent's queue manager is ENTITLED to un-pause
-//    it; Pause is the action that accepts that semantics.
 //  - Bulk `start(ids:)` / `stop(ids:)` / `pause(ids:)` /
 //    `remove(ids:deleteFiles:)` — fail-fast loops over the single-id
 //    methods (an empty id list is a successful no-op; on a failure the
 //    ids before it have already been applied and the ones after it are
 //    NOT processed — the error propagates to the caller).
+//
+// 🔴 PAUSE/STOP SEMANTICS (the 2026-12-27 user bug: "pause" re-queued and
+// "stop" paused — inverted from what the words mean). The fix moves the
+// soft/hard distinction to where the user reads it:
+//  - `pause(id:)` = `setAutoManage(false)` THEN `pause()` — the OLD stop
+//    sequence, now the Pause action: the torrent reads `.paused` and STAYS
+//    paused until the user acts. Source-level reason the promotion race is
+//    closed: libtorrent's auto-manager only ever considers torrents in its
+//    auto-managed lists, and `torrent::update_state_list` (torrent.cpp @
+//    the vendored commit) enters a torrent there ONLY when
+//    `is_auto_managed() && !has_error()`; `session_impl::auto_manage_torrents`
+//    (session_impl.cpp) then `set_paused(false)`s list members within the
+//    active limits. A paused, NON-auto-managed torrent is in no list — the
+//    queue manager never touches it, so the pause is observably final.
+//  - `stop(id:)` = APP-LEVEL Stopped: `saveResumeData()` (the engine
+//    persists the blob to the resume directory BEFORE the call returns —
+//    handleResumeDataSaved writes it, then completes the continuation)
+//    THEN `removeTorrent(id:, deleteFiles: false)` — the torrent leaves
+//    the ENGINE's view entirely; the app keeps the library record and the
+//    row shows `.stopped` (the new TorrentState case — libtorrent has no
+//    stopped state, so Stopped is the app's own fact: "we know about this
+//    partially-completed torrent, it is out of the engine's hands").
+//    FILES ARE NEVER DELETED by Stop; progress survives through the saved
+//    blob. Failure behavior: a failed blob save THROWS and nothing is
+//    removed (refuse — removing without the save would silently lose
+//    progress made since the last blob); a failed removal after a
+//    successful save also throws, with the blob safely on disk and the
+//    torrent still in the engine (retry-safe). Stop on an already-stopped
+//    row is an idempotent no-op.
+//  - `start(id:)` on a Stopped row re-adds from the record (source +
+//    resume blob, `paused: false`, then `resume()` enforcement — the
+//    bridge ORs a blob's paused flag on re-add and never clears it).
+//  - `remove(id:)` on a Stopped row skips the engine call (there is no
+//    engine membership to remove) and drops the record + blob; the
+//    deleteFiles case is an honest documented limitation (see the method).
+// Both `pause(id:)` and `stop(id:)`'s engine sequences are async-inside-
+// libtorrent; the ORDER inside each is load-bearing (2i mutation M6:
+// auto-manage OFF before pause, else the state reads `.queued`; blob save
+// before removal, else progress is lost). Do not "simplify" either.
 
 // Piece 5b adds the save-path provider and the filter/sort pipeline:
 //  - Save-path plumbing (resolution 3): the save location is an injected
@@ -107,6 +133,12 @@ enum TorrentListError: Error {
     /// `start`/`stop`/`pause` (single-id and bulk forms) addressed a torrent
     /// the session does not know.
     case unknownTorrent(TorrentID)
+    /// `start(id:)` on a STOPPED row could not RE-ADD it: both the
+    /// blob-carrying and the blob-less add attempts failed (the row stays
+    /// Stopped; nothing changed engine-side). Distinct from
+    /// `unknownTorrent` — the row and its record EXIST; the engine refused
+    /// the add.
+    case reAddFailed(TorrentID)
 }
 
 // MARK: - Row
@@ -343,21 +375,43 @@ final class TorrentListViewModel: ObservableObject {
 
     /// Removes a torrent from the session and, on success, drops its row.
     ///
+    /// STOPPED rows (2026-12-27 pause/stop fix) have NO engine membership —
+    /// the engine call is skipped there (it would throw `torrentNotFound`,
+    /// and the context menu legitimately offers Remove on a stopped row).
+    /// DOCUMENTED LIMITATION: `deleteFiles: true` on a Stopped row CANNOT
+    /// delete the files — enumerating them needs libtorrent's metadata,
+    /// which Stop deliberately released (the record carries no file list).
+    /// The files stay on disk, the limitation is reported on stderr, and
+    /// the honest recovery is Start (re-add) → Remove & Delete Files.
+    ///
     /// - Throws: if the removal fails — the row is KEPT in that case (the
     ///   error is surfaced to the caller; the list still reflects the
     ///   session).
     func remove(id: TorrentID, deleteFiles: Bool) async throws {
-        try await engine.removeTorrent(id: id, deleteFiles: deleteFiles)
+        let isStopped = rows.contains { $0.id == id && $0.state == .stopped }
+        if isStopped {
+            if deleteFiles {
+                TorrentLibraryStore.log(
+                    "remove(id:) on stopped torrent \(id) with "
+                    + "deleteFiles=true: the files CANNOT be deleted "
+                    + "(enumerating them needs the engine's metadata, "
+                    + "which Stop released) — they stay on disk; Start "
+                    + "then Remove & Delete Files to delete them")
+            }
+        } else {
+            try await engine.removeTorrent(id: id, deleteFiles: deleteFiles)
+        }
         rows.removeAll { $0.id == id }
         // A removed torrent cannot stay selected (improvement 2).
         selection.remove(id)
-        // Idle-CPU poll gate: an all-hard-stopped remainder switches the
-        // timer OFF here (convergence-audit path 2).
+        // Idle-CPU poll gate: an all-held (paused/stopped) remainder
+        // switches the timer OFF here (convergence-audit path 2).
         updatePollGate()
         // Library persistence: the record AND the engine's resume blob go
         // together — the list is the authority, so a removed torrent must
         // not come back on the next launch (TorrentLibraryStore.remove's
-        // doc). Same rule as the row: only after the engine confirmed.
+        // doc). Same rule as the row: only after the engine confirmed
+        // (or, for a stopped row, after the skip decision above).
         libraryStore?.remove(id: id)
     }
 
@@ -492,72 +546,230 @@ final class TorrentListViewModel: ObservableObject {
             rowsCount: rows.count, visibleCount: visibleRows.count)
     }
 
-    // MARK: Start / stop (piece 3c)
+    // MARK: Start / stop / pause (piece 3c; semantics fixed 2026-12-27)
 
-    /// Starts a torrent: the engine's `resume()`.
+    /// Starts a torrent.
+    ///
+    /// Two paths (2026-12-27 pause/stop fix):
+    ///  - the torrent is IN the engine: `resume()` — unchanged;
+    ///  - the row is STOPPED (no engine membership): RE-ADD from the
+    ///    library record — the persisted source + the engine's saved resume
+    ///    blob (`resumeData`), `paused: false`, then `resume()`
+    ///    enforcement (the bridge ORs a blob's paused flag on re-add and
+    ///    never clears it — a blob saved while the torrent was paused would
+    ///    otherwise override the user's start intent; the same enforcement
+    ///    `restoreLibrary` applies). The blob-less retry falls back exactly
+    ///    as restore does (a stale/corrupt blob must not cost the torrent).
+    ///    `.part` names survive the round-trip through the blob's
+    ///    `mapped_files` — the re-add's naming pass plans nothing (already
+    ///    correct; the idempotence the engine's add-time pass documents).
+    ///    The row's state returns to `nil` (unknown = poll ON) so the next
+    ///    refresh pass populates the live state from the engine; name and
+    ///    progress keep their last-observed values.
+    ///
+    /// - Throws: `TorrentListError.unknownTorrent` if the id addresses
+    ///   nothing — neither an engine torrent nor a stopped ROW with a
+    ///   persisted record (a stopped row whose record is missing cannot be
+    ///   re-added: there is no durable source to re-add FROM). Or whatever
+    ///   the engine's `resume()`/add throws.
+    func start(id: TorrentID) async throws {
+        if let torrent = await engine.torrent(id: id) {
+            try await torrent.resume()
+            // Library persistence: the user's start intent is mirrored the
+            // moment it lands, so an unclean exit before the next quit-path
+            // snapshot still restores the torrent as running.
+            updateLibraryRecord(id: id) { $0.paused = false }
+            return
+        }
+        // No engine handle: the stopped-row re-add path — or an unknown id.
+        guard rows.contains(where: { $0.id == id && $0.state == .stopped }),
+              let store = libraryStore,
+              let record = store.load().first(where: { $0.id == id }),
+              record.stopped
+        else {
+            throw TorrentListError.unknownTorrent(id)
+        }
+        guard let reAddedID = await reAddRecordToEngine(record, paused: false)
+        else {
+            // Both the blob-carrying and the blob-less add failed: the row
+            // stays Stopped (the honest state — nothing changed engine-
+            // side) and the record stays stopped. The failure propagates.
+            throw TorrentListError.reAddFailed(id)
+        }
+        // Enforce running (same reasoning as restoreLibrary: the re-add
+        // options say paused:false, but a paused-flagged blob is ORed in).
+        if let torrent = await engine.torrent(id: reAddedID) {
+            try? await torrent.resume()
+        }
+        // The row is live in the engine again: state returns to unknown
+        // (nil = poll ON; the next pass populates), name/progress keep
+        // their last-observed facts, rates/peers stay at the honest zeros
+        // Stop left them.
+        if let index = rows.firstIndex(where: { $0.id == id }) {
+            rows[index].state = nil
+            rows[index].downloadRate = 0
+            rows[index].uploadRate = 0
+            rows[index].peerCount = 0
+            rows[index].seedCount = 0
+        }
+        updatePollGate()
+        // Library persistence: the record leaves the stopped state the
+        // moment the re-add lands.
+        updateLibraryRecord(id: id) {
+            $0.stopped = false
+            $0.paused = false
+        }
+    }
+
+    /// Stops a torrent: app-level STOPPED (2026-12-27 pause/stop fix).
+    ///
+    /// Sequence (each order load-bearing — see the file header):
+    ///  1. `saveResumeData()` — the engine persists the blob to the resume
+    ///     directory BEFORE this call returns (the alert handler writes the
+    ///     file, then completes the continuation), so progress survives the
+    ///     removal that follows. A FAILED save THROWS and NOTHING is
+    ///     removed: refuse, do not remove — removing without the save would
+    ///     silently lose every piece downloaded since the last blob.
+    ///  2. `removeTorrent(id:, deleteFiles: false)` — the torrent leaves
+    ///     the engine's view; the FILES stay on disk under whatever names
+    ///     they have (`.part` included — the torrent was incomplete). A
+    ///     failed removal also throws, with the blob safely persisted and
+    ///     the torrent still in the engine: retry-safe.
+    ///  3. The row shows `.stopped` with honest-zero rates/peers (no
+    ///     engine presence — nothing to report; name/progress/savePath keep
+    ///     their last-observed facts, which remain true of the data on
+    ///     disk). The record is mirrored `stopped=true, paused=true`
+    ///     (`autoManaged` is meaningless without engine presence and is
+    ///     kept as-is, not invented).
+    ///
+    /// Stop on an already-stopped row is an idempotent NO-OP (the UI
+    /// disables it there; the programmatic path — AE — answers success).
     ///
     /// - Throws: `TorrentListError.unknownTorrent` if the session does not
-    ///   know the id, or whatever the engine's `resume()` throws.
-    func start(id: TorrentID) async throws {
+    ///   know the id (and the row is not stopped), or whatever the engine
+    ///   throws from the save/remove.
+    func stop(id: TorrentID) async throws {
+        // Idempotent no-op on an already-stopped row (no engine calls, no
+        // record write — nothing changed).
+        if let row = rows.first(where: { $0.id == id }), row.state == .stopped {
+            return
+        }
         guard let torrent = await engine.torrent(id: id) else {
             throw TorrentListError.unknownTorrent(id)
         }
-        try await torrent.resume()
-        // Library persistence: the user's start intent is mirrored the
-        // moment it lands, so an unclean exit before the next quit-path
-        // snapshot still restores the torrent as running.
-        updateLibraryRecord(id: id) { $0.paused = false }
+        // Capture the row's facts BEFORE the awaits: a refresh pass can
+        // observe the engine's post-removal absence while this function is
+        // still suspended (the row is not yet `.stopped`, so the stopped
+        // guards in refreshStatuses phase 2 do not cover it), and the pass's
+        // membership rule would then drop the row — losing it from the UI
+        // while the record stays. If that happened, step 3 re-appends the
+        // row from this capture (self-healing; the record write is
+        // unaffected — records are independent of rows).
+        let priorRow = rows.first(where: { $0.id == id })
+        // 1. Blob save FIRST (the ordering that keeps progress). The
+        //    returned blob is the engine's own auto-persisted file's
+        //    content — deliberately unused here; the disk write is the
+        //    point.
+        _ = try await torrent.saveResumeData()
+        // 2. Remove from the engine, files stay.
+        try await engine.removeTorrent(id: id, deleteFiles: false)
+        // 3. Row + record (synchronous — no await between the removal's
+        //    success and these writes, so the main actor keeps them atomic
+        //    against every other mutation).
+        if let index = rows.firstIndex(where: { $0.id == id }) {
+            rows[index].state = .stopped
+            rows[index].downloadRate = 0
+            rows[index].uploadRate = 0
+            rows[index].peerCount = 0
+            rows[index].seedCount = 0
+        } else if let prior = priorRow {
+            // Dropped mid-pass by a refresh that saw the removal but not
+            // yet this write: re-append from the capture, in the stopped
+            // state with honest-zero rates (the fresh-row defaults; the
+            // capture's name/progress/savePath remain true). The save-path
+            // fallback keeps appendRow's "no row without a save path"
+            // contract for the (test-constructed, path-less) nil case.
+            appendRow(id: id, savePath: prior.savePath ?? savePathProvider())
+            if let index = rows.firstIndex(where: { $0.id == id }) {
+                rows[index] = TorrentRow(
+                    id: prior.id, name: prior.name, progress: prior.progress,
+                    state: .stopped, savePath: prior.savePath)
+            }
+        }
+        updatePollGate()
+        updateLibraryRecord(id: id) {
+            $0.stopped = true
+            $0.paused = true
+        }
     }
 
-    /// Stops a torrent: `setAutoManage(false)` THEN `pause()` — in that
-    /// order, the 2i-established pattern.
+    /// Pauses a torrent: `setAutoManage(false)` THEN `pause()` — in that
+    /// order (2026-12-27 pause/stop fix; the old stop sequence, now Pause).
     ///
     /// Why not a bare `pause()`: `pause()` sets the paused flag but leaves
     /// `auto_managed` alone, so on a freshly added (auto-managed) torrent the
     /// state still reads `.queued` (paused && autoManaged), and libtorrent's
-    /// queue manager is entitled to un-pause auto-managed torrents — the
-    /// user's stop intent would not be observably honored. Clearing
-    /// auto-manage first (which also removes the torrent from the queue
-    /// manager's lists) makes the subsequent pause stick and read `.paused`.
-    /// 2i's mutation M6 proved the ordering load-bearing. Do NOT "simplify"
-    /// this to a bare `pause()`.
+    /// auto-manager is ENTITLED to un-pause it (session_impl's
+    /// auto_manage_torrents resumes its list's paused members within the
+    /// active limits) — the user's pause intent would not be observably
+    /// honored. Clearing auto-manage first removes the torrent from the
+    /// queue manager's lists (torrent.cpp update_state_list: only
+    /// auto-managed torrents enter them), so the subsequent pause sticks,
+    /// reads `.paused`, and STAYS until the user acts. 2i's mutation M6
+    /// proved the ordering load-bearing. Do NOT "simplify" this to a bare
+    /// `pause()`.
     ///
     /// - Throws: `TorrentListError.unknownTorrent` if the session does not
-    ///   know the id, or whatever the engine throws.
-    func stop(id: TorrentID) async throws {
+    ///   know the id (a STOPPED row has no engine membership — pausing it
+    ///   is meaningless and the UI disables it there), or whatever the
+    ///   engine throws.
+    func pause(id: TorrentID) async throws {
         guard let torrent = await engine.torrent(id: id) else {
             throw TorrentListError.unknownTorrent(id)
         }
         try await torrent.setAutoManage(false)
         try await torrent.pause()
-        // Library persistence: the hard-stop intent (paused AND out of the
-        // queue manager's hands) is mirrored immediately — see start(id:).
+        // Library persistence: the pause intent (paused AND out of the
+        // queue manager's hands — it stays paused until the user acts) is
+        // mirrored immediately, exactly as the old stop was.
         updateLibraryRecord(id: id) {
             $0.paused = true
             $0.autoManaged = false
         }
     }
 
-    /// Pauses a torrent: the BARE engine `pause()`, with NO
-    /// `setAutoManage(false)` preamble (contrast `stop(id:)`).
-    ///
-    /// The soft/hard distinction is the 2i/3c finding applied deliberately:
-    /// a bare pause leaves the torrent auto-managed, so it reads `.queued`
-    /// and libtorrent's queue manager is entitled to un-pause it. That is
-    /// exactly what Pause means here — a temporary, queue-respecting pause —
-    /// while Stop is the hard "keep it down" action. Do NOT merge the two.
-    ///
-    /// - Throws: `TorrentListError.unknownTorrent` if the session does not
-    ///   know the id, or whatever the engine throws.
-    func pause(id: TorrentID) async throws {
-        guard let torrent = await engine.torrent(id: id) else {
-            throw TorrentListError.unknownTorrent(id)
+    /// Re-adds a persisted record to the engine (the shared add + blob-less
+    /// retry of `restoreLibrary` and `start(id:)`'s stopped path). Returns
+    /// the engine-owned id, or nil when BOTH attempts failed. The record's
+    /// source and the store's resume blob are the inputs; `paused` is the
+    /// caller's intent (restore passes the record's flag, the start path
+    /// passes false).
+    private func reAddRecordToEngine(
+        _ record: TorrentLibraryRecord, paused: Bool
+    ) async -> TorrentID? {
+        let blob = libraryStore?.readResumeBlob(id: record.id)
+        let options = TorrentAddOptions(
+            savePath: record.savePath, paused: paused, resumeData: blob)
+        var addedID: TorrentID?
+        switch record.source {
+        case .torrentFile(let data):
+            addedID = try? await engine.addTorrent(data: data, options: options)
+            if addedID == nil {
+                // Retry without the blob: the metadata itself is the
+                // reliable identity source.
+                var plain = options
+                plain.resumeData = nil
+                addedID = try? await engine.addTorrent(data: data, options: plain)
+            }
+        case .magnet(let link):
+            addedID = try? await engine.addMagnet(link: link, options: options)
+            if addedID == nil {
+                var plain = options
+                plain.resumeData = nil
+                addedID = try? await engine.addMagnet(link: link, options: plain)
+            }
         }
-        try await torrent.pause()
-        // Library persistence: the soft pause is mirrored; autoManaged is
-        // deliberately NOT touched (a bare pause leaves the torrent
-        // auto-managed — the 2i/3c soft/hard distinction).
-        updateLibraryRecord(id: id) { $0.paused = true }
+        return addedID
     }
 
     // MARK: Library persistence (quit/restart requirement)
@@ -596,43 +808,52 @@ final class TorrentListViewModel: ObservableObject {
     ///    dropped record would lose the torrent permanently; the stderr
     ///    line names it);
     ///  - after a successful add: the row is appended; `autoManaged == false`
-    ///    (a hard Stop) is re-applied via setAutoManage(false); and
+    ///    (a Pause — the torrent is out of the queue manager's hands and
+    ///    stays paused until the user acts) is re-applied via
+    ///    setAutoManage(false); and
     ///    `paused == false` is ENFORCED via resume() — the bridge ORs the
     ///    paused flag from the resume blob on re-add and never clears it,
     ///    so a blob claiming "paused" would otherwise override a record
     ///    that says "running" (the crash-inconsistency case).
     ///
-    /// - Returns: the number of records re-added.
+    /// STOPPED records (2026-12-27 pause/stop fix) are the deliberate
+    /// exception: they are NOT re-added to the engine at all — a Stopped
+    /// torrent's defining fact is that it is out of the engine's view, and
+    /// a restart must not quietly re-queue it. The row is restored directly
+    /// in the `.stopped` state (name from the record; progress degrades to
+    /// the 0.0 honest default — the record does not persist progress, and
+    /// the true value lives in the resume blob, which the row reads through
+    /// the engine only once Started again). Started rows come back with the
+    /// count below; stopped rows count as restored too (they ARE restored —
+    /// to the library view, just not to the engine).
+    ///
+    /// - Returns: the number of records restored (re-added to the engine,
+    ///   or restored as stopped rows).
     @discardableResult
     func restoreLibrary() async -> Int {
         guard let store = libraryStore else { return 0 }
         var restored = 0
         for record in store.load() {
-            let blob = store.readResumeBlob(id: record.id)
-            let options = TorrentAddOptions(
-                savePath: record.savePath,
-                paused: record.paused,
-                resumeData: blob)
-            var addedID: TorrentID?
-            switch record.source {
-            case .torrentFile(let data):
-                addedID = try? await engine.addTorrent(data: data, options: options)
-                if addedID == nil {
-                    // Retry without the blob: the metadata itself is the
-                    // reliable identity source.
-                    var plain = options
-                    plain.resumeData = nil
-                    addedID = try? await engine.addTorrent(data: data, options: plain)
+            if record.stopped {
+                // Stopped: the row is restored WITHOUT an engine add (the
+                // restart-stays-stopped semantics). State is set on the
+                // appended row directly — no engine lookup, no awaits
+                // between append and the state write beyond appendRow
+                // itself (synchronous).
+                appendRow(id: record.id, savePath: record.savePath)
+                if let index = rows.firstIndex(where: { $0.id == record.id }) {
+                    rows[index].state = .stopped
+                    rows[index].name = record.name
                 }
-            case .magnet(let link):
-                addedID = try? await engine.addMagnet(link: link, options: options)
-                if addedID == nil {
-                    var plain = options
-                    plain.resumeData = nil
-                    addedID = try? await engine.addMagnet(link: link, options: plain)
-                }
+                // appendRow armed the gate for the fresh (nil-state) row;
+                // re-evaluate now that the state is the static .stopped —
+                // an all-stopped restore must leave the timer OFF.
+                updatePollGate()
+                restored += 1
+                continue
             }
-            guard let id = addedID else {
+            guard let id = await reAddRecordToEngine(record, paused: record.paused)
+            else {
                 TorrentLibraryStore.log(
                     "record \(record.id) could not be restored (both with and "
                     + "without resume data) — kept in the library, skipped this launch")
@@ -669,6 +890,14 @@ final class TorrentListViewModel: ObservableObject {
     ///    autoManaged; a torrent whose status throws (removed mid-snapshot,
     ///    or a transient failure) keeps its previous fields — the record is
     ///    never dropped for a status hiccup;
+    ///  - STOPPED records (2026-12-27 pause/stop fix) fall out of the
+    ///    status refresh the same way: a stopped torrent has NO engine
+    ///    presence, so the `engine.torrent(id:)` lookup misses and the
+    ///    `guard ... else { continue }` keeps the record EXACTLY as Stop
+    ///    wrote it (`stopped=true, paused=true`) — the quit path never
+    ///    un-stops or re-queues a stopped record, and the blob-save loop
+    ///    skips it the same way (its blob is already on disk from the Stop
+    ///    itself);
     ///  - `saveResumeData()` is requested for EVERY torrent CONCURRENTLY,
     ///    under a bounded overall budget (default 5 s): the engine's own
     ///    per-request timeout fails a missing alert, and the bound keeps a
@@ -744,26 +973,28 @@ final class TorrentListViewModel: ObservableObject {
     /// case lands where it does:
     ///  - EMPTY library -> OFF. Nothing to observe; the first add re-arms
     ///    (see the convergence audit on `updatePollGate`).
-    ///  - Every row DEFINITIVELY idle (`.paused` — the hard-stop shape:
-    ///    paused AND not auto-managed, which libtorrent's queue manager
-    ///    never starts) -> OFF. This is the idle win.
+    ///  - Every row DEFINITIVELY idle (`.paused` — paused AND not
+    ///    auto-managed, which libtorrent's queue manager never starts — or
+    ///    `.stopped`, the app-level state with NO engine presence at all:
+    ///    a stopped torrent's row is static until the user Starts it) ->
+    ///    OFF. This is the idle win.
     ///  - ANY other row -> ON:
     ///    - `.downloading`/`.seeding`/transitional states: the house
     ///      `TorrentState.isActive` set — the requirement's "active
     ///      torrent" (seeding INCLUDED: its rates change, the user's
     ///      wording).
     ///    - `.queued`: queue-ELIGIBLE — libtorrent may promote it with no
-    ///      user action (a finishing download frees a slot), and a soft
-    ///      `pause(id:)` reads `.queued` by design. A gate that ignored
-    ///      queued rows could never observe its own promotion — OFF here
-    ///      would starve the UI (see the convergence audit).
+    ///      user action (a finishing download frees a slot). A gate that
+    ///      ignored queued rows could never observe its own promotion —
+    ///      OFF here would starve the UI (see the convergence audit).
     ///    - `nil` state: UNKNOWN (a fresh row whose first refresh pass has
     ///      not landed) — unknown is never idle; ON until observed.
     /// 🔴 GLOBAL-STATE discipline: reads `rows` (the FULL library), never
     /// `visibleRows` — a filter hiding every active torrent must not stop
     /// the poll (the footer's seam rule, LibraryTotals.swift).
     var pollNeedsToRun: Bool {
-        !rows.isEmpty && rows.contains { $0.state != .paused }
+        !rows.isEmpty
+            && rows.contains { $0.state != .paused && $0.state != .stopped }
     }
 
     /// Starts the GUI refresh machinery (piece 3c's contract, re-shaped by
@@ -781,8 +1012,9 @@ final class TorrentListViewModel: ObservableObject {
     ///     timer arms; the engine's add alert ALSO wakes a refresh sooner
     ///     (the attach() handler).
     ///  2. remove: the row is dropped here; the gate re-evaluates (an
-    ///     all-hard-stopped remainder switches the poll OFF — correct: the
-    ///     removed torrent is gone from every observer).
+    ///     all-held remainder — every remaining row paused or stopped —
+    ///     switches the poll OFF — correct: the removed torrent is gone
+    ///     from every observer).
     ///  3. start/stop/pause (single + bulk): the ENGINE-side wake carries
     ///     convergence — every one of these routes through a LibTorrent
     ///     mutation that re-arms the engine's gated alert loop
@@ -823,9 +1055,9 @@ final class TorrentListViewModel: ObservableObject {
     /// of `refreshStatuses`, `appendRow`, `remove`, `startPolling` — and
     /// from the timer's own fire path via the refresh it triggers. The
     /// timer's closure re-enters `refreshStatuses`, whose gate call may
-    /// invalidate the firing timer (all-hard-stopped library observed):
-    /// self-invalidation inside a Timer closure is legal and is exactly the
-    /// intended OFF transition.
+    /// invalidate the firing timer (all-held library observed — every row
+    /// paused or stopped): self-invalidation inside a Timer closure is
+    /// legal and is exactly the intended OFF transition.
     private func updatePollGate() {
         if pollNeedsToRun {
             guard pollTimer == nil else { return }
@@ -877,6 +1109,27 @@ final class TorrentListViewModel: ObservableObject {
     ///     merge, so no add or remove can interleave with the merge itself.
     /// Pinned deterministically by the three race tests in
     /// TorrentListViewModelTests ("Refresh/add race" section).
+    ///
+    /// 🔴 STOPPED guards (2026-12-27 pause/stop fix): a `.stopped` row is
+    /// ABSENT from the engine BY DEFINITION (stop = saveResumeData +
+    /// removeTorrent), so the generic membership rule — "not in the
+    /// snapshot -> drop the pass-start row" — would delete every stopped
+    /// row on the next pass, and a stale phase-1 status (fetched before
+    /// the user's stop landed) would overwrite the row's `.stopped` state
+    /// with the torrent's last live state. Both hazards are closed
+    /// SYNCHRONOUSLY in phase 2 (no await added, no new `rows =` write
+    /// site — the invariant's three parts are untouched):
+    ///  (a) the status-update loop skips a merged row whose CURRENT state
+    ///      is `.stopped` (stopped during phase 1 — its phase-1 status is
+    ///      stale by definition);
+    ///  (b) the drop loop skips a pass-start row that was ALREADY
+    ///      `.stopped` (stopped before the pass — its absence from the
+    ///      snapshot is the expected state, not evidence of removal);
+    ///  (c) the drop loop also skips a pass-start row that BECAME
+    ///      `.stopped` during phase 1 (the pass-start capture shows the
+    ///      pre-stop state; the merged row shows the truth).
+    /// All three are pinned by the stopped-row refresh tests in
+    /// TorrentListViewModelTests.
     func refreshStatuses() async {
         // Phase 0: the pass-start membership frame, captured BEFORE the
         // snapshot await (invariant 1 — a row appended after this point is
@@ -928,11 +1181,25 @@ final class TorrentListViewModel: ObservableObject {
         var merged = rows
         for entry in refreshed {
             if let index = merged.firstIndex(where: { $0.id == entry.id }) {
-                merged[index] = entry.row
+                // Stopped guard (a): the entry's status was fetched in
+                // phase 1; if the row is `.stopped` NOW (the user stopped
+                // mid-pass), that status predates the stop and must not
+                // overwrite the app-level fact. Synchronous read of `rows`
+                // via `merged` — invariant 3 intact.
+                if merged[index].state != .stopped {
+                    merged[index] = entry.row
+                }
             }
             // Not present: removed mid-pass — deliberately NOT re-inserted.
         }
         for row in startingRows where !sessionTorrents.keys.contains(row.id) {
+            // Stopped guard (b): the row was ALREADY stopped at pass start
+            // — engine absence is its defining state, never a drop reason.
+            if row.state == .stopped { continue }
+            // Stopped guard (c): the row BECAME stopped during phase 1 —
+            // the pass-start capture is pre-stop; the merged row is truth.
+            if let index = merged.firstIndex(where: { $0.id == row.id }),
+               merged[index].state == .stopped { continue }
             merged.removeAll { $0.id == row.id }
         }
         // IDLE-CPU equality gate (2026-12-27 requirement: "Only update the

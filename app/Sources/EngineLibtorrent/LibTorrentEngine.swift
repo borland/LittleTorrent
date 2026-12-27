@@ -171,7 +171,7 @@ final class ResumeRequestRegistry: @unchecked Sendable {
     /// request is pending — its completing alert can ONLY be drained by the
     /// loop, so disarming mid-flight would fail the request via the timeout
     /// instead of delivering the blob (the quit path's persistTorrentStates
-    /// requests blobs for torrents that may all be hard-stopped, i.e. the
+    /// requests blobs for torrents that may all be held/paused, i.e. the
     /// attention set may be empty exactly when this matters).
     var hasPending: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -280,7 +280,8 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     // loop, so every uncertain path inserts):
     //  - an add seeds the set from ONE status probe (skipped only for a
     //    torrent that is DEFINITIVELY idle: paused AND not auto-managed —
-    //    the hard-stop shape libtorrent's queue manager never touches);
+    //    the held shape (out of the queue manager's hands) libtorrent's
+    //    queue manager never touches);
     //  - every state-affecting mutation (LibTorrentTorrent's pause/resume/
     //    setAutoManage/queue-position/file-selection hooks, via
     //    `noteTorrentMutation`) inserts its torrent — with a bounded stale
@@ -289,10 +290,13 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     //  - drained alerts maintain it: a stateChanged/torrentFinished alert
     //    inserts (state_t carries no paused — such an alert IS active work);
     //    a torrentPaused alert re-probes and removes ONLY on a definitive
-    //    idle observation (a soft pause reads .queued — auto-managed,
-    //    queue-manager-eligible — and MUST stay: the queue manager may start
-    //    it with no user action, and that promotion arrives as an alert this
-    //    loop must drain).
+    //    idle observation (a bare pause() on an auto-managed torrent reads
+    //    .queued — queue-manager-eligible — and MUST stay: the queue manager
+    //    may start it with no user action, and that promotion arrives as an
+    //    alert this loop must drain). NOTE (2026-12-27 pause/stop fix): the
+    //    app's Pause action no longer takes this path — it clears
+    //    auto-manage first, so its pause reads .paused and drops here; the
+    //    engine's own bare pause() semantics are unchanged.
     // Removal from the set happens ONLY on a positive definitely-idle
     // observation or removal of the torrent — never on a guess. The set
     // emptying (with no pending resume request) is what cancels the timer;
@@ -316,7 +320,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// re-probes these ids (one status query per id per tick, bounded):
     ///  - a DEFINITE idle read (paused && !autoManaged) -> drop from the
     ///    attention set (this is what disarms the loop for a library
-    ///    restored hard-stopped at launch: restoreLibrary's
+    ///    restored held (paused) at launch: restoreLibrary's
     ///    setAutoManage(false) posts no torrent_paused_alert, so the alert
     ///    path alone would never drop it);
     ///  - a DEFINITE active read (not paused) -> keep watching (alerts
@@ -719,7 +723,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// (drainAlerts) and mutations (`noteTorrentMutation`).
     private func noteAddedTorrent(_ id: TorrentID) {
         if let status = session?.status(forTorrent: id),
-           // Definitively idle = paused AND not auto-managed (the hard-stop
+           // Definitively idle = paused AND not auto-managed (the held
            // shape): libtorrent's queue manager never starts such a torrent,
            // so nothing can change without an engine mutation (which wakes).
            // EVERYTHING else — active, or paused-but-auto-managed (reads
@@ -748,7 +752,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             // libtorrent, so this insert may rest on a pre-mutation read —
             // the drains re-probe until the state is definite (see
             // `staleProbes`). This is what disarms the loop after a
-            // hard-stop flow that posts no torrent_paused_alert (e.g.
+            // held (pause) flow that posts no torrent_paused_alert (e.g.
             // restoreLibrary's setAutoManage(false) on a paused add).
             staleProbes[id] = Self.staleProbeBudget
         }
@@ -772,7 +776,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 continue
             }
             if status.paused && !status.autoManaged {
-                // Definitively idle — the hard-stop shape.
+                // Definitively idle — the held shape.
                 needsAttention.remove(id)
                 resolved.append(id)
             } else if !status.paused {
@@ -871,12 +875,15 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             //    with no user action: the promotion chain stays observable).
             //  - torrentPaused: the one alert that can mean "definitively
             //    idle" — but only on a POSITIVE probe (paused && not
-            //    auto-managed). A soft pause reads .queued (auto-managed,
-            //    queue-eligible) and MUST stay watched: the queue manager may
-            //    promote it later with no user action, and that promotion's
-            //    state_changed alert can only be drained by this loop. The
-            //    probe costs one status query per pause transition — never
-            //    per tick.
+            //    auto-managed). A bare pause() on an auto-managed torrent
+            //    reads .queued (queue-eligible) and MUST stay watched: the
+            //    queue manager may promote it later with no user action,
+            //    and that promotion's state_changed alert can only be
+            //    drained by this loop. (The app's Pause action clears
+            //    auto-manage first — 2026-12-27 pause/stop fix — so it
+            //    always probes positive; the engine's bare pause()
+            //    semantics are unchanged.) The probe costs one status
+            //    query per pause transition — never per tick.
             if let id, torrents[id] != nil {
                 switch alert.kind {
                 case .stateChanged, .torrentFinished:

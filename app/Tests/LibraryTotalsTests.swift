@@ -51,8 +51,9 @@ final class LibraryTotalsTests: XCTestCase {
 
     func testActivePredicateCoversEveryState() {
         // One row per state: exactly the seven `isActive` states count —
-        // paused, queued and nil do NOT. The table is guarded against
-        // silent shrinkage (same discipline as the other state tables).
+        // paused, queued, stopped and nil do NOT. The table is guarded
+        // against silent shrinkage (same discipline as the other state
+        // tables).
         let activeStates: [TorrentState] = [
             .checking, .checkingResumeData, .fetchingMetadata,
             .downloading, .seeding, .allocating, .moving,
@@ -67,9 +68,11 @@ final class LibraryTotalsTests: XCTestCase {
         let heldTotals = LibraryAggregates.totals(for: [
             TorrentRow(id: "p", name: "", progress: 0.0, state: .paused),
             TorrentRow(id: "q", name: "", progress: 0.0, state: .queued),
+            TorrentRow(id: "s", name: "", progress: 0.0, state: .stopped),
         ])
         XCTAssertEqual(heldTotals.activeCount, 0,
-                       "paused and queued must not count as active")
+                       "paused, queued and stopped (2026-12-27 pause/stop "
+                       + "fix) must not count as active")
         let nilTotals = LibraryAggregates.totals(for: [
             TorrentRow(id: "n", name: "", progress: 0.0, state: nil),
         ])

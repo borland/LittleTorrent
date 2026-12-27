@@ -11,11 +11,14 @@ import Foundation
 // exercised the speed-limit / queue-position bridge surface, which the app
 // layer never calls (no UI/Scripting usage) — its pause/resume real-engine
 // leg stays proven by `scriptingeA` (AE stop/start) and `library`
-// (hard stop + restore). One `limits` sub-fact is NOT re-pinned: bare
-// pause() leaving auto_managed set (what `pause(id:)`'s soft-pause
-// semantics rely on) — the app's call pattern is unit-pinned
-// (testPauseCallsBarePauseWithoutSetAutoManage), and asserting libtorrent
-// queuing internals runs against the trim's spirit.
+// (pause + stop + restore; restructured by the 2026-12-27 pause/stop fix).
+// One `limits` sub-fact is NOT re-pinned: bare pause() leaving auto_managed
+// set — the engine-level fact is unchanged, but the APP's pause no longer
+// relies on it (the 2026-12-27 fix made pause clear auto-manage first, so
+// the state reads .paused; the call sequence is unit-pinned by
+// testPauseAppliesSetAutoManageFalseThenPause and real-engine-proven by
+// `library`'s pause-canary), and asserting libtorrent queuing internals
+// runs against the trim's spirit.
 // `deletefilesScenario` (SelfTestStorage.swift, deleted with the trim)
 // was retired too: its delete-true-removes leg is `scriptingeA`'s
 // delete-files check, and its delete-false-keeps leg is folded into

@@ -36,12 +36,14 @@ struct LibraryTotals: Equatable {
     /// Number of rows whose state is ACTIVE — the established predicate
     /// `TorrentState.isActive` (Engine/TorrentStatus.swift): checking,
     /// checkingResumeData, fetchingMetadata, downloading, seeding,
-    /// allocating, moving count; paused and queued do NOT; a nil state
-    /// (no refresh has observed one yet — 3b) does NOT (no fact, no
-    /// count — the same "unknown is not a guess" discipline as the status
-    /// filter's F4 rule). This is the SAME notion the toolbar's "Active"
-    /// status filter rides on (`TorrentStatusFilter.active`), so the
-    /// footer's number and the filter's meaning cannot drift.
+    /// allocating, moving count; paused, queued, and stopped (added by
+    /// the 2026-12-27 pause/stop fix — a stopped torrent has no engine
+    /// presence and does no work) do NOT; a nil state (no refresh has
+    /// observed one yet — 3b) does NOT (no fact, no count — the same
+    /// "unknown is not a guess" discipline as the status filter's F4
+    /// rule). This is the SAME notion the toolbar's "Active" status
+    /// filter rides on (`TorrentStatusFilter.active`), so the footer's
+    /// number and the filter's meaning cannot drift.
     var activeCount: Int
 
     /// The footer's download-speed readout ("↓ 1.5 MB/s") — the house

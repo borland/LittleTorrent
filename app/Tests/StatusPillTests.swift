@@ -3,14 +3,14 @@ import XCTest
 @testable import LittleTorrent
 
 // Minor Aesthetics (improvements.md 2026-12-27): the status-pill mapping
-// (StatusPill.swift) pinned non-vacuously — every one of the nine
-// `TorrentState` cases gets a (symbol, tint) assertion from a guarded
-// table (a silently shrunken table would pass vacuously — the count guard
-// is the same discipline as RowPresentationTests' stateLabel table), the
-// user's three NAMED mappings are pinned verbatim, and the row wiring is
-// probed at a non-trivial state (nil state -> NO pill; an observed state ->
-// the table's value — a mapping-blind or wiring-blind row extension fails
-// here).
+// (StatusPill.swift) pinned non-vacuously — every one of the ten
+// `TorrentState` cases (the 2026-12-27 pause/stop fix added .stopped) gets
+// a (symbol, tint) assertion from a guarded table (a silently shrunken
+// table would pass vacuously — the count guard is the same discipline as
+// RowPresentationTests' stateLabel table), the user's three NAMED mappings
+// are pinned verbatim, and the row wiring is probed at a non-trivial state
+// (nil state -> NO pill; an observed state -> the table's value — a
+// mapping-blind or wiring-blind row extension fails here).
 //
 // The symbol names are additionally PROBED at runtime against AppKit
 // (NSImage(systemSymbolName:) non-nil): a missing SF Symbol renders as an
@@ -18,16 +18,21 @@ import XCTest
 
 final class StatusPillTests: XCTestCase {
 
-    // MARK: The mapping table — all nine states
+    // MARK: The mapping table — all ten states
 
-    func testStatusPillMappingAllNineStates() {
+    func testStatusPillMappingAllTenStates() {
         let cases: [(TorrentState, String, PillTint)] = [
             // The user's three named mappings (improvements.md verbatim):
             (.downloading, "arrow.down.circle.fill", .accent),
             (.seeding, "arrow.up.circle.fill", .green),
             (.paused, "pause.circle.fill", .secondary),
-            // The remaining six — the documented choices (StatusPill.swift's
-            // file header carries the per-state rationale):
+            // The remaining seven — the documented choices (StatusPill.swift's
+            // file header carries the per-state rationale). .stopped joined
+            // with the state itself (2026-12-27 pause/stop fix): the stop
+            // glyph is the only honest name for "out of the engine's view"
+            // (deliberately NOT pause.circle — that glyph means "held IN
+            // the engine" now).
+            (.stopped, "stop.circle.fill", .secondary),
             (.queued, "clock.fill", .secondary),
             (.checking, "arrow.triangle.2.circlepath", .secondary),
             (.checkingResumeData, "arrow.triangle.2.circlepath", .secondary),
@@ -35,10 +40,10 @@ final class StatusPillTests: XCTestCase {
             (.allocating, "internaldrive.fill", .secondary),
             (.moving, "arrow.right.arrow.left", .secondary),
         ]
-        // Guards the table itself: TorrentState has exactly nine cases
-        // (frozen Engine enum); a shrunken case list would pass the loop
-        // vacuously.
-        XCTAssertEqual(cases.count, 9)
+        // Guards the table itself: TorrentState has exactly ten cases
+        // (the Engine enum grew .stopped with the 2026-12-27 pause/stop
+        // fix); a shrunken case list would pass the loop vacuously.
+        XCTAssertEqual(cases.count, 10)
         for (state, symbol, tint) in cases {
             let pill = StatusPill.forState(state)
             XCTAssertEqual(pill.systemImage, symbol,
@@ -68,10 +73,11 @@ final class StatusPillTests: XCTestCase {
         // renders an empty box (the probe that selected these names ran
         // the same check before pinning them; this keeps it pinned).
         let states: [TorrentState] = [
-            .paused, .checking, .checkingResumeData, .fetchingMetadata,
-            .queued, .downloading, .seeding, .allocating, .moving,
+            .paused, .stopped, .checking, .checkingResumeData,
+            .fetchingMetadata, .queued, .downloading, .seeding,
+            .allocating, .moving,
         ]
-        XCTAssertEqual(states.count, 9)
+        XCTAssertEqual(states.count, 10)
         for state in states {
             let pill = StatusPill.forState(state)
             XCTAssertNotNil(
@@ -106,5 +112,12 @@ final class StatusPillTests: XCTestCase {
         XCTAssertEqual(downloading.statusPill,
                        StatusPill(systemImage: "arrow.down.circle.fill",
                                   tint: .accent))
+        // The 2026-12-27 addition: the stopped row's pill is the stop glyph
+        // (deliberately NOT the pause glyph — see the file header).
+        let stopped = TorrentRow(id: "abc", name: "test1",
+                                 progress: 0.5, state: .stopped)
+        XCTAssertEqual(stopped.statusPill,
+                       StatusPill(systemImage: "stop.circle.fill",
+                                  tint: .secondary))
     }
 }

@@ -61,11 +61,13 @@ final class RowPresentationTests: XCTestCase {
         XCTAssertTrue(RowPresentation.fetchingMetadataName.hasSuffix("…"))
     }
 
-    // MARK: stateLabel — 1:1 over all nine states
+    // MARK: stateLabel — 1:1 over all ten states (the 2026-12-27
+    // pause/stop fix added .stopped)
 
-    func testStateLabelAllNineStates() {
+    func testStateLabelAllTenStates() {
         let cases: [(TorrentState, String)] = [
             (.paused, "Paused"),
+            (.stopped, "Stopped"),
             (.checking, "Checking"),
             (.checkingResumeData, "Checking resume data"),
             (.fetchingMetadata, "Fetching metadata"),
@@ -77,7 +79,7 @@ final class RowPresentationTests: XCTestCase {
         ]
         // Guards the table itself: a silently shrunken case list would
         // vacuously pass the loop below.
-        XCTAssertEqual(cases.count, 9)
+        XCTAssertEqual(cases.count, 10)
         for (state, want) in cases {
             XCTAssertEqual(RowPresentation.stateLabel(state), want,
                            "stateLabel mismatch for \(state)")
@@ -87,12 +89,18 @@ final class RowPresentationTests: XCTestCase {
     // MARK: TorrentState.isActive — the enablement input
 
     func testIsActiveMapping() {
-        // The frozen protocol's mapping (TorrentStatus.swift): paused and
-        // queued are NOT active; everything else is. Decision 7's
-        // "freshly added torrent shows Start available" rests on .queued
-        // being inactive here.
+        // The mapping (TorrentStatus.swift, extended by the 2026-12-27
+        // pause/stop fix): paused, queued, and STOPPED are NOT active;
+        // everything else is. Decision 7's "freshly added torrent shows
+        // Start available" rests on .queued being inactive here; the
+        // stopped-row Start (the re-add path) rests on .stopped being
+        // inactive too.
         XCTAssertFalse(TorrentState.paused.isActive)
         XCTAssertFalse(TorrentState.queued.isActive)
+        XCTAssertFalse(TorrentState.stopped.isActive,
+                       ".stopped is NOT active (2026-12-27 pause/stop fix) — "
+                       + "the Start-enablement re-add path and the Active "
+                       + "filter/footer both ride this")
         let activeStates: [TorrentState] = [
             .checking, .checkingResumeData, .fetchingMetadata,
             .downloading, .seeding, .allocating, .moving,
@@ -120,34 +128,55 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowQueuedEnablement() {
-        // Decision 7: .queued is not active -> Start available. And
-        // (Stop-on-paused fix, 2026-12-26) Stop IS available: .queued is
-        // paused && auto-managed — a freshly added OR just soft-paused
-        // torrent — and hard-Stop is exactly the action that makes the
-        // pause stick. The pre-fix rule (stopEnabled == isActive) disabled
-        // Stop here; THIS assertion is the bug's regression pin — it fails
-        // under that mutation.
+        // Decision 7: .queued is not active -> Start available. Stop IS
+        // available (the engine holds it; Stop is the app-level removal).
+        // And (2026-12-27 pause/stop fix) Pause IS available TOO: a queued
+        // torrent is queue-eligible, and Pause takes it out of the queue
+        // manager's hands (setAutoManage(false)+pause) — the old rule
+        // (pauseEnabled == isActive) disabled Pause here; THIS assertion
+        // is the fix's regression pin — it fails under that mutation.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         XCTAssertTrue(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
-        // Improvement 2: .queued is not active -> nothing to pause either.
-        XCTAssertFalse(row.pauseEnabled)
+        XCTAssertTrue(row.pauseEnabled,
+                      "a queued torrent IS pauseable now — Pause makes the "
+                      + "hold observably final (2026-12-27 pause/stop fix)")
         XCTAssertEqual(row.stateLabel, "Queued")
     }
 
-    func testRowHardStoppedEnablement() {
-        // .paused IS the hard-stopped state (paused && !autoManaged —
-        // LibTorrentTorrent.mapStatus). Stop is NOT available: it would be
-        // an idempotent no-op (setAutoManage(false) + pause on an already
-        // hard-stopped torrent). Start IS available (resume), Pause is not
-        // (nothing to pause). This pins the OTHER side of the fix:
-        // stopEnabled is "not hard-stopped", not "anything but nil" — an
-        // always-true mutation fails HERE.
+    func testRowPausedEnablement() {
+        // .paused is the held-in-engine state (paused && !autoManaged —
+        // LibTorrentTorrent.mapStatus). Start IS available (resume), Pause
+        // is NOT (already paused AND already out of auto-manage — the
+        // sequence would be a no-op). And (2026-12-27 pause/stop fix) Stop
+        // IS available TOO: Stop now means "leave the engine" (app-level
+        // removal), which is meaningful on a paused torrent — the old rule
+        // disabled Stop here because Stop used to mean "keep it down"
+        // (idempotent on paused). THIS assertion is the fix's regression
+        // pin — it fails under the old stopEnabled derivation.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .paused)
         XCTAssertTrue(row.startEnabled)
-        XCTAssertFalse(row.stopEnabled)
+        XCTAssertTrue(row.stopEnabled,
+                      "a paused torrent IS stoppable now — Stop is the "
+                      + "app-level removal (2026-12-27 pause/stop fix)")
         XCTAssertFalse(row.pauseEnabled)
         XCTAssertEqual(row.stateLabel, "Paused")
+    }
+
+    func testRowStoppedEnablement() {
+        // .stopped (2026-12-27 pause/stop fix): the torrent is OUT of the
+        // engine's view. Start IS available (the re-add path — .stopped is
+        // not isActive, so startEnabled rides for free). Stop is NOT
+        // (idempotent no-op in the view model — the button honestly
+        // disables). Pause is NOT (no engine membership to pause).
+        let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .stopped)
+        XCTAssertTrue(row.startEnabled,
+                      "Start on a stopped row is the re-add path")
+        XCTAssertFalse(row.stopEnabled,
+                       "Stop on a stopped row is a no-op — disabled")
+        XCTAssertFalse(row.pauseEnabled,
+                       "a stopped torrent has no engine membership to pause")
+        XCTAssertEqual(row.stateLabel, "Stopped")
     }
 
     func testRowActiveStateEnablement() {

@@ -42,10 +42,16 @@
 //  - `name` — last observed display name ("" until a refresh saw one);
 //  - `paused` / `autoManaged` — the user-visible state, derived from
 //    `TorrentStatus` (`paused` = `!state.isActive`, i.e. `.paused` or
-//    `.queued`; `autoManaged` from `status.autoManaged`). A hard-stopped
-//    torrent (Stop) is `paused=true, autoManaged=false`; a bare Pause is
-//    `paused=true` with autoManaged as it was; a running torrent is
-//    `paused=false`.
+//    `.queued`; `autoManaged` from `status.autoManaged`). A PAUSED torrent
+//    (Pause) is `paused=true, autoManaged=false` (the new pause takes the
+//    torrent out of the queue manager's hands — it stays paused until the
+//    user acts); a running torrent is `paused=false`;
+//  - `stopped` — the app-level Stopped flag (2026-12-27 pause/stop fix):
+//    the torrent was removed from the ENGINE's view (resume blob saved
+//    first, files stay on disk) while the app keeps the record. A restart
+//    restores it as a Stopped row WITHOUT re-adding it to the engine.
+//    Decoding-defaults to `false` for pre-feature libraries (the record's
+//    custom Codable — see the type doc).
 //
 // WHEN IT IS WRITTEN:
 //  - on every add/remove (membership + source + savePath — a crash loses
@@ -92,6 +98,16 @@ enum TorrentSource: Codable, Equatable {
 /// One persisted torrent: identity + re-add source + the state a restart
 /// must restore. Value type; `Equatable` so the round-trip tests can assert
 /// whole records.
+///
+/// SCHEMA EVOLUTION (the `stopped` field, 2026-12-27 pause/stop fix): the
+/// Codable conformance is CUSTOM so a library.json written before the field
+/// existed still decodes — `stopped` defaults to `false` when the key is
+/// missing. Without this, adding a REQUIRED field would make every
+/// pre-existing library undecodable, and `load()`'s corruption rule would
+/// drop the user's ENTIRE list to the empty state (the file store is one
+/// JSON array, not per-key like PreferencesStore — there is no per-field
+/// degrade). Encoding always writes the field; only decoding tolerates its
+/// absence.
 struct TorrentLibraryRecord: Codable, Equatable {
     /// Engine-owned torrent id (lowercase-hex info-hash string).
     var id: TorrentID
@@ -103,12 +119,64 @@ struct TorrentLibraryRecord: Codable, Equatable {
     var name: String
     /// Whether the torrent was paused at the last write (derived from
     /// `TorrentStatus.state.isActive`: `.paused`/`.queued` are the inactive
-    /// states).
+    /// states). A STOPPED torrent also carries `paused == true` — it is
+    /// kept consistent so any reader that only knows the two old flags
+    /// still sees "not running".
     var paused: Bool
     /// Whether the engine managed the torrent's queue position at the last
-    /// write (`TorrentStatus.autoManaged`). A hard Stop leaves this false —
-    /// the restart must NOT hand the torrent back to the queue manager.
+    /// write (`TorrentStatus.autoManaged`). Meaningless while `stopped`
+    /// (there is no engine presence to manage) — the value at Stop time
+    /// is kept as-is rather than invented.
     var autoManaged: Bool
+    /// App-level Stopped (2026-12-27 pause/stop fix): the torrent was
+    /// removed from the ENGINE's view (resume blob saved first, files stay
+    /// on disk) while the app keeps the record. A restart restores such a
+    /// torrent as a Stopped row WITHOUT re-adding it to the engine —
+    /// `restoreLibrary` branches on this flag. The existing
+    /// paused+autoManaged pair cannot express it (both describe in-engine
+    /// states), which is why the field exists. Decoding-defaults to
+    /// `false` for pre-feature libraries (see the type doc).
+    var stopped: Bool
+
+    init(id: TorrentID, source: TorrentSource, savePath: URL, name: String,
+         paused: Bool, autoManaged: Bool, stopped: Bool = false) {
+        self.id = id
+        self.source = source
+        self.savePath = savePath
+        self.name = name
+        self.paused = paused
+        self.autoManaged = autoManaged
+        self.stopped = stopped
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, source, savePath, name, paused, autoManaged, stopped
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(TorrentID.self, forKey: .id)
+        source = try c.decode(TorrentSource.self, forKey: .source)
+        savePath = try c.decode(URL.self, forKey: .savePath)
+        name = try c.decode(String.self, forKey: .name)
+        paused = try c.decode(Bool.self, forKey: .paused)
+        autoManaged = try c.decode(Bool.self, forKey: .autoManaged)
+        // The schema-evolution default: a library.json written before
+        // `stopped` existed has no such key — every one of its records
+        // was an in-engine torrent, so `false` is the honest decode.
+        stopped = (try? c.decode(Bool.self, forKey: .stopped)) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(source, forKey: .source)
+        try c.encode(savePath, forKey: .savePath)
+        try c.encode(name, forKey: .name)
+        try c.encode(paused, forKey: .paused)
+        try c.encode(autoManaged, forKey: .autoManaged)
+        try c.encode(stopped, forKey: .stopped)
+    }
 }
 
 // MARK: - Store

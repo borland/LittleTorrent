@@ -124,9 +124,10 @@ final class SleepPreventionTests: XCTestCase {
     // MARK: The state-mapping predicate (every TorrentState case + nil)
 
     func testPredicateNeverModeIsAlwaysFalse() {
-        for state in [TorrentState.paused, .checking, .checkingResumeData,
-                      .fetchingMetadata, .queued, .downloading, .seeding,
-                      .allocating, .moving] as [TorrentState?] + [nil] {
+        for state in [TorrentState.paused, .stopped, .checking,
+                      .checkingResumeData, .fetchingMetadata, .queued,
+                      .downloading, .seeding, .allocating, .moving]
+            as [TorrentState?] + [nil] {
             XCTAssertFalse(SleepPreventionMode.never.preventsSleep(for: state),
                            ".never must hold no assertion for \(String(describing: state))")
         }
@@ -147,6 +148,8 @@ final class SleepPreventionTests: XCTestCase {
             (.seeding, false),   // the user's option list separates it
             (.paused, false),    // no work — sleep interrupts nothing
             (.queued, false),    // waiting for a slot — no work
+            (.stopped, false),   // out of the engine's view — no work
+                                 // (2026-12-27 pause/stop fix; not isActive)
             (nil, false),        // no fact yet — F4: unknown is not a guess
         ]
         for (state, expectedValue) in expected {
@@ -171,6 +174,7 @@ final class SleepPreventionTests: XCTestCase {
             (.seeding, true),    // THE difference from .downloading mode
             (.paused, false),
             (.queued, false),
+            (.stopped, false),   // not isActive (2026-12-27 pause/stop fix)
             (nil, false),
         ]
         for (state, expectedValue) in expected {
@@ -182,9 +186,9 @@ final class SleepPreventionTests: XCTestCase {
         // Positive control tying the predicate to the house's own
         // definition: for every non-nil state, the mode's answer IS
         // isActive — the two cannot drift.
-        for state in [TorrentState.paused, .checking, .checkingResumeData,
-                      .fetchingMetadata, .queued, .downloading, .seeding,
-                      .allocating, .moving] {
+        for state in [TorrentState.paused, .stopped, .checking,
+                      .checkingResumeData, .fetchingMetadata, .queued,
+                      .downloading, .seeding, .allocating, .moving] {
             XCTAssertEqual(
                 SleepPreventionMode.downloadingOrSeeding.preventsSleep(for: state),
                 state.isActive,

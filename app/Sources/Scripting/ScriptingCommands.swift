@@ -7,9 +7,11 @@
 // The executor talks to TorrentListViewModel exclusively (which itself
 // depends only on the TorrentEngine protocol), so the whole scripting
 // surface inherits the view model's guarantees:
-//  - stop(id) is setAutoManage(false) THEN pause() — the 2i/3c ordering
-//    (D1). The executor calls vm.stop(id); it inherits the ordering and
-//    must never reimplement or "simplify" it.
+//  - stop(id) is the view model's app-level Stop (saveResumeData THEN
+//    removeTorrent — the 2026-12-27 pause/stop fix; the old D1 sequence,
+//    setAutoManage(false) THEN pause, is now vm.pause). The executor calls
+//    vm.stop(id); it inherits the ordering and must never reimplement or
+//    "simplify" it.
 //  - start/stop with an unknown id throw TorrentListError.unknownTorrent
 //    from the view model's guard, BEFORE any engine op — deterministic and
 //    network-independent (B1).
@@ -56,7 +58,11 @@ enum ScriptingCommand: Equatable {
     case addMagnet(link: String)
     /// `start <id>` — resume a torrent.
     case start(id: TorrentID)
-    /// `stop <id>` — stop a torrent (setAutoManage(false) + pause, D1).
+    /// `stop <id>` — stop a torrent. Since the 2026-12-27 pause/stop fix
+    /// this routes to the view model's app-level Stop (saveResumeData +
+    /// removeTorrent — the torrent leaves the engine's view, the row shows
+    /// `.stopped`; the old D1 sequence, setAutoManage(false) + pause, is
+    /// now the PAUSE action and has no AE command of its own).
     case stop(id: TorrentID)
     /// `remove <id>` — remove a torrent, leaving its files in place.
     case remove(id: TorrentID)
@@ -89,8 +95,9 @@ struct ScriptingTorrentRecord: Equatable {
     /// nil — "not enabled yet", NOT "paused").
     let startEnabled: Bool
     /// Whether Stop is available for this row (B2: the row's `stopEnabled`
-    /// — every state except already-hard-stopped `.paused` and nil; the
-    /// Stop-on-paused fix, 2026-12-26).
+    /// — every observed state except `.stopped` and nil; reshaped by the
+    /// 2026-12-27 pause/stop fix, which made Stop the app-level removal
+    /// and Pause the queue-management exit).
     let stopEnabled: Bool
 
     /// Builds the record from a view-model row's derived presentation
@@ -206,15 +213,20 @@ struct ScriptingCommands {
     // MARK: Mutation commands
 
     /// `start <id>` — resume, via the view model (its guard throws
-    /// `TorrentListError.unknownTorrent` before any engine op).
+    /// `TorrentListError.unknownTorrent` before any engine op). On a
+    /// STOPPED row this is the re-add path (2026-12-27 pause/stop fix):
+    /// the view model re-adds from the library record with the saved
+    /// resume blob.
     func start(id: TorrentID) async throws {
         try await viewModel.start(id: id)
     }
 
-    /// `stop <id>` — stop, via the view model, INHERITING the
-    /// setAutoManage(false)-then-pause ordering (D1; TorrentListViewModel
-    /// .stop, 2i/3c). Do not reimplement here: a bare pause lets the
-    /// auto-manager drive the torrent back on.
+    /// `stop <id>` — stop, via the view model, INHERITING the app-level
+    /// Stop ordering (saveResumeData THEN removeTorrent; TorrentListViewModel
+    /// .stop, 2026-12-27 pause/stop fix — the old D1 sequence is now
+    /// vm.pause). Do not reimplement here: the blob-before-removal ordering
+    /// is what keeps progress, and the refuse-on-save-failure rule is what
+    /// keeps a failed stop from losing data.
     func stop(id: TorrentID) async throws {
         try await viewModel.stop(id: id)
     }

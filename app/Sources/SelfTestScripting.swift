@@ -117,14 +117,23 @@ extension SelfTest {
     ///     refreshStatuses() itself: the refresh chain (attach()'s event
     ///     wake-up + startPolling()'s timer) must do the work — this is the
     ///     wake-up + refresh chain proven at AE level.
-    ///  3. `stop-paused-via-ae` — AE `stop` -> bounded poll -> stateLabel
-    ///     "Paused", startEnabled true / stopEnabled false. The executor's
-    ///     stop routes through vm.stop's setAutoManage(false)+pause ordering
-    ///     (D1) — a bare-pause mutation reads Queued, not Paused (3c-M5).
-    ///  4. `start-active-via-ae` — AE `start` -> bounded poll -> stopEnabled
-    ///     true (B2 — the ACTIVE SEMANTIC via "not hard-stopped", never a
-    ///     specific state: D2's default_flags window); stateLabel printed as
-    ///     evidence only.
+    ///  3. `stop-stopped-via-ae` (re-pinned by the 2026-12-27 pause/stop
+    ///     fix) — AE `stop` -> bounded poll -> stateLabel "Stopped",
+    ///     startEnabled true / stopEnabled false. The executor's stop routes
+    ///     through vm.stop's app-level Stop (saveResumeData THEN
+    ///     removeTorrent); "Stopped" can only be produced by that path, and
+    ///     the pre-stop baseline (printed) proves the row was NOT already
+    ///     stopped. The scenario's view model now carries a real
+    ///     TorrentLibraryStore (the GUI bootstrap's wiring) — check 4's
+    ///     re-add needs the persisted record + blob.
+    ///  4. `start-readd-via-ae` (re-pinned) — AE `start` on the STOPPED row
+    ///     -> the view model's re-add path -> bounded poll -> stopEnabled
+    ///     true AND stateLabel != "Stopped" (the row is engine-held again;
+    ///     stopEnabled is false exactly for .stopped and nil-state rows, so
+    ///     true proves the re-add landed and a refresh observed it). The
+    ///     SPECIFIC state is NOT asserted — D2's default_flags window (a
+    ///     re-added torrent may read checking/queued/downloading);
+    ///     stateLabel/startEnabled printed as evidence.
     ///  5. `remove-gone-via-ae` — the record exists before the remove
     ///     (check 4 pinned it); AE `remove` -> AE `list` is empty,
     ///     bounded-polled (a refresh pass racing the remove can transiently
@@ -155,7 +164,7 @@ extension SelfTest {
     ///
     /// Timing budget (B6 — 3b's 5+10 s was called tight; 4a's bounded-poll
     /// ceilings are the proven shape): SIX bounded polls — magnet-dn 2.5 s,
-    /// stop-paused 2.0 s, start-active 2.0 s, remove-gone 2.0 s,
+    /// stop-stopped 2.0 s, start-readd 2.0 s, remove-gone 2.0 s,
     /// add-file-record 2.5 s (the 2026-12-26 trim folded the retired
     /// `scripting` scenario's add-file-list leg in here), delete-files
     /// 2.5 s — = 13.5 s worst-case CEILING, plus engine start/adds/
@@ -210,8 +219,15 @@ extension SelfTest {
                 // never touched.
                 let environment = try AppEnvironment(resumeDirectory: tempDir)
                 try await environment.startSession(savePath: tempDir)
+                // The GUI bootstrap's wiring (AppSessionHolder.bootstrap):
+                // the library store lives in the engine's resume directory.
+                // Check 3's stop and check 4's re-add need it — the record +
+                // blob are the re-add's durable source (the 2026-12-27
+                // pause/stop fix's start-on-stopped path).
                 let viewModel = await TorrentListViewModel(
-                    engine: environment.engine, savePath: tempDir)
+                    engine: environment.engine,
+                    savePathProvider: { tempDir },
+                    libraryStore: TorrentLibraryStore(directory: tempDir))
                 await viewModel.attach()
                 await viewModel.startPolling()
                 let handler = ScriptingEventHandler(
@@ -279,12 +295,18 @@ extension SelfTest {
                              + "waitedS=\(seconds(waited))")
                 ok = ok && magnetOK
 
-                // ---- check 3: stop-paused-via-ae -----------------------------
-                // Baseline: a fresh magnet reads Queued (auto-managed — D2),
-                // never Paused, so "stop -> Paused" cannot be vacuous. The
-                // AE stop routes through the executor -> vm.stop's
-                // setAutoManage(false)+pause ordering (D1); a bare-pause
-                // mutation reads Queued here (3c-M5).
+                // ---- check 3: stop-stopped-via-ae ----------------------------
+                // Re-pinned by the 2026-12-27 pause/stop fix: AE stop is now
+                // the app-level Stop (saveResumeData + removeTorrent), so the
+                // row reads "Stopped" — a label the OLD stop path could never
+                // produce (it read "Paused"). Anti-vacuity: the pre-stop
+                // baseline is read and printed — the row must NOT already be
+                // "Stopped" (a fresh magnet reads Queued/checking, never
+                // Stopped: only the new stop path mints that label).
+                let baselineRecords = decodeRecords(
+                    decodeReply(sendAE(handler, eventID: ScriptingAE.list)).value)
+                let baselineLabel = baselineRecords
+                    .first(where: { $0.id == magnetID })?.stateLabel ?? "<nil>"
                 let stopDecoded = decodeReply(
                     sendAE(handler, eventID: ScriptingAE.stop, param: magnetID))
                 var stoppedOK = false
@@ -295,30 +317,35 @@ extension SelfTest {
                         decodeReply(sendAE(handler, eventID: ScriptingAE.list)).value)
                     if let rec = records.first(where: { $0.id == magnetID }) {
                         stoppedRecord = rec
-                        stoppedOK = rec.stateLabel == "Paused"
+                        stoppedOK = rec.stateLabel == "Stopped"
                             && rec.startEnabled == true && rec.stopEnabled == false
                         if stoppedOK { break }
                     }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                     waited2 += 0.1
                 }
-                let stopOK = stopDecoded.status == ScriptingAE.statusOK && stoppedOK
-                report(scenario, "stop-paused-via-ae", passed: stopOK,
+                let baselineNotStopped = baselineLabel != "Stopped"
+                let stopOK = stopDecoded.status == ScriptingAE.statusOK
+                    && stoppedOK && baselineNotStopped
+                report(scenario, "stop-stopped-via-ae", passed: stopOK,
                        detail: "id=\(magnetID) stopStatus=[\(stopDecoded.status ?? "<none>")] expected=[ok] "
-                             + "baseline=Queued (never paused while auto-managed) "
-                             + "stateLabel=[\(stoppedRecord?.stateLabel ?? "<nil>")] expected=[Paused] "
+                             + "baselineStateLabel=[\(baselineLabel)] expected=[not Stopped] "
+                             + "stateLabel=[\(stoppedRecord?.stateLabel ?? "<nil>")] expected=[Stopped] "
                              + "startEnabled=\(boolText(stoppedRecord?.startEnabled)) expected=true "
                              + "stopEnabled=\(boolText(stoppedRecord?.stopEnabled)) expected=false "
                              + "waitedS=\(seconds(waited2))")
                 ok = ok && stopOK
 
-                // ---- check 4: start-active-via-ae ----------------------------
-                // After stop, auto-manage is cleared, so resume is
-                // deterministic (2i). Assert the ACTIVE SEMANTIC via
-                // stopEnabled (B2 — true for every state except
-                // already-hard-stopped `.paused`; an active torrent is
-                // well within that set) and NOT a specific state — the
-                // default_flags window burned 2f/2i (D2).
+                // ---- check 4: start-readd-via-ae -----------------------------
+                // AE start on the STOPPED row = the view model's re-add path
+                // (record + resume blob from the library store wired in
+                // check 3's setup). Assertions: stopEnabled true (false ONLY
+                // for .stopped and nil-state rows — true proves the row is
+                // engine-held again and a refresh observed it) AND stateLabel
+                // != "Stopped" (the row left the stopped state). The specific
+                // state is NOT asserted — D2's default_flags window (a
+                // re-added torrent may read checkingResumeData/queued/
+                // downloading); stateLabel/startEnabled are evidence only.
                 let startDecoded = decodeReply(
                     sendAE(handler, eventID: ScriptingAE.start, param: magnetID))
                 var activeOK = false
@@ -329,19 +356,20 @@ extension SelfTest {
                         decodeReply(sendAE(handler, eventID: ScriptingAE.list)).value)
                     if let rec = records.first(where: { $0.id == magnetID }) {
                         activeRecord = rec
-                        activeOK = rec.stopEnabled == true && rec.startEnabled == false
+                        activeOK = rec.stopEnabled == true
+                            && rec.stateLabel != "Stopped"
                         if activeOK { break }
                     }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                     waited3 += 0.1
                 }
                 let startOK = startDecoded.status == ScriptingAE.statusOK && activeOK
-                report(scenario, "start-active-via-ae", passed: startOK,
+                report(scenario, "start-readd-via-ae", passed: startOK,
                        detail: "id=\(magnetID) startStatus=[\(startDecoded.status ?? "<none>")] expected=[ok] "
                              + "stopEnabled=\(boolText(activeRecord?.stopEnabled)) expected=true "
-                             + "(not hard-stopped; specific state NOT asserted) "
-                             + "startEnabled=\(boolText(activeRecord?.startEnabled)) expected=false "
-                             + "stateLabel=[\(activeRecord?.stateLabel ?? "<nil>")] (evidence) "
+                             + "(engine-held again; specific state NOT asserted per D2) "
+                             + "stateLabel=[\(activeRecord?.stateLabel ?? "<nil>")] expected=[not Stopped] "
+                             + "startEnabled=\(boolText(activeRecord?.startEnabled)) (evidence) "
                              + "waitedS=\(seconds(waited3))")
                 ok = ok && startOK
 

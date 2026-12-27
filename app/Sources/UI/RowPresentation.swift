@@ -22,16 +22,15 @@
 //    the em-dash placeholder is reserved for the unknown state.
 //  - peer text (column-headers requirement): "Peers 12 (3 seeds)" —
 //    connected peers with the seeding subset in parentheses.
-//  - enablement: Start/Pause availability derive from `TorrentState.isActive`
-//    (TorrentStatus.swift:37–45); Stop derives from "not already hard-stopped"
-//    (`state != .paused` — the Stop-on-paused bug fix, improvements.md
-//    2026-12-26; see `stopEnabled` for the full rationale). A `nil` state (a
-//    row whose refresh has not observed one yet — 3b) means NO enablement
-//    yet: no action is available. Note `.queued` is not active, so a freshly
-//    added torrent shows Start as available — correct per the default_flags
-//    fact (decision 7), not a bug — and Stop is ALSO available: a `.queued`
-//    torrent (fresh OR just soft-paused) is exactly what hard-Stop exists
-//    for.
+//  - enablement (reshaped by the 2026-12-27 pause/stop fix): a `nil` state
+//    (a row whose refresh has not observed one yet — 3b) means NO enablement
+//    yet: no action is available. Start = NOT active (`isActive` — which now
+//    includes `.stopped`, so a stopped row shows Start: the re-add path).
+//    Pause = observed AND not already `.paused` AND not `.stopped` (a QUEUED
+//    torrent is now pauseable — Pause takes it out of the queue manager's
+//    hands). Stop = observed AND not `.stopped` (a PAUSED torrent is now
+//    stoppable — Stop is the app-level removal, meaningful on anything the
+//    engine still holds). See each property for the full rationale.
 
 import Foundation
 
@@ -67,6 +66,7 @@ enum RowPresentation {
     static func stateLabel(_ state: TorrentState) -> String {
         switch state {
         case .paused: return "Paused"
+        case .stopped: return "Stopped"
         case .checking: return "Checking"
         case .checkingResumeData: return "Checking resume data"
         case .fetchingMetadata: return "Fetching metadata"
@@ -185,44 +185,55 @@ extension TorrentRow {
     /// NOT "active" (3b's raw-fact note; `RowPresentationTests`' fresh-row
     /// test pins this — formerly the retired `uistate` scenario).
     /// `.queued` reads Start-available — correct per decision 7.
+    /// `.stopped` reads Start-available TOO, and for free: the 2026-12-27
+    /// pause/stop fix put `.stopped` in `TorrentState.isActive`'s
+    /// not-active set (TorrentStatus.swift), and Start on a stopped row is
+    /// the re-add path (TorrentListViewModel.start).
     var startEnabled: Bool { state.map { !$0.isActive } ?? false }
 
-    /// Whether Stop is available: the torrent is NOT already hard-stopped.
-    /// A `nil` state means no enablement yet.
+    /// Whether Stop is available: a state has been observed and the torrent
+    /// is NOT already Stopped. A `nil` state means no enablement yet.
     ///
-    /// Stop-on-paused (improvements.md bug fix, 2026-12-26): a bare Pause
-    /// leaves the torrent paused && auto-managed, which reads `.queued` —
-    /// and `.queued.isActive` is false. Keying Stop off `isActive` alone
-    /// therefore DISABLED Stop on exactly the torrent the user most needs
-    /// it on: after a Pause they had to Start the torrent again before
-    /// hard-Stopping it. Stop's meaning is "keep it down" —
-    /// `setAutoManage(false)` THEN `pause()` (TorrentListViewModel.stop) —
-    /// which is meaningful for EVERY state except:
-    ///  - `.paused` — already hard-stopped: both calls are idempotent
-    ///    no-ops, so the button would promise nothing (the same
-    ///    "nothing to do" rule Pause applies to inactive torrents);
+    /// Reshaped by the 2026-12-27 pause/stop fix: Stop is now the APP-LEVEL
+    /// operation (saveResumeData + removeTorrent — the torrent leaves the
+    /// engine's view, the row shows `.stopped`), so its predicate is
+    /// "the engine still holds it and we know its state":
+    ///  - `.paused` IS stoppable now — the old derivation excluded it
+    ///    because Stop meant "keep it down" (idempotent on paused); the
+    ///    new Stop means "take it out of the engine's hands", which is
+    ///    meaningful on a paused torrent (its blob is saved, its row
+    ///    becomes Stopped). The 2026-12-26 Stop-on-paused fix's hazard is
+    ///    gone: Pause itself now clears auto-manage, so nothing reads
+    ///    `.queued`-via-bare-pause anymore;
+    ///  - `.stopped` is NOT stoppable — Stop on a stopped row is an
+    ///    idempotent no-op in the view model; the button honestly disables
+    ///    (the same "nothing to do" rule);
     ///  - `nil` — no refresh has observed a state yet (3b).
-    /// `.queued` — freshly added OR just soft-paused — is Stop-able, and
-    /// that is the POINT: the hard stop is precisely what makes a bare
-    /// pause stick (the auto-manager is entitled to un-pause it otherwise).
-    /// `isActive` remains the right predicate for Pause ("nothing to pause"
-    /// when inactive), the status filters, and the persistence mirror —
-    /// only Stop's derivation changed. No Engine-surface change was needed:
-    /// the row's `TorrentState` already distinguishes `.paused` from
-    /// `.queued`.
     var stopEnabled: Bool {
         guard let state else { return false }
-        return state != .paused
+        return state != .stopped
     }
 
-    /// Whether Pause is available (improvement 2): the torrent IS active —
-    /// a paused/queued torrent has nothing to pause (its paused flag is
-    /// already set, and on an auto-managed torrent the queue manager is
-    /// entitled to un-pause a bare pause anyway); a `nil` state means no
-    /// enablement yet. NOT the same derivation as `stopEnabled`: Pause
-    /// means "temporarily hold", which only an ACTIVE torrent needs; Stop
-    /// means "keep it down", which every torrent except an already
-    /// hard-stopped one needs. Keep them separate properties so a future
-    /// change to one does not silently move the other.
-    var pauseEnabled: Bool { state?.isActive ?? false }
+    /// Whether Pause is available (improvement 2; reshaped by the
+    /// 2026-12-27 pause/stop fix): a state has been observed, the torrent
+    /// is NOT already `.paused`, and it is NOT `.stopped`. A `nil` state
+    /// means no enablement yet.
+    ///
+    /// The old derivation (`isActive` alone) disabled Pause on `.queued`
+    /// rows — but Pause's new meaning is "hold it AND take it out of the
+    /// queue manager's hands" (`setAutoManage(false)` THEN `pause()`),
+    /// which is EXACTLY what a queued torrent needs: a queued torrent is
+    /// queue-eligible, and libtorrent may promote it with no user action.
+    /// Pause-on-queued makes the hold observably final. `.paused` stays
+    /// disabled (already paused AND already out of auto-manage — the
+    /// sequence would be a no-op), and `.stopped` stays disabled (no
+    /// engine membership to pause; Start is the way back).
+    /// NOT the same derivation as `stopEnabled`: the two mean different
+    /// things now ("hold in the engine" vs "leave the engine"). Keep them
+    /// separate properties so a future change to one does not silently
+    /// move the other.
+    var pauseEnabled: Bool {
+        guard let state else { return false }
+        return state != .paused && state != .stopped
+    }
 }

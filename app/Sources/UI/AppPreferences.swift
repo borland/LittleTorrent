@@ -44,8 +44,10 @@
 //    `.active` rides on `TorrentState.isActive` (so `.allocating` and
 //    `.moving`, which have no bucket of their own, fall into `.active`),
 //    `.checking` covers `.checking` + `.checkingResumeData` (the spec
-//    names this), and a NIL state — no status observed yet (F3/F4) —
-//    matches ONLY `.all`.
+//    names this), a NIL state — no status observed yet (F3/F4) —
+//    matches ONLY `.all`, and `.stopped` (added by the 2026-12-27
+//    pause/stop fix) matches ONLY `TorrentState.stopped` — stopped is
+//    deliberately NOT in `isActive`, so it never rides `.active`.
 
 import Combine
 import Foundation
@@ -88,11 +90,14 @@ enum SaveLocation: Codable, Equatable {
 
 /// Status filter buckets over `TorrentState` (breakdown-5.md
 /// requirements: all / active / downloading / seeding / paused / queued /
-/// checking / fetching-metadata).
+/// checking / fetching-metadata; `.stopped` added by the 2026-12-27
+/// pause/stop fix — a stopped torrent is a distinct user-facing fact,
+/// not something to hide inside another bucket).
 ///
 /// The raw values are the persisted form (UserDefaults), so they are
 /// stable strings — renaming one orphans the stored value (the field
-/// falls back to its default on the next load).
+/// falls back to its default on the next load). `.stopped` is an ADDITIVE
+/// case: stored values from before the fix decode exactly as before.
 enum TorrentStatusFilter: String, Codable {
     case all = "all"
     case active = "active"
@@ -100,16 +105,20 @@ enum TorrentStatusFilter: String, Codable {
     case seeding = "seeding"
     case paused = "paused"
     case queued = "queued"
+    case stopped = "stopped"
     case checking = "checking"
     case fetchingMetadata = "fetchingMetadata"
 
     /// Whether a torrent in `state` belongs in this bucket.
     ///
     /// Mapping (see the file header): `.active` rides on
-    /// `TorrentState.isActive`; `.checking` covers `.checking` AND
-    /// `.checkingResumeData`; a nil state matches ONLY `.all` — treating
-    /// nil as paused/queued/active would encode a guess that burned
-    /// 2f/2i/3c (F4: there is no "unknown" case).
+    /// `TorrentState.isActive` (which does NOT include `.stopped` — the
+    /// 2026-12-27 fix keeps stopped out of "active", so the `.stopped`
+    /// bucket is the only place stopped torrents surface besides `.all`);
+    /// `.checking` covers `.checking` AND `.checkingResumeData`; a nil
+    /// state matches ONLY `.all` — treating nil as paused/queued/active/
+    /// stopped would encode a guess that burned 2f/2i/3c (F4: there is no
+    /// "unknown" case).
     func matches(_ state: TorrentState?) -> Bool {
         guard let state else {
             return self == .all
@@ -127,6 +136,8 @@ enum TorrentStatusFilter: String, Codable {
             return state == .paused
         case .queued:
             return state == .queued
+        case .stopped:
+            return state == .stopped
         case .checking:
             return state == .checking || state == .checkingResumeData
         case .fetchingMetadata:
@@ -231,10 +242,11 @@ enum SleepPreventionMode: String, Codable, CaseIterable {
     /// the requirement's option list explicitly separates downloading from
     /// seeding (the third option covers it).
     ///
-    /// `.paused` and `.queued` do no work — sleep interrupts nothing — and
-    /// a NIL state (no refresh pass has observed one yet) is no fact: the
-    /// F4 discipline (unknown is not a guess), the same rule as the status
-    /// filter and the footer's active count.
+    /// `.paused`, `.queued`, and `.stopped` (added by the 2026-12-27
+    /// pause/stop fix; not in `isActive`) do no work — sleep interrupts
+    /// nothing — and a NIL state (no refresh pass has observed one yet) is
+    /// no fact: the F4 discipline (unknown is not a guess), the same rule
+    /// as the status filter and the footer's active count.
     ///
     /// `.downloadingOrSeeding` is EXACTLY `TorrentState.isActive` — the
     /// established "touches the network or disk" predicate

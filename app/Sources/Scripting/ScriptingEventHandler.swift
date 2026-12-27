@@ -5,8 +5,8 @@
 // boundary audit greps this directory for bridge names and must come back
 // empty, comments included. The handler talks exclusively to the 4a
 // executor (`ScriptingCommands`) over the injected view model, so it
-// inherits every guarantee the executor has (the D1 stop ordering, the
-// unknown-id guards, the presentation mapping).
+// inherits every guarantee the executor has (the view model's stop
+// ordering, the unknown-id guards, the presentation mapping).
 //
 // Design (breakdown-4 A1/D3/D4/D6):
 //  - `ScriptingEventHandler` is an NSObject whose @objc method matches the

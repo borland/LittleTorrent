@@ -11,9 +11,29 @@ import Foundation
 ///
 /// Progress is deliberately **not** part of this enum — it lives in
 /// `TorrentStatus.progress` and is polled via status, not evented.
+///
+/// `.stopped` is the ONE case the engine never reports (the 2026-12-27
+/// pause/stop-semantics fix, user-authorized against this enum's freeze):
+/// libtorrent has no stopped state — its states are flag-derived
+/// (paused/queued read through `torrent_status.paused` +
+/// `is_auto_managed`, the ABI-2 `state_t` set has no stopped member), so
+/// Stopped is an APP-level fact: the app knows about a partially-
+/// completed torrent that has been REMOVED FROM THE ENGINE'S VIEW (the
+/// resume blob is saved first, files stay on disk). A row in `.stopped`
+/// has no engine handle — its state comes from the app's own records,
+/// not from status polling (TorrentListViewModel owns that derivation).
 enum TorrentState: Sendable, Hashable {
-    /// User-paused; no network activity.
+    /// User-paused; no network activity. The app's Pause action lands
+    /// here and STAYS here until the user acts (the torrent is out of
+    /// the engine's queue manager's hands).
     case paused
+    /// Removed from the engine's view while the app keeps the library
+    /// record (Stop). No engine presence: no peers, no rates, no queue
+    /// slot — files stay on disk, progress survives through the saved
+    /// resume blob. NOT active (it touches neither network nor disk)
+    /// and NOT queue-eligible. See the enum's doc for why the engine
+    /// never reports this state.
+    case stopped
     /// Verifying previously downloaded data against the hash check.
     case checking
     /// Verifying resume data before starting.
@@ -33,10 +53,12 @@ enum TorrentState: Sendable, Hashable {
     case moving
 
     /// Whether the torrent is in any state that touches the network or disk
-    /// (i.e. not paused).
+    /// (i.e. neither held nor removed). `.stopped` is NOT active — a
+    /// removed torrent does no work at all — and neither are `.paused`
+    /// (held) or `.queued` (waiting for a slot).
     var isActive: Bool {
         switch self {
-        case .paused, .queued:
+        case .paused, .queued, .stopped:
             return false
         case .checking, .checkingResumeData, .fetchingMetadata,
              .downloading, .seeding, .allocating, .moving:

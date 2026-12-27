@@ -174,8 +174,10 @@ private enum TorrentListColumns {
 /// row, they apply to just that row. Enablement is any-target: the action
 /// is available when at least one target row supports it (a bulk Start on a
 /// mixed selection also touches the already-active rows — the engine's
-/// resume/stop/pause are idempotent no-ops there, and filtering targets per
-/// row would make the menu's meaning depend on invisible state).
+/// resume is idempotent there, and the view model's stop-on-stopped is an
+/// idempotent no-op, so bulk actions never fail on rows that do not need
+/// them; filtering targets per row would make the menu's meaning depend on
+/// invisible state).
 struct TorrentListView: View {
     @ObservedObject var viewModel: TorrentListViewModel
 
@@ -378,6 +380,7 @@ struct TorrentListView: View {
                     Text("Seeding").tag(TorrentStatusFilter.seeding)
                     Text("Paused").tag(TorrentStatusFilter.paused)
                     Text("Queued").tag(TorrentStatusFilter.queued)
+                    Text("Stopped").tag(TorrentStatusFilter.stopped)
                     Text("Checking").tag(TorrentStatusFilter.checking)
                     Text("Fetching metadata").tag(TorrentStatusFilter.fetchingMetadata)
                 }
