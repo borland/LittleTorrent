@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import LittleTorrent
 
@@ -683,7 +684,7 @@ final class TorrentListViewModelTests: XCTestCase {
         // when the engine delivers an event — no refreshStatuses() call
         // anywhere in this test. FakeEngine.deliverEvent stands in for the
         // real alert loop's main-actor delivery (the protocol's threading
-        // contract); the REAL delivery side (libtorrent's ~100 ms alert
+        // contract); the REAL delivery side (libtorrent's 200 ms alert
         // loop posting torrentAdded and hopping to @MainActor) stays in the
         // `alerts` selftest scenario.
         let engine = FakeEngine()
@@ -890,6 +891,185 @@ final class TorrentListViewModelTests: XCTestCase {
                       "the startPolling() timer must fire refreshStatuses() "
                       + "on its own — no manual refresh was called")
         XCTAssertEqual(vm.rows.first?.state, .downloading)
+    }
+
+    // MARK: - Idle-CPU gating (2026-12-27 requirement)
+    //
+    // Three pins for the view model's half of the idle-CPU work:
+    //  1. the refresh merge's EQUALITY GATE — an unchanged pass must emit
+    //     NO objectWillChange (the pre-gate code assigned `rows = merged`
+    //     unconditionally, churning every observing view once per tick);
+    //  2. the poll-gate PREDICATE — the exact row-state truth table
+    //     (empty off; all-hard-stopped off; active/queued/unknown on);
+    //  3. the gate's ARM/DISARM behavior through the public surface
+    //     (startPolling + refreshStatuses) — the gate's DECISION, never
+    //     timer timing (the house rule).
+    // Plus the engine-side cadence constant pin (200 ms) — reading the
+    // static never touches the bridge, so no session is needed here.
+
+    @MainActor
+    func testUnchangedRefreshEmitsNoObjectWillChange() async throws {
+        // The equality gate's two halves in one pass: a CHANGED refresh
+        // emits, the NEXT identical refresh emits NOTHING, and a further
+        // change emits again. The counter sits on objectWillChange — the
+        // publisher every SwiftUI view re-renders for — so an ungated
+        // `rows = merged` (the pre-change code) fails the middle assertion
+        // by name.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        var emissions = 0
+        let cancellable = vm.objectWillChange.sink { emissions += 1 }
+        defer { cancellable.cancel() }
+
+        // 1. Changed pass: the fresh (nil-state) row gains facts.
+        engine.fakeTorrent(id)?.setStatus(
+            makeFakeStatus(name: "n", progress: 0.5, state: .downloading))
+        await vm.refreshStatuses()
+        XCTAssertGreaterThan(emissions, 0,
+                             "a refresh that changed the rows must emit")
+
+        // 2. IDENTICAL pass: the merge produces the same rows — the gate
+        //    must skip the assignment entirely (zero emissions, rows AND
+        //    selection).
+        emissions = 0
+        await vm.refreshStatuses()
+        XCTAssertEqual(emissions, 0,
+                       "an unchanged refresh must NOT emit objectWillChange — "
+                       + "the equality gate (merged != rows)")
+
+        // 3. Changed again: emits (the gate gates, it does not disable).
+        engine.fakeTorrent(id)?.setStatus(
+            makeFakeStatus(name: "n2", progress: 0.75, state: .downloading))
+        await vm.refreshStatuses()
+        XCTAssertGreaterThan(emissions, 0,
+                             "a changed refresh after an unchanged one must emit again")
+    }
+
+    @MainActor
+    func testSelectionPruningEmitsOnlyWhenTheSelectionChanges() async throws {
+        // The selection prune is equality-gated the same way: @Published
+        // fires willSet on EVERY set, equal or not — an unchanged pass with
+        // a fully-alive selection must stay silent.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        engine.fakeTorrent(id)?.setStatus(makeFakeStatus(name: "n"))
+        await vm.refreshStatuses()
+        vm.setSelection([id])
+        var emissions = 0
+        let cancellable = vm.objectWillChange.sink { emissions += 1 }
+        defer { cancellable.cancel() }
+        // Unchanged pass, selection fully alive: pruned == selection -> no
+        // assignment -> no emission.
+        await vm.refreshStatuses()
+        XCTAssertEqual(emissions, 0,
+                       "an unchanged pass must not emit for the selection prune either")
+        // The torrent vanishes: the prune CHANGES -> exactly the drop emits.
+        engine.forget(id)
+        await vm.refreshStatuses()
+        XCTAssertGreaterThan(emissions, 0,
+                             "a real selection prune must emit")
+        XCTAssertTrue(vm.selection.isEmpty)
+    }
+
+    @MainActor
+    func testPollGatePredicateOverRowStates() async throws {
+        // The gate's truth table over the row-state facts — the resolved
+        // design (TorrentListViewModel.pollNeedsToRun's doc):
+        //  - empty library: OFF;
+        //  - every row .paused (the hard-stop shape — paused AND not
+        //    auto-managed, which libtorrent's queue manager never starts):
+        //    OFF — the idle win;
+        //  - .downloading / .seeding (isActive — seeding INCLUDED, the
+        //    requirement's "active torrent"): ON;
+        //  - .queued (queue-eligible; a soft pause reads it; libtorrent may
+        //    promote it with no user action): ON — OFF here would starve
+        //    the promotion chain;
+        //  - nil state (fresh row, not yet observed): ON — unknown is never
+        //    idle.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        XCTAssertFalse(vm.pollNeedsToRun, "empty library: gate OFF")
+
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        XCTAssertTrue(vm.pollNeedsToRun,
+                      "fresh row (nil state = unknown): gate ON")
+
+        let torrent = engine.fakeTorrent(id)
+        for state in [TorrentState.paused, .downloading, .seeding, .queued] {
+            torrent?.setStatus(makeFakeStatus(name: "n", state: state))
+            await vm.refreshStatuses()
+            if state == .paused {
+                XCTAssertFalse(vm.pollNeedsToRun,
+                               "all rows .paused (hard-stopped): gate OFF")
+            } else {
+                XCTAssertTrue(vm.pollNeedsToRun,
+                              "a \(state) row: gate ON")
+            }
+        }
+        // Positive control tying the ON cases to the house predicate:
+        // every isActive state (minus paused/queued, handled above) keeps
+        // the gate ON — the gate and isActive cannot drift on those.
+        for state in [TorrentState.checking, .checkingResumeData,
+                      .fetchingMetadata, .allocating, .moving] {
+            torrent?.setStatus(makeFakeStatus(name: "n", state: state))
+            await vm.refreshStatuses()
+            XCTAssertTrue(vm.pollNeedsToRun,
+                          "the active state \(state) must keep the gate ON")
+            XCTAssertTrue(state.isActive,
+                          "precondition: \(state) is isActive")
+        }
+        // Global-state discipline: a filter hiding the active row must NOT
+        // switch the gate off (rows, never visibleRows).
+        torrent?.setStatus(makeFakeStatus(name: "n", state: .downloading))
+        await vm.refreshStatuses()
+        vm.setNameFilter("no-such-name-matches-this")
+        XCTAssertTrue(vm.visibleRows.isEmpty, "precondition: the filter hides everything")
+        XCTAssertTrue(vm.pollNeedsToRun,
+                      "the gate reads rows (FULL library), never visibleRows")
+    }
+
+    @MainActor
+    func testStartPollingArmsTimerOnlyWhenLibraryNeedsIt() async throws {
+        // The gate's arm/disarm through the PUBLIC surface — the gate's
+        // DECISION (isPolling), never timer timing.
+        let engine = FakeEngine()
+        let vm = TorrentListViewModel(engine: engine, savePath: savePath)
+        vm.startPolling()
+        XCTAssertFalse(vm.isPolling, "empty library: startPolling arms NO timer")
+
+        let id = try await vm.add(torrentData: Data("bytes".utf8))
+        XCTAssertTrue(vm.isPolling,
+                      "an add into an idle library re-arms the gate (appendRow)")
+
+        let torrent = engine.fakeTorrent(id)
+        torrent?.setStatus(makeFakeStatus(name: "n", state: .paused))
+        await vm.refreshStatuses()
+        XCTAssertFalse(vm.isPolling,
+                       "the last hard-stopped row observed: the timer cancels itself")
+
+        torrent?.setStatus(makeFakeStatus(name: "n", state: .downloading))
+        await vm.refreshStatuses()
+        XCTAssertTrue(vm.isPolling,
+                      "an active row observed again: the gate re-arms")
+
+        // Remove the last row: the gate settles OFF even with no refresh.
+        torrent?.setStatus(makeFakeStatus(name: "n", state: .paused))
+        await vm.refreshStatuses()
+        XCTAssertFalse(vm.isPolling, "precondition: idle again")
+        try await vm.remove(id: id, deleteFiles: false)
+        XCTAssertFalse(vm.isPolling, "remove re-evaluates the gate (empty: OFF)")
+        vm.stopPolling() // teardown hygiene (idempotent)
+    }
+
+    func testAlertDrainIntervalIs200Milliseconds() {
+        // The engine-side cadence pin (2026-12-27 idle-CPU requirement:
+        // 100 ms -> 200 ms). Reading the static never instantiates the
+        // engine or touches the bridge — no session, no libtorrent.
+        XCTAssertEqual(LibTorrentEngine.alertTimerInterval, 0.2,
+                       "the alert-drain timer must run at 200 ms — the "
+                       + "requirement's new cadence (was 100 ms)")
     }
 }
 

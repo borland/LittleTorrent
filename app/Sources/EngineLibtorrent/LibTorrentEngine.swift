@@ -20,10 +20,12 @@ import Foundation
 //
 // Decision 2a-Q3(b): ONE serial DispatchQueue owns all libtorrent/bridge
 // session access; the public API is `async`; events are delivered to
-// `@MainActor` handler closures by the ~100 ms alert-popping loop below. The
-// protocol's synchronous properties (engineInfo, capabilities) resolve
-// stateless bridge facts once at init — they touch no session state, so they
-// need no queue.
+// `@MainActor` handler closures by the 200 ms alert-popping loop below
+// (idle-CPU gating, 2026-12-27: the loop is CANCELLED while nothing needs
+// it — see `needsAttention` / `wakeAlertLoop` — and re-armed by every
+// state-affecting mutation). The protocol's synchronous properties
+// (engineInfo, capabilities) resolve stateless bridge facts once at init —
+// they touch no session state, so they need no queue.
 
 // MARK: - Errors
 
@@ -156,12 +158,25 @@ final class ResumeRequestRegistry: @unchecked Sendable {
     private let queue: DispatchQueue
     /// Bounded window for one request, in seconds. libtorrent answers a
     /// well-formed request in well under a second (the alert loop pops every
-    /// ~100 ms); the bound exists so a missing or misattributed alert fails
-    /// the request instead of hanging the caller.
+    /// ~200 ms while armed — idle-CPU gating, 2026-12-27); the bound exists
+    /// so a missing or misattributed alert fails the request instead of
+    /// hanging the caller.
     private let timeout: TimeInterval
 
     private let lock = NSLock()
     private var pending: [TorrentID: Pending] = [:]
+
+    /// Whether any request is in flight (idle-CPU gating, 2026-12-27): the
+    /// engine's alert-loop gate keeps the loop armed while a resume-data
+    /// request is pending — its completing alert can ONLY be drained by the
+    /// loop, so disarming mid-flight would fail the request via the timeout
+    /// instead of delivering the blob (the quit path's persistTorrentStates
+    /// requests blobs for torrents that may all be hard-stopped, i.e. the
+    /// attention set may be empty exactly when this matters).
+    var hasPending: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !pending.isEmpty
+    }
 
     init(queue: DispatchQueue, timeout: TimeInterval = 10) {
         self.queue = queue
@@ -251,9 +266,89 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     private var eventHandler: EngineEventHandler?
     // TorrentID -> handle object, queue-confined like everything above.
     private var torrents: [TorrentID: LibTorrentTorrent] = [:]
-    // The ~100 ms alert-popping timer (decision 2a-Q3(b)). Armed in start(),
-    // cancelled in stop(); queue-confined like everything above.
+    // The 200 ms alert-popping timer (decision 2a-Q3(b); cadence raised from
+    // ~100 ms by the 2026-12-27 idle-CPU requirement). Armed in start(),
+    // cancelled in stop() — AND cancelled by the idle gate below whenever no
+    // torrent needs attention and no resume-data request is pending;
+    // queue-confined like everything above.
     private var alertTimer: DispatchSourceTimer?
+
+    // Idle-CPU gating (2026-12-27 requirement: "only run the timer when there
+    // is at least one active torrent"): the torrents the alert loop must keep
+    // running FOR. Queue-confined. CONSERVATIVE BY DESIGN (over-approximates
+    // "active" — a stale `true` costs CPU, a stale `false` would STARVE the
+    // loop, so every uncertain path inserts):
+    //  - an add seeds the set from ONE status probe (skipped only for a
+    //    torrent that is DEFINITIVELY idle: paused AND not auto-managed —
+    //    the hard-stop shape libtorrent's queue manager never touches);
+    //  - every state-affecting mutation (LibTorrentTorrent's pause/resume/
+    //    setAutoManage/queue-position/file-selection hooks, via
+    //    `noteTorrentMutation`) inserts its torrent — with a bounded stale
+    //    re-probe (`staleProbes`), because libtorrent's mutators are async
+    //    and the seeding read can be pre-mutation;
+    //  - drained alerts maintain it: a stateChanged/torrentFinished alert
+    //    inserts (state_t carries no paused — such an alert IS active work);
+    //    a torrentPaused alert re-probes and removes ONLY on a definitive
+    //    idle observation (a soft pause reads .queued — auto-managed,
+    //    queue-manager-eligible — and MUST stay: the queue manager may start
+    //    it with no user action, and that promotion arrives as an alert this
+    //    loop must drain).
+    // Removal from the set happens ONLY on a positive definitely-idle
+    // observation or removal of the torrent — never on a guess. The set
+    // emptying (with no pending resume request) is what cancels the timer;
+    // `wakeAlertLoop()` re-arms it from every mutation.
+    private var needsAttention: Set<TorrentID> = []
+
+    /// The alert-loop cadence in seconds (200 ms — the 2026-12-27 idle-CPU
+    /// requirement, raised from 100 ms; the rename-latency doubling this
+    /// causes was reviewed and ruled harmless). Exposed for the unit pin
+    /// `testAlertDrainIntervalIs200Milliseconds` (reading the static never
+    /// touches the bridge — no session needed in tests).
+    static let alertTimerInterval: TimeInterval = 0.2
+
+    /// Ids whose attention-set membership was seeded by a MUTATION or an add
+    /// (not by an alert), with the number of re-probes still allowed
+    /// (idle-CPU gating). WHY THIS EXISTS: libtorrent's mutators are
+    /// ASYNCHRONOUS (LibTorrentTorrent's header), so a status probe taken
+    /// immediately after the bridge call can read the PRE-mutation state —
+    /// and the ambiguous middle read (paused + auto-managed = "queued")
+    /// must not resolve on a possibly-stale observation. Each drain
+    /// re-probes these ids (one status query per id per tick, bounded):
+    ///  - a DEFINITE idle read (paused && !autoManaged) -> drop from the
+    ///    attention set (this is what disarms the loop for a library
+    ///    restored hard-stopped at launch: restoreLibrary's
+    ///    setAutoManage(false) posts no torrent_paused_alert, so the alert
+    ///    path alone would never drop it);
+    ///  - a DEFINITE active read (not paused) -> keep watching (alerts
+    ///    maintain it from here);
+    ///  - the ambiguous queued read -> re-probe up to `staleProbeBudget`
+    ///    drains (2 s at the 200 ms cadence), then resolve to KEEP
+    ///    (queued = queue-manager-eligible; keeping is the conservative,
+    ///    never-starving direction).
+    private var staleProbes: [TorrentID: Int] = [:]
+
+    /// How many drains a stale probe may take on the ambiguous queued read
+    /// before resolving to KEEP (10 x 200 ms = 2 s — comfortably longer
+    /// than libtorrent's async mutator latency, bounded so a genuinely
+    /// queued torrent costs at most 10 extra single-torrent probes).
+    private static let staleProbeBudget = 10
+
+    /// Mutation hook handed to every `LibTorrentTorrent` this engine creates
+    /// (idle-CPU gating): the handle calls it ON THE ENGINE'S SERIAL QUEUE
+    /// after a state-affecting bridge mutation. The second parameter marks
+    /// whether the mutation makes the torrent worth watching (true for
+    /// pause/resume/auto-manage/queue-position/file-selection — every one of
+    /// which can start, stop, or complete work); `saveResumeData` passes
+    /// false — the resume REQUEST itself holds the gate via
+    /// `ResumeRequestRegistry.hasPending`, and inserting the torrent would
+    /// keep the loop armed past the quit-path blob saves forever. The
+    /// closure captures the engine WEAKLY: the engine owns the handles, so a
+    /// strong capture would be a retain cycle.
+    private func makeMutationHook() -> @Sendable (TorrentID, Bool) -> Void {
+        { [weak self] id, marksAttention in
+            self?.noteTorrentMutation(id, marksAttention: marksAttention)
+        }
+    }
 
     // Piece 2j: correlates save_resume_data alerts with the pending
     // saveResumeData() requests they answer (see ResumeRequestRegistry).
@@ -397,6 +492,10 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 // per-torrent resume blobs persisted in the resume directory,
                 // which the next session can be re-added from.
                 self.torrents = [:]
+                // Idle-CPU gating: the attention set and its pending stale
+                // probes die with the session.
+                self.needsAttention = []
+                self.staleProbes = [:]
                 continuation.resume()
             }
         }
@@ -407,7 +506,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     func setEventHandler(_ handler: EngineEventHandler?) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
-                // Piece 2f lands the delivery side: the ~100 ms alert-popping
+                // Piece 2f lands the delivery side: the 200 ms alert-popping
                 // loop on this queue maps bridge alerts onto EngineEvent values
                 // and hops them to @MainActor (decision 2a-Q3(b), and the
                 // plain-closures choice recorded in EngineEvent.swift). Storing
@@ -442,7 +541,31 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 }
                 self.torrents[id] = LibTorrentTorrent(
                     id: id, session: session, queue: self.queue,
-                    resumeRegistry: self.resumeRegistry)
+                    resumeRegistry: self.resumeRegistry,
+                    onMutation: self.makeMutationHook())
+                // ".part" naming — ADD-TIME pass (2026-12-27 idle-CPU
+                // hardening): reconcile the file names SYNCHRONOUSLY here,
+                // not only on the add_torrent_alert's drain. Why: a paused
+                // add is auto-managed by default (the .queued shape), and
+                // libtorrent's auto manager resumes auto-managed torrents
+                // within the active limits (session_impl auto_manage_torrents:
+                // set_paused(false)) — a born-complete torrent can finish
+                // checking before the first drain ever runs, and the drain's
+                // pass would then see complete=true and plan NOTHING (the
+                // ".part" apply is keyed on incomplete) — the files would
+                // stay under their canonical names. Running the pass at add
+                // time (metadata is immediate for a file add; a magnet is a
+                // no-op here until metadata_received_alert re-triggers the
+                // drain pass) puts the rename on the wire before the auto
+                // manager can complete anything. Idempotent: the drain pass
+                // re-plans from CURRENT names and finds nothing left to do.
+                self.enforcePartNaming(id)
+                // Idle-CPU gating: the add ALWAYS wakes the loop (the
+                // add_torrent_alert must be drained — it delivers
+                // EngineEvent.torrentAdded and is the pass's backstop),
+                // and seeds the attention set from ONE status probe unless
+                // the add is definitively idle (paused AND not auto-managed).
+                self.noteAddedTorrent(id)
                 continuation.resume(returning: id)
             }
         }
@@ -469,7 +592,17 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 }
                 self.torrents[id] = LibTorrentTorrent(
                     id: id, session: session, queue: self.queue,
-                    resumeRegistry: self.resumeRegistry)
+                    resumeRegistry: self.resumeRegistry,
+                    onMutation: self.makeMutationHook())
+                // Same add-time ".part" pass as addTorrent above — for a
+                // metadata-less magnet it is a no-op (the pass's hasMetadata
+                // guard skips it); metadata_received_alert re-triggers the
+                // drain pass when the names appear.
+                self.enforcePartNaming(id)
+                // Same wake + seed rule as addTorrent above (a magnet add
+                // posts add_torrent_alert too — the torrentAdded event and
+                // the pass's backstop ride that drain).
+                self.noteAddedTorrent(id)
                 continuation.resume(returning: id)
             }
         }
@@ -495,6 +628,12 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                     return
                 }
                 self.torrents[id] = nil
+                // Idle-CPU gating: a removed torrent can never need attention
+                // again — drop it so the gate can settle (removing the LAST
+                // watched torrent leaves the loop to cancel itself at the
+                // next drain; nothing new needs draining, so no wake here).
+                self.needsAttention.remove(id)
+                self.staleProbes[id] = nil
                 continuation.resume()
             }
         }
@@ -525,15 +664,19 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
 
     // MARK: - Alerts + event loop (piece 2f)
 
-    /// Arms the ~100 ms alert-popping timer on the engine's serial queue.
+    /// Arms the 200 ms alert-popping timer on the engine's serial queue.
     ///
     /// Decision 2a-Q3(b): one serial queue owns all libtorrent/bridge access
     /// and an internal timer pops alerts — the canonical libtorrent polling
-    /// pattern. Must be called on `queue`.
+    /// pattern. Must be called on `queue`. Unconditional arming (start()'s
+    /// call): the FIRST drain evaluates the idle gate and cancels the timer
+    /// again when nothing needs it — one wasted tick per session start is the
+    /// deliberate price of never having to guess at arm time.
     private func armAlertTimer() {
         stopAlertTimer()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        let interval = Self.alertTimerInterval
+        timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in
             // Fires on `queue`, so the single-queue rule holds.
             self?.drainAlerts()
@@ -542,25 +685,140 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         alertTimer = timer
     }
 
+    /// Re-arms a CANCELLED alert loop from a mutation (idle-CPU gating,
+    /// 2026-12-27). Must be called on `queue`. Arms ONLY when no timer
+    /// exists — an already-armed loop keeps its schedule (re-arming on every
+    /// mutation would push the deadline forward and starve the drain under a
+    /// burst of mutations). A no-op when the session is not running.
+    private func wakeAlertLoop() {
+        guard session != nil, alertTimer == nil else { return }
+        armAlertTimer()
+    }
+
+    /// The idle gate (2026-12-27 requirement): called at the END of every
+    /// drain (on `queue`, after the attention set has been maintained by the
+    /// alerts this drain saw). Cancels the timer when NOTHING needs it — no
+    /// watched torrent AND no pending resume-data request — so an idle
+    /// library costs zero timer wake-ups. Every cancellation has a wake path
+    /// back (see `needsAttention`'s doc and `wakeAlertLoop`).
+    private func reevaluateAlertGate() {
+        guard needsAttention.isEmpty, !resumeRegistry.hasPending else { return }
+        stopAlertTimer()
+    }
+
     /// Cancels the alert timer. Must be called on `queue`.
     private func stopAlertTimer() {
         alertTimer?.cancel()
         alertTimer = nil
     }
 
+    /// Seeds the attention set from ONE status probe for a freshly added
+    /// torrent, then wakes the loop. Must be called on `queue` (from the
+    /// add paths). The probe is the ONE per-torrent status query the gate
+    /// pays — never a per-tick one: the set is then maintained by alerts
+    /// (drainAlerts) and mutations (`noteTorrentMutation`).
+    private func noteAddedTorrent(_ id: TorrentID) {
+        if let status = session?.status(forTorrent: id),
+           // Definitively idle = paused AND not auto-managed (the hard-stop
+           // shape): libtorrent's queue manager never starts such a torrent,
+           // so nothing can change without an engine mutation (which wakes).
+           // EVERYTHING else — active, or paused-but-auto-managed (reads
+           // .queued: queue-manager-eligible, may be promoted with no user
+           // action) — is watched, with a bounded stale re-probe (the add's
+           // flag state can still be in flux; see `staleProbes`).
+           !(status.paused && !status.autoManaged) {
+            needsAttention.insert(id)
+            staleProbes[id] = Self.staleProbeBudget
+        }
+        wakeAlertLoop()
+    }
+
+    /// The mutation hook's engine side (idle-CPU gating). Must be called on
+    /// `queue` (the hook is invoked from inside LibTorrentTorrent's
+    /// queue.async blocks). Inserts the torrent into the attention set when
+    /// the mutation can start/stop/complete work, then wakes the loop —
+    /// this is the wake-on-mutation half of the gate: it is what makes a
+    /// paused-only library converge (a resume/pause/stop on ANY torrent
+    /// re-arms the drain, whose alerts re-maintain the set and re-deliver
+    /// events to the UI's wake-up refreshes).
+    private func noteTorrentMutation(_ id: TorrentID, marksAttention: Bool) {
+        if marksAttention, torrents[id] != nil {
+            needsAttention.insert(id)
+            // Bounded stale re-probe: the mutation is asynchronous inside
+            // libtorrent, so this insert may rest on a pre-mutation read —
+            // the drains re-probe until the state is definite (see
+            // `staleProbes`). This is what disarms the loop after a
+            // hard-stop flow that posts no torrent_paused_alert (e.g.
+            // restoreLibrary's setAutoManage(false) on a paused add).
+            staleProbes[id] = Self.staleProbeBudget
+        }
+        wakeAlertLoop()
+    }
+
+    /// One round of the stale probes (idle-CPU gating). Must be called on
+    /// `queue` (from drainAlerts). Resolves each pending id per the
+    /// `staleProbes` doc: definite idle -> drop from the attention set;
+    /// definite active -> keep; ambiguous queued -> re-probe within the
+    /// budget, then keep. A vanished torrent's probe is dropped (the
+    /// attention set entry goes with it — removeTorrent already handles the
+    /// normal removal path; this covers a removal racing the probe).
+    private func resolveStaleProbes() {
+        guard !staleProbes.isEmpty else { return }
+        var resolved: [TorrentID] = []
+        for (id, remaining) in staleProbes {
+            guard let status = session?.status(forTorrent: id) else {
+                needsAttention.remove(id)
+                resolved.append(id)
+                continue
+            }
+            if status.paused && !status.autoManaged {
+                // Definitively idle — the hard-stop shape.
+                needsAttention.remove(id)
+                resolved.append(id)
+            } else if !status.paused {
+                // Definitively active work — the alerts maintain it now.
+                resolved.append(id)
+            } else if remaining <= 1 {
+                // Budget spent on the ambiguous queued read — resolve to
+                // KEEP (conservative: queue-eligible stays watched).
+                resolved.append(id)
+            } else {
+                staleProbes[id] = remaining - 1
+            }
+        }
+        for id in resolved { staleProbes[id] = nil }
+    }
+
     /// Pops the session's pending alerts and delivers the mapped events.
     ///
-    /// Runs on the engine's serial queue. Alerts are popped whether or not a
-    /// handler is registered: libtorrent's alert queue is bounded and drops
-    /// alerts when it overflows, so draining unconditionally keeps it bounded.
-    /// With no handler registered the mapped events are simply discarded.
+    /// Runs on the engine's serial queue. WHILE ARMED, alerts are popped
+    /// whether or not a handler is registered: libtorrent's alert queue is
+    /// bounded and drops alerts when it overflows, so draining keeps it
+    /// bounded; with no handler registered the mapped events are simply
+    /// discarded. The idle-CPU gate (2026-12-27) cancels the LOOP only when
+    /// nothing needs draining (empty attention set + no pending resume
+    /// request) — and every cancellation has a wake path (add / mutation /
+    /// resume-request registration re-arm via `wakeAlertLoop`), so a
+    /// disarmed loop cannot strand alerts: whatever arrives meanwhile is
+    /// popped at the next wake, and a library that generates no alerts and
+    /// sees no mutations has nothing to strand.
     private func drainAlerts() {
         guard let session = session else { return }
         // The bridge copies every fact out of each libtorrent alert *within*
         // the pop — the session owns those objects and they stay valid only
         // until the next pop — so the LTAlerts below outlive the call safely.
         let alerts = session.popAlerts()
-        guard !alerts.isEmpty else { return }
+        guard !alerts.isEmpty else {
+            // An EMPTY pop still resolves the stale probes and evaluates
+            // the gate: the attention set can empty without an alert (the
+            // stale probes resolving a mutation-seeded insert to definitely
+            // idle, or removeTorrent dropping the last watched torrent),
+            // and a quiet post-mutation library is EXACTLY the state where
+            // the cancellation has to get its chance to run.
+            resolveStaleProbes()
+            reevaluateAlertGate()
+            return
+        }
         var events: [EngineEvent] = []
         events.reserveCapacity(alerts.count)
         // ".part" naming (Enhancement, 2026-12-27): the torrents this pop
@@ -573,7 +831,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
         // enforcePartNaming; libtorrent renames no files by itself), so
         // including the kind would make each failed rename re-trigger the
         // pass in the very drain that produced the failure — a self-sustaining
-        // retry loop (~10 Hz on the alert timer) of stderr spam and disk-job
+        // retry loop (~5 Hz on the alert timer) of stderr spam and disk-job
         // churn for as long as the condition holds (e.g. permission denied),
         // with no external cause ever changing. The failure is still reported
         // honestly (mapAlert -> EngineEvent.sessionLog + stderr). The retry
@@ -602,6 +860,36 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
             if let id, torrents[id] != nil, alert.kind != .fileRenameFailed {
                 touchedIDs.insert(id)
             }
+            // Idle-CPU gating (2026-12-27): maintain the attention set from
+            // the alerts themselves — this is what lets the loop cancel
+            // itself once the library is definitively idle, and stay armed
+            // while anything can still change.
+            //  - stateChanged / torrentFinished: libtorrent's state_t set
+            //    carries NO paused case (a pause reads through the handle
+            //    flags, not state_t), so such an alert IS active work —
+            //    insert (also re-inserts a torrent the queue manager started
+            //    with no user action: the promotion chain stays observable).
+            //  - torrentPaused: the one alert that can mean "definitively
+            //    idle" — but only on a POSITIVE probe (paused && not
+            //    auto-managed). A soft pause reads .queued (auto-managed,
+            //    queue-eligible) and MUST stay watched: the queue manager may
+            //    promote it later with no user action, and that promotion's
+            //    state_changed alert can only be drained by this loop. The
+            //    probe costs one status query per pause transition — never
+            //    per tick.
+            if let id, torrents[id] != nil {
+                switch alert.kind {
+                case .stateChanged, .torrentFinished:
+                    needsAttention.insert(id)
+                case .torrentPaused:
+                    if let status = session.status(forTorrent: id),
+                       status.paused && !status.autoManaged {
+                        needsAttention.remove(id)
+                    }
+                default:
+                    break
+                }
+            }
             // Piece 2j: the two resume-data kinds are handled here rather
             // than by mapAlert — the blob must be correlated to its pending
             // request and persisted BEFORE the event is emitted, because
@@ -621,17 +909,30 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
                 }
             }
         }
+        // Idle-CPU gating: resolve the mutation-seeded stale probes (this
+        // drain's tick IS their re-probe) BEFORE the gate evaluates — a
+        // probe that resolves to definitely-idle is what lets an
+        // otherwise-idle library cancel the timer.
+        resolveStaleProbes()
         // ".part" naming pass: every torrent this pop touched gets its
         // incomplete-file names reconciled (apply ".part" while incomplete,
         // rename back at completion). Alert-driven, NOT polled: every state
         // transition libtorrent makes posts state_changed_alert, so
         // completion — the moment the rename-back must happen — always
-        // arrives here; a fresh add always posts add_torrent_alert; a magnet
-        // always posts metadata_received_alert. No periodic sweep means no
+        // arrives here; a magnet always posts metadata_received_alert. A
+        // fresh add ALSO runs the pass synchronously in its add path (see
+        // addTorrent/addMagnet — the auto manager can finish a born-complete
+        // paused add before this drain ever runs, and the apply is keyed on
+        // incomplete); this drain is the add-time pass's backstop and the
+        // re-trigger for every later transition. No periodic sweep means no
         // idle CPU cost (the 2026-12-27 idle-CPU finding).
         for id in touchedIDs {
             enforcePartNaming(id)
         }
+        // Idle gate (2026-12-27): evaluated AFTER the attention set has been
+        // maintained by this drain's alerts — cancels the timer only when
+        // nothing is left to watch and no resume-data request is pending.
+        reevaluateAlertGate()
         guard !events.isEmpty, let handler = eventHandler else { return }
         // Decision 2a-Q3(b) + EngineEvent.swift: delivery is a plain
         // @MainActor handler closure, NOT an AsyncStream. One Task per pop
@@ -649,15 +950,18 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// (PartFileNaming — the rule, the completion predicate and the
     /// investigation record live there).
     ///
-    /// Runs on the engine's serial queue from drainAlerts. The pass is
-    /// IDEMPOTENT by construction: the plan is computed from the CURRENT
-    /// names libtorrent reports (which survive restarts through the resume
-    /// data's "mapped_files" — write_resume_data.cpp:204, imported at add,
-    /// torrent.cpp:2050), so re-running it on an already-correct state plans
-    /// nothing, and a pass interrupted by quit is simply re-planned on the
-    /// next trigger (any alert for the torrent OTHER than its own rename-
-    /// failure alert, at latest the next state_changed when the torrent
-    /// completes).
+    /// Runs on the engine's serial queue from TWO callers: the ADD paths
+    /// (synchronously, right after the torrent is registered — see
+    /// addTorrent/addMagnet for why the auto manager makes an add-time pass
+    /// necessary) and drainAlerts (the alert-driven backstop / re-trigger).
+    /// The pass is IDEMPOTENT by construction: the plan is computed from the
+    /// CURRENT names libtorrent reports (which survive restarts through the
+    /// resume data's "mapped_files" — write_resume_data.cpp:204, imported at
+    /// add, torrent.cpp:2050), so re-running it on an already-correct state
+    /// plans nothing, and a pass interrupted by quit is simply re-planned on
+    /// the next trigger (any alert for the torrent OTHER than its own
+    /// rename-failure alert, at latest the next state_changed when the
+    /// torrent completes).
     ///
     /// Failure honesty: a rename the bridge refuses (unknown torrent, no
     /// metadata, bad index — all programming errors here) is logged to
@@ -667,7 +971,7 @@ final class LibTorrentEngine: TorrentEngine, @unchecked Sendable {
     /// NEXT EXTERNAL alert — the failure alert itself deliberately does NOT
     /// re-trigger this pass (drainAlerts excludes it from touchedIDs), so a
     /// persistently failing rename logs once per external trigger instead of
-    /// re-attempting ~10 times a second forever. The retry still happens
+    /// re-attempting ~5 times a second forever. The retry still happens
     /// because the current name is still unrenamed, so the plan still
     /// contains it whenever ANY other alert arrives (state change, resume,
     /// re-add — completion always posts state_changed_alert). The torrent

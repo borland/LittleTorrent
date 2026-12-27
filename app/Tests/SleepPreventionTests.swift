@@ -475,6 +475,110 @@ final class SleepPreventionTests: XCTestCase {
         XCTAssertEqual(runner.endedTokens.count, 1)
     }
 
+    // MARK: - Idle-CPU gating (2026-12-27 requirement)
+    //
+    // The setting-gated poll (SleepPrevention.swift's file header records
+    // the reading): the 5 s timer runs ONLY while the SETTING is one of the
+    // two enabling values — or while an assertion is still held and needs
+    // releasing. .never (the default) runs NO timer; a Settings-window mode
+    // change wakes the gate IMMEDIATELY via the preferences subscription
+    // (the 5 s poll is the backstop, not the mechanism, for setting
+    // changes). These pins assert the gate's DECISION (isPolling), never
+    // timer timing.
+
+    @MainActor
+    func testSleepPollIntervalIs5Seconds() {
+        // The cadence pin (1 s -> 5 s, the requirement's number).
+        XCTAssertEqual(SleepPreventionController.pollInterval, 5.0,
+                       "the sleep-prevention poll must run at 5 s — the "
+                       + "requirement's new cadence (was 1 s)")
+    }
+
+    @MainActor
+    func testPollGateTruthTableOverSettings() async throws {
+        // .never: start() evaluates synchronously but arms NO timer — the
+        // big idle win (the default setting).
+        let neverWired = try makeWiredController(
+            runner: RecordingAssertionRunner(), mode: .never)
+        neverWired.controller.start()
+        XCTAssertFalse(neverWired.controller.isPolling,
+                       ".never runs NO poll timer — the setting gate")
+        neverWired.controller.detach()
+
+        // The two enabling values arm the timer EVEN with an empty library:
+        // the poll IS the detection mechanism for the transition INTO the
+        // enabled states — a design that polled only while the condition
+        // already held could never detect its own start (the file header's
+        // non-self-defeating argument).
+        for mode in [SleepPreventionMode.downloading,
+                     .downloadingOrSeeding] {
+            let wired = try makeWiredController(
+                runner: RecordingAssertionRunner(), mode: mode)
+            wired.controller.start()
+            XCTAssertTrue(wired.controller.isPolling,
+                          "\(mode) must poll — the detection mechanism")
+            wired.controller.detach()
+        }
+    }
+
+    @MainActor
+    func testModeChangeFromNeverWakesThePollGate() async throws {
+        // The wake subscription: a .never library runs no timer, so WITHOUT
+        // the wake a flip to .downloading could never re-arm — the gate
+        // would starve. The subscription makes the flip effective IMMEDIATELY
+        // (bounded poll below gives the Task hop margin; a mutation that
+        // drops the subscription fails HERE, by name).
+        let wired = try makeWiredController(
+            runner: RecordingAssertionRunner(), mode: .never)
+        wired.controller.start()
+        XCTAssertFalse(wired.controller.isPolling,
+                       "precondition: .never armed no timer")
+        wired.preferences.update(sleepPreventionMode: .downloading)
+        let deadline = Date().addingTimeInterval(2)
+        while !wired.controller.isPolling, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(wired.controller.isPolling,
+                      "a Settings-window mode change must wake the gate "
+                      + "immediately (the preferences subscription), not wait "
+                      + "for a timer the .never gate cancelled")
+        wired.controller.detach()
+    }
+
+    @MainActor
+    func testNeverModeWithHeldAssertionReleasesThenStopsPolling() async throws {
+        // The release side of the gate: an assertion held under .downloading
+        // keeps the poll armed EVEN AFTER the setting flips to .never, until
+        // the next evaluation releases it — then the gate cancels the timer
+        // in the same pass. A held-then-.never library converges to
+        // no-assertion + no-timer without depending on any wake path.
+        let runner = RecordingAssertionRunner()
+        let wired = try makeWiredController(runner: runner, mode: .downloading)
+        let id = try await wired.viewModel.add(
+            torrentData: Data("fake-torrent".utf8))
+        let torrent = await wired.engine.torrent(id: id) as? FakeTorrent
+        torrent?.setStatus(makeFakeStatus(name: "downloader", state: .downloading))
+        await wired.viewModel.refreshStatuses()
+        wired.controller.start()
+        XCTAssertEqual(runner.beganReasons.count, 1,
+                       "precondition: the downloading torrent holds")
+        XCTAssertTrue(wired.controller.isPolling,
+                      "precondition: .downloading polls")
+
+        // The setting flips to .never while the assertion is held.
+        wired.preferences.update(sleepPreventionMode: .never)
+        let deadline = Date().addingTimeInterval(2)
+        while runner.endedTokens.isEmpty || wired.controller.isPolling,
+              Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(runner.endedTokens.count, 1,
+                       "the held assertion must be released once the setting is .never")
+        XCTAssertFalse(wired.controller.isPolling,
+                       "with nothing held and .never set, the gate cancels the timer")
+        wired.controller.detach()
+    }
+
     @MainActor
     func testReasonTextCoversEveryMode() {
         for mode in SleepPreventionMode.allCases {

@@ -520,8 +520,11 @@ final class PreferencesModel: ObservableObject {
     /// testSleepModeChangeNeverClobbersOtherHolders.
     ///
     /// The sleep-prevention watcher (SleepPrevention.swift) observes this
-    /// model's published `preferences` — a picker change takes effect on
-    /// the watcher's next ~1 s evaluation, with no window required.
+    /// model's published `preferences` via a Combine subscription — a
+    /// picker change wakes the watcher IMMEDIATELY (the idle-CPU gate,
+    /// 2026-12-27, cancels its poll timer under .never, so the wake is the
+    /// mechanism, not the ~5 s poll; the poll is the backstop), with no
+    /// window required.
     func update(sleepPreventionMode: SleepPreventionMode) {
         var merged = store.load()
         merged.sleepPreventionMode = sleepPreventionMode

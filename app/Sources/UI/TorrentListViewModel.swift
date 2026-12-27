@@ -31,9 +31,13 @@
 //    un-pause it, so the user's stop intent is not observably honored. The
 //    ORDER is load-bearing (2i mutation M6). Do not "simplify" this.
 //  - `startPolling()`/`stopPolling()` — a ~1 s main-actor timer calling
-//    `refreshStatuses()`. The timer is GUI-only sugar: tests call
-//    `refreshStatuses()` directly and assert on bounded polls, never on
-//    timer timing.
+//    `refreshStatuses()`, IDLE-GATED since the 2026-12-27 idle-CPU
+//    requirement: the timer runs only while `pollNeedsToRun` (any row
+//    active, queued, or not yet observed; an empty or all-hard-stopped
+//    library runs NO timer) and its refresh merges by EQUALITY (an unchanged
+//    pass emits no objectWillChange). See the Polling section's convergence
+//    audit. The timer is GUI-only sugar: tests call `refreshStatuses()`
+//    directly and assert on bounded polls, never on timer timing.
 //  - Row enablement (start/stop availability) is presentation and lives in
 //    RowPresentation.swift: Start/Pause derive from `TorrentState.isActive`;
 //    Stop derives from "not already hard-stopped" (`state != .paused`) — the
@@ -329,6 +333,10 @@ final class TorrentListViewModel: ObservableObject {
         guard !rows.contains(where: { $0.id == id }) else { return }
         rows.append(TorrentRow(id: id, name: "", progress: 0.0, state: nil,
                                savePath: savePath))
+        // Idle-CPU poll gate: the fresh row's nil state is "unknown = ON",
+        // so an add into an idle (or empty) library arms the timer here —
+        // convergence-audit path 1 (startPolling's doc).
+        updatePollGate()
     }
 
     // MARK: Removing
@@ -343,6 +351,9 @@ final class TorrentListViewModel: ObservableObject {
         rows.removeAll { $0.id == id }
         // A removed torrent cannot stay selected (improvement 2).
         selection.remove(id)
+        // Idle-CPU poll gate: an all-hard-stopped remainder switches the
+        // timer OFF here (convergence-audit path 2).
+        updatePollGate()
         // Library persistence: the record AND the engine's resume blob go
         // together — the list is the authority, so a removed torrent must
         // not come back on the next launch (TorrentLibraryStore.remove's
@@ -717,35 +728,117 @@ final class TorrentListViewModel: ObservableObject {
         return records
     }
 
-    // MARK: Polling (piece 3c)
+    // MARK: Polling (piece 3c; IDLE-GATED 2026-12-27)
 
     /// The ~1 s refresh timer, or `nil` when not polling. Main-actor only.
     private var pollTimer: Timer?
 
-    /// Starts the GUI refresh timer: every ~1 s it calls `refreshStatuses()`
-    /// on the main actor. Idempotent — calling it while already polling
-    /// replaces the existing timer.
+    /// Whether the refresh timer is currently scheduled. Internal (not
+    /// private) for the gate unit pins — observing the gate's DECISION, not
+    /// timer timing (the house rule: tests never assert on timer timing).
+    var isPolling: Bool { pollTimer != nil }
+
+    /// The poll gate's predicate (idle-CPU requirement, 2026-12-27: "only
+    /// run this timer when there is at least one active torrent"). Reads the
+    /// rows' OWN state facts — zero engine cost. The rule, and why each
+    /// case lands where it does:
+    ///  - EMPTY library -> OFF. Nothing to observe; the first add re-arms
+    ///    (see the convergence audit on `updatePollGate`).
+    ///  - Every row DEFINITIVELY idle (`.paused` — the hard-stop shape:
+    ///    paused AND not auto-managed, which libtorrent's queue manager
+    ///    never starts) -> OFF. This is the idle win.
+    ///  - ANY other row -> ON:
+    ///    - `.downloading`/`.seeding`/transitional states: the house
+    ///      `TorrentState.isActive` set — the requirement's "active
+    ///      torrent" (seeding INCLUDED: its rates change, the user's
+    ///      wording).
+    ///    - `.queued`: queue-ELIGIBLE — libtorrent may promote it with no
+    ///      user action (a finishing download frees a slot), and a soft
+    ///      `pause(id:)` reads `.queued` by design. A gate that ignored
+    ///      queued rows could never observe its own promotion — OFF here
+    ///      would starve the UI (see the convergence audit).
+    ///    - `nil` state: UNKNOWN (a fresh row whose first refresh pass has
+    ///      not landed) — unknown is never idle; ON until observed.
+    /// 🔴 GLOBAL-STATE discipline: reads `rows` (the FULL library), never
+    /// `visibleRows` — a filter hiding every active torrent must not stop
+    /// the poll (the footer's seam rule, LibraryTotals.swift).
+    var pollNeedsToRun: Bool {
+        !rows.isEmpty && rows.contains { $0.state != .paused }
+    }
+
+    /// Starts the GUI refresh machinery (piece 3c's contract, re-shaped by
+    /// the idle-CPU gate): ARMS the ~1 s refresh timer IF `pollNeedsToRun`
+    /// holds, and re-evaluates the gate on every later row change — the
+    /// timer self-cancels when the library goes definitively idle (the end
+    /// of `refreshStatuses`) and self-arms when it comes back (any mutation
+    /// or refresh re-evaluates). Idempotent: calling it while the gate is
+    /// ON keeps the existing timer (no restart churn).
     ///
-    /// The ~1 s interval is pinned by `testPollingTimerFiresRefreshWithoutManualCall`
-    /// (2026-12-26 selftest trim — the retired `uistate` scenario's
-    /// polling-smoke check asserted crash-safety only; the unit test asserts
-    /// the timer actually fires a refresh). Scenario code still calls
-    /// `refreshStatuses()` directly and asserts on bounded polls, never on
-    /// timer timing.
+    /// 🔴 CONVERGENCE AUDIT (every path that changes state OUTSIDE the
+    /// poll, and how the UI still converges — the gate's wake web):
+    ///  1. add/addMagnet (GUI, AE, restoreLibrary): `appendRow` re-evaluates
+    ///     the gate — the fresh row's nil state is "unknown = ON", so the
+    ///     timer arms; the engine's add alert ALSO wakes a refresh sooner
+    ///     (the attach() handler).
+    ///  2. remove: the row is dropped here; the gate re-evaluates (an
+    ///     all-hard-stopped remainder switches the poll OFF — correct: the
+    ///     removed torrent is gone from every observer).
+    ///  3. start/stop/pause (single + bulk): the ENGINE-side wake carries
+    ///     convergence — every one of these routes through a LibTorrent
+    ///     mutation that re-arms the engine's gated alert loop
+    ///     (LibTorrentEngine's wake-on-mutation), whose drained alerts
+    ///     deliver EngineEvents to the attach() handler, whose wake-up
+    ///     refresh lands the new state in the rows, whose gate re-evaluation
+    ///     arms this timer when the row turns active/queued.
+    ///  4. Engine-internal transitions (download completion, queue
+    ///     promotion by libtorrent's queue manager with NO user action):
+    ///     the promoting/finishing torrent was active or queued -> in the
+    ///     engine's attention set -> its drain is running -> the transition
+    ///     posts state_changed_alert -> drained -> event -> wake-up refresh
+    ///     -> rows update -> THIS gate re-evaluates. The promotion chain:
+    ///     the finishing download is active (gate ON, poll running) at the
+    ///     moment it completes; libtorrent promotes the queued torrent; the
+    ///     promotion alert wakes a refresh that shows it; the promoted
+    ///     downloader is active, so the gate stays ON. No link in the chain
+    ///     depends on a timer that could have been off.
+    ///  5. Library restore at launch: restoreLibrary -> appendRow per record
+    ///     -> gate ON (nil states) -> the first tick populates.
+    /// The ~1 s interval itself is unchanged and pinned by
+    /// `testPollingTimerFiresRefreshWithoutManualCall`; the gate's decision
+    /// table is pinned by `testPollGatePredicateOverRowStates` and
+    /// `testStartPollingArmsTimerOnlyWhenLibraryNeedsIt`.
     func startPolling() {
-        stopPolling()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) {
-            [weak self] _ in
-            // The timer fires on the main run loop; hop the async refresh
-            // back onto the main actor (the view model's isolation).
-            Task { await self?.refreshStatuses() }
-        }
+        updatePollGate()
     }
 
     /// Stops the refresh timer, if running. Safe to call when not polling.
     func stopPolling() {
         pollTimer?.invalidate()
         pollTimer = nil
+    }
+
+    /// The gate's arm/disarm half (idle-CPU gating): arms the ~1 s timer
+    /// when `pollNeedsToRun` holds and no timer exists; disarms when it does
+    /// not. Called from every point that can flip the predicate — the end
+    /// of `refreshStatuses`, `appendRow`, `remove`, `startPolling` — and
+    /// from the timer's own fire path via the refresh it triggers. The
+    /// timer's closure re-enters `refreshStatuses`, whose gate call may
+    /// invalidate the firing timer (all-hard-stopped library observed):
+    /// self-invalidation inside a Timer closure is legal and is exactly the
+    /// intended OFF transition.
+    private func updatePollGate() {
+        if pollNeedsToRun {
+            guard pollTimer == nil else { return }
+            pollTimer = Timer.scheduledTimer(
+                withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                // The timer fires on the main run loop; hop the async
+                // refresh back onto the main actor (the view model's
+                // isolation).
+                Task { await self?.refreshStatuses() }
+            }
+        } else {
+            stopPolling()
+        }
     }
 
     // MARK: Refresh
@@ -842,13 +935,39 @@ final class TorrentListViewModel: ObservableObject {
         for row in startingRows where !sessionTorrents.keys.contains(row.id) {
             merged.removeAll { $0.id == row.id }
         }
-        rows = merged
+        // IDLE-CPU equality gate (2026-12-27 requirement: "Only update the
+        // UI rows which have changed, using equatable"): the assignment —
+        // and with it the @Published objectWillChange emission every view
+        // re-renders for — happens ONLY when the merge actually changed
+        // something. TorrentRow is already Equatable; the comparison is one
+        // array-equality pass (cheap next to the engine round-trips this
+        // pass already paid). An unchanged pass still did its phase-1 reads
+        // (the engine remains the source of truth) — it simply does not
+        // churn the UI. Pinned by
+        // testUnchangedRefreshEmitsNoObjectWillChange.
+        // 🔴 The gate lives INSIDE the synchronous phase 2: no await added,
+        // no new `rows =` write site, the race invariant's three parts
+        // untouched.
+        if merged != rows {
+            rows = merged
+        }
         // Prune the selection to surviving rows (improvement 2): a torrent
-        // that vanished from the session must not stay selected.
+        // that vanished from the session must not stay selected. Equality-
+        // gated the same way — an unchanged pass must not emit for this
+        // either (@Published fires willSet on EVERY set, equal or not).
         if !selection.isEmpty {
             let alive = Set(merged.map(\.id))
-            selection = selection.intersection(alive)
+            let pruned = selection.intersection(alive)
+            if pruned != selection {
+                selection = pruned
+            }
         }
+        // Idle-CPU poll gate: re-evaluate AFTER the merge (the rows this
+        // pass just converged are the freshest facts the predicate can
+        // read — e.g. the last active torrent observed seeding->paused
+        // switches the timer OFF here; a newly observed downloader switches
+        // it ON). See startPolling's convergence audit.
+        updatePollGate()
     }
 }
 

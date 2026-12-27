@@ -49,13 +49,25 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
     // registers here; the engine's alert loop drains it when the matching
     // save_resume_data_alert arrives.
     private let resumeRegistry: ResumeRequestRegistry
+    // Idle-CPU gating (2026-12-27): the engine's wake-on-mutation hook
+    // (LibTorrentEngine.makeMutationHook — captures the engine weakly).
+    // Called ON THE ENGINE'S SERIAL QUEUE after a state-affecting bridge
+    // mutation, as (torrentID, marksAttention): re-arms the engine's gated
+    // alert loop and — when marksAttention — watches the torrent, so a
+    // mutation on an idle library converges (alerts drained, events
+    // delivered, ".part" pass re-triggered). The RATE-LIMIT mutators
+    // deliberately do NOT call it: a limit changes throttling only — no
+    // lifecycle state, no file naming, nothing the gate cares about.
+    private let onMutation: @Sendable (TorrentID, Bool) -> Void
 
     init(id: TorrentID, session: LTSession, queue: DispatchQueue,
-         resumeRegistry: ResumeRequestRegistry) {
+         resumeRegistry: ResumeRequestRegistry,
+         onMutation: @escaping @Sendable (TorrentID, Bool) -> Void) {
         self.id = id
         self.session = session
         self.queue = queue
         self.resumeRegistry = resumeRegistry
+        self.onMutation = onMutation
     }
 
     // MARK: Status (piece 2e — pulled forward from 2f; see header comment)
@@ -226,6 +238,10 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                         throwing: LibTorrentEngineError.fileSelectionFailed(id: self.id))
                     return
                 }
+                // Idle-CPU gating: the wanted-set changed — completion (and
+                // with it the ".part" rename-back) can now trigger
+                // differently; watch the torrent and wake the drain.
+                self.onMutation(self.id, true)
                 continuation.resume()
             }
         }
@@ -596,6 +612,11 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.pauseFailed(id: self.id))
                     return
                 }
+                // Idle-CPU gating: watch + wake. The drain's torrentPaused
+                // probe decides whether the torrent is DEFINITIVELY idle
+                // (hard stop — drop from the set) or queue-eligible (soft
+                // pause — keep watching).
+                self.onMutation(self.id, true)
                 continuation.resume()
             }
         }
@@ -611,6 +632,14 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                     continuation.resume(throwing: LibTorrentEngineError.resumeFailed(id: self.id))
                     return
                 }
+                // Idle-CPU gating: a resume can start work (or leave the
+                // torrent queued — both are "needs watching" until the
+                // drain's alerts prove otherwise). This is the wake path
+                // that makes `start(id:)` on an otherwise idle library
+                // converge: the resumed torrent's alerts are drained, the
+                // stateChanged event wakes the UI's refresh, and the UI's
+                // own poll gate re-arms from the refreshed rows.
+                self.onMutation(self.id, true)
                 continuation.resume()
             }
         }
@@ -645,6 +674,9 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                         id: self.id, operation: "moveQueuePosition"))
                     return
                 }
+                // Idle-CPU gating: a queue move can promote this (or another)
+                // torrent with no further user action — watch + wake.
+                self.onMutation(self.id, true)
                 continuation.resume()
             }
         }
@@ -664,6 +696,9 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                         id: self.id, operation: "setQueuePosition"))
                     return
                 }
+                // Idle-CPU gating: same promotion reasoning as
+                // moveQueuePosition.
+                self.onMutation(self.id, true)
                 continuation.resume()
             }
         }
@@ -683,6 +718,12 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                         id: self.id, operation: "setAutoManage"))
                     return
                 }
+                // Idle-CPU gating: auto-manage OFF makes a following pause
+                // read .paused (definitively idle — the drain's probe drops
+                // it); auto-manage ON makes a paused torrent queue-eligible
+                // (must stay watched). Either way: watch + wake, and let the
+                // drain's torrentPaused probe decide.
+                self.onMutation(self.id, true)
                 continuation.resume()
             }
         }
@@ -736,6 +777,14 @@ final class LibTorrentTorrent: Torrent, @unchecked Sendable {
                         error: LibTorrentEngineError.resumeDataRequestFailed(id: self.id))
                     return
                 }
+                // Idle-CPU gating: WAKE without marking attention — the
+                // registry's pending request holds the alert-loop gate for
+                // as long as the blob is in flight (its completing alert can
+                // ONLY be drained by the loop), and marking the torrent
+                // would keep the loop armed past the quit-path blob saves
+                // (the quit path requests blobs for hard-stopped torrents —
+                // precisely the idle library the gate exists to silence).
+                self.onMutation(self.id, false)
             }
         }
     }

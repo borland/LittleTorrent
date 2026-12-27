@@ -482,7 +482,7 @@ extension SelfTest {
     /// received it on the main thread.
     ///
     /// Two things keep this from passing vacuously:
-    ///  1. It waits for a real event produced by the ~100 ms alert-popping
+    ///  1. It waits for a real event produced by the 200 ms alert-popping
     ///     loop, so a timer that never pops (or a mask that starves the alert)
     ///     cannot pass.
     ///  2. The handler records `Thread.isMainThread` at delivery time, so a
@@ -632,7 +632,7 @@ extension SelfTest {
     ///     using the per-torrent blobs check (3) persisted — which check (2)
     ///     already proved works.
     ///
-    /// The saveResumeData() completion arrives through the same ~100 ms
+    /// The saveResumeData() completion arrives through the same 200 ms
     /// alert-popping loop as 2f's events, on the engine's serial queue —
     /// never on the caller's thread. No @MainActor delivery is asserted
     /// here, so the DispatchSemaphore bridge is used, as in the
@@ -720,14 +720,15 @@ extension SelfTest {
                     }
 
                     // ".part" naming (Enhancement, 2026-12-27): wait until
-                    // the engine's alert-driven pass has renamed the
-                    // fixture's files. files() reports CURRENT names
+                    // the engine's naming pass has renamed the fixture's
+                    // files. files() reports CURRENT names
                     // (TorrentFile.name — LibTorrentTorrent.mapFile maps
                     // LTFile.currentName), so the ".part" suffix is
                     // observable at the ENGINE level, not just on disk
                     // (nothing is on disk here — the fixture has no data).
-                    // The add_torrent_alert trigger makes this near-
-                    // immediate; the bound keeps a broken trigger a failure.
+                    // The add-time pass (and the add_torrent_alert drain
+                    // behind it) makes this near-immediate; the bound keeps
+                    // a broken trigger a failure.
                     var partWaited = 0.0
                     var partNames: [TorrentFile] = []
                     while partWaited < 4 {

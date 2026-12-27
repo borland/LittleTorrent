@@ -18,14 +18,34 @@
 //     false→true, NEVER stack on true→true (one assertion for the whole
 //     downloading period), end on true→false, release on quit. Unit-tested
 //     with a recording fake — no system power state involved.
-//  3. `SleepPreventionController` — the PROCESS-WIDE wiring: owns a ~1 s
+//  3. `SleepPreventionController` — the PROCESS-WIDE wiring: owns a 5 s
 //     poll (the view model's own polling shape) that reads the view model's
 //     FULL library rows and drives the keeper. AppSessionHolder retains it
 //     for the process lifetime — the assertion survives the main window
 //     closing (req-1's windowless-download semantics; the AppSessionHolder
 //     precedent — a window-scoped watcher would drop the assertion with
 //     the window, which is WRONG: downloads keep running windowless).
+//
+// IDLE-CPU GATING (2026-12-27 requirement: "Change this to 5 seconds, also
+// only when downloading/downloading-or-seeding, per the configuration
+// setting"): the poll runs ONLY while the SETTING is one of the two
+// enabling values (.downloading / .downloadingOrSeeding) — .never (the
+// default) runs NO timer at all. The requirement's phrase names the two
+// SETTING values, not a live-state condition, and the setting-gated reading
+// is the only non-self-defeating one: the poll IS the detection mechanism
+// for the transition into "downloading" — a design that polled only while
+// the condition already held could never detect its own start. The one
+// live-state clause in the gate is the RELEASE side: while an assertion is
+// HELD, the poll keeps running even under .never, so the held assertion is
+// released on the next tick instead of lingering (a held-then-.never library
+// converges to no-timer + no-assertion without depending on the wake path).
+// A Settings-window mode change wakes the gate IMMEDIATELY (the controller
+// subscribes to the preferences model's published `preferences`) — the 5 s
+// poll is the backstop for ROW changes (a download starting/finishing takes
+// effect within ~5 s + the view model's own ~1 s tick), not for setting
+// changes.
 
+import Combine
 import Foundation
 
 // MARK: - Assertion runner seam
@@ -144,7 +164,7 @@ enum SleepPreventionCondition {
 ///                                       assertion for the whole
 ///                                       downloading period; a stacking
 ///                                       machine would leak one assertion
-///                                       per ~1 s poll tick)
+///                                       per poll tick)
 ///   false        yes           end    (true→false: release)
 ///
 /// `release()` is the quit-side end: ends whatever is held, no-op when
@@ -196,8 +216,12 @@ final class SleepAssertionKeeper {
 /// The sleep-prevention WATCHER: process-wide (AppSessionHolder retains it
 /// for the process lifetime — closing the main window must NOT drop the
 /// assertion, because downloads keep running windowless: req-1's semantics,
-/// the AppSessionHolder precedent), polling on the view model's own ~1 s
-/// cadence and driving the keeper.
+/// the AppSessionHolder precedent), polling on a 5 s cadence and driving
+/// the keeper. IDLE-GATED (2026-12-27): the poll runs only while the
+/// SETTING enables sleep prevention (.downloading / .downloadingOrSeeding)
+/// or an assertion is still held and needs releasing — see the file header's
+/// gating note for why the setting-gated reading is the non-self-defeating
+/// one.
 ///
 /// 🔴 GLOBAL-STATE SEAM (the footer's discipline, LibraryTotals.swift): the
 /// condition reads `viewModel.rows` — the FULL library — NEVER
@@ -207,23 +231,27 @@ final class SleepAssertionKeeper {
 /// filter-independence wiring test (rewiring `refresh()` to `visibleRows`
 /// fails it by name).
 ///
-/// Event source (decision, 2026-12-27): the view model's `rows` are already
-/// refreshed every ~1 s by ITS polling timer (`startPolling`, called once
-/// at bootstrap; the timer lives on the view model, which AppSessionHolder
-/// retains — so it keeps firing with the window CLOSED). This controller
-/// runs its OWN ~1 s timer (the view model's `startPolling` shape: Timer +
-/// Task hop to the main actor) and READS the current rows each tick — no
-/// engine-surface change was needed (the frozen `TorrentStatus` already
-/// carries per-torrent state), no Combine subscription, and NO new awaits
-/// anywhere near the refresh-race invariant (refreshStatuses is untouched;
-/// the controller only reads `rows`). Mode changes made in the Settings
-/// window ride the same poll: `refresh()` re-reads the published
-/// preferences every tick, so a picker change takes effect within ~1 s
-/// with no window and no subscription.
+/// Event source (decision, 2026-12-27; amended by the idle-CPU gate): the
+/// view model's `rows` are refreshed by ITS polling timer (`startPolling`,
+/// called once at bootstrap — itself idle-gated since the same
+/// requirement, but the gate's wake web keeps it converging; the timer
+/// lives on the view model, which AppSessionHolder retains — so it keeps
+/// firing with the window CLOSED). This controller runs its OWN 5 s timer
+/// (the view model's `startPolling` shape: Timer + Task hop to the main
+/// actor) and READS the current rows each tick — no engine-surface change
+/// was needed (the frozen `TorrentStatus` already carries per-torrent
+/// state), and NO new awaits anywhere near the refresh-race invariant
+/// (refreshStatuses is untouched; the controller only reads `rows`).
+/// Mode changes made in the Settings window wake the gate IMMEDIATELY:
+/// the controller subscribes to `preferencesModel.$preferences` and
+/// re-evaluates on every published change (the Task hop lands the NEW
+/// value — @Published fires willSet, so the sink itself must not read the
+/// model synchronously). The 5 s poll is the backstop, not the mechanism,
+/// for setting changes.
 ///
-/// Worst-case assertion-start latency is ~2 s (the view model's tick lands
-/// the state, this controller's next tick reads it) — immaterial for sleep
-/// prevention, and the boot path closes the gap: `start()` evaluates
+/// Worst-case assertion-start latency is ~6 s (the view model's ~1 s tick
+/// lands the state, this controller's 5 s tick reads it) — immaterial for
+/// sleep prevention, and the boot path closes the gap: `start()` evaluates
 /// SYNCHRONOUSLY once, and AppSessionHolder wires it AFTER the library
 /// restore, so a relaunch with downloading torrents holds immediately.
 ///
@@ -235,13 +263,31 @@ final class SleepAssertionKeeper {
 /// unit-tested directly with the recording fake instead.
 @MainActor
 final class SleepPreventionController {
+
+    /// The poll cadence in seconds (5 s — the 2026-12-27 idle-CPU
+    /// requirement, raised from 1 s). Exposed for the unit pin
+    /// `testSleepPollIntervalIs5Seconds`.
+    static let pollInterval: TimeInterval = 5.0
+
     private let viewModel: TorrentListViewModel
     private let preferencesModel: PreferencesModel
     private let keeper: SleepAssertionKeeper
 
-    /// The ~1 s poll timer, or nil when not polling. Main-actor only (the
-    /// view model's `pollTimer` shape).
+    /// The 5 s poll timer, or nil when not polling (the SETTING gate can
+    /// cancel it — see `updatePollGate`). Main-actor only (the view model's
+    /// `pollTimer` shape).
     private var pollTimer: Timer?
+
+    /// The settings-window wake subscription (idle-CPU gate): re-evaluates
+    /// on every published preference change, so a mode flip into/out of
+    /// .never takes effect IMMEDIATELY instead of waiting for a timer that
+    /// the gate may have cancelled. Cancelled by `detach()`.
+    private var preferencesCancellable: AnyCancellable?
+
+    /// Whether the poll timer is currently scheduled. Internal (not private)
+    /// for the gate unit pins — observing the gate's DECISION, not timer
+    /// timing (the house rule).
+    var isPolling: Bool { pollTimer != nil }
 
     /// Set by `detach()`: a later in-flight timer Task (already scheduled
     /// before the invalidate) must NOT resurrect the assertion after the
@@ -258,22 +304,28 @@ final class SleepPreventionController {
         self.keeper = keeper
     }
 
-    /// Starts the ~1 s poll AND evaluates once SYNCHRONOUSLY first, so the
+    /// Starts the poll AND evaluates once SYNCHRONOUSLY first, so the
     /// assertion state matches the library at wiring time (AppSessionHolder
     /// calls this after the library restore — a relaunch with downloading
-    /// torrents holds immediately, no 1 s gap). Idempotent: starting while
-    /// polling replaces the timer (the view model's `startPolling` rule).
+    /// torrents holds immediately, no poll gap). Idempotent: starting while
+    /// running replaces the timer and the subscription (the view model's
+    /// `startPolling` rule). The timer itself is subject to the SETTING
+    /// gate (`updatePollGate`): a .never library with nothing held starts
+    /// NO timer.
     func start() {
         stop()
         isDetached = false
+        // The settings-window wake (file header): @Published fires on
+        // willSet, so the sink must NOT read the model synchronously — the
+        // Task hop lands after the publisher's set completes, seeing the
+        // NEW value. (The subscription's immediate initial emission simply
+        // schedules one extra evaluation — harmless: the keeper's table
+        // never stacks.)
+        preferencesCancellable = preferencesModel.$preferences
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.refresh() }
+            }
         refresh()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) {
-            [weak self] _ in
-            // The timer fires on the main run loop; hop the evaluation
-            // back onto the main actor (the controller's isolation) — the
-            // view model's own timer's shape.
-            Task { @MainActor in self?.refresh() }
-        }
     }
 
     /// Stops the poll timer. Safe to call when not polling. Does NOT
@@ -285,9 +337,9 @@ final class SleepPreventionController {
     }
 
     /// One evaluation: reads the LIVE rows + mode and applies the keeper's
-    /// transition table. Public for tests — the house rule (the view
-    /// model's polling doc): tests drive the evaluation directly and never
-    /// assert on timer timing.
+    /// transition table, then re-evaluates the poll gate. Public for tests —
+    /// the house rule (the view model's polling doc): tests drive the
+    /// evaluation directly and never assert on timer timing.
     func refresh() {
         guard !isDetached else { return }
         // 🔴 GLOBAL seam: `rows`, the FULL library — never `visibleRows`
@@ -297,14 +349,49 @@ final class SleepPreventionController {
         keeper.update(
             condition: SleepPreventionCondition.holds(rows: rows, mode: mode),
             reason: Self.reasonText(for: mode))
+        // Idle-CPU gate: re-evaluated after EVERY evaluation — a mode flip
+        // to .never that released a held assertion lands here and cancels
+        // the timer in the same pass.
+        updatePollGate()
+    }
+
+    /// The SETTING gate's arm/disarm half (2026-12-27 idle-CPU requirement;
+    /// the reading is documented in the file header): the timer runs while
+    /// the setting is one of the two enabling values, OR while an assertion
+    /// is still held (the release side — a held-then-.never library must
+    /// converge to no-assertion + no-timer on its own, not depend on the
+    /// wake path). `.never` with nothing held runs NO timer; the wake
+    /// subscription re-arms it the moment the setting flips back.
+    private func updatePollGate() {
+        let mode = preferencesModel.preferences.sleepPreventionMode
+        let shouldPoll = mode != .never || keeper.isHolding
+        if shouldPoll {
+            guard pollTimer == nil else { return }
+            pollTimer = Timer.scheduledTimer(
+                withTimeInterval: Self.pollInterval, repeats: true) {
+                [weak self] _ in
+                // The timer fires on the main run loop; hop the evaluation
+                // back onto the main actor (the controller's isolation) —
+                // the view model's own timer's shape.
+                Task { @MainActor in self?.refresh() }
+            }
+        } else {
+            stop()
+        }
     }
 
     /// The teardown: stops the poll AND releases any held assertion (the
     /// quit path — AppSessionHolder.persistForTermination calls this; the
     /// SDK header's "end activities that disable sleep" rule). Idempotent,
-    /// and safe with nothing held (the quit path must never throw).
+    /// and safe with nothing held (the quit path must never throw). Also
+    /// cancels the settings-window wake subscription — a detached
+    /// controller must never be woken again (the isDetached guard would
+    /// swallow the evaluation anyway; the cancel keeps the subscription
+    /// from outliving the controller).
     func detach() {
         isDetached = true
+        preferencesCancellable?.cancel()
+        preferencesCancellable = nil
         stop()
         keeper.release()
     }
