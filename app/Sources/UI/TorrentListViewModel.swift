@@ -530,6 +530,13 @@ final class TorrentListViewModel: ObservableObject {
     /// the mutation pin: rewiring this to `visibleRows` fails that test by
     /// name. The math itself is the pure `LibraryAggregates.totals(for:)`
     /// (LibraryTotals.swift — its header records the same seam rule).
+    ///
+    /// TWO production consumers ride this seam (2026-12-27): the status-
+    /// bar footer (TorrentListView.swift) and the DOCK-Badge overlay
+    /// (DockBadge.swift — `DockBadgeController.refresh()` reads it; a
+    /// filter hiding every torrent must not hide the dock speeds either,
+    /// the same global rule). No parallel totals computation exists for
+    /// either consumer.
     var globalTotals: LibraryTotals {
         LibraryAggregates.totals(for: rows)
     }

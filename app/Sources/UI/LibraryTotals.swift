@@ -18,6 +18,13 @@
 // filter-independence at the view-model seam: rewiring `globalTotals` to
 // `visibleRows` fails `testGlobalTotalsIgnoreNameAndStatusFilters` by
 // name.
+//
+// TWO production consumers ride the seam (2026-12-27): the status-bar
+// footer (this file's readouts) and the DOCK-badge overlay (DockBadge.swift
+// — `DockBadgeController.refresh()` reads `globalTotals`; the dock speeds
+// are global for the same reason the footer's are: a filter hiding every
+// torrent must not hide the transfers). No parallel totals computation
+// exists for either consumer.
 
 import Foundation
 

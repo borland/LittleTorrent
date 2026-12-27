@@ -129,6 +129,18 @@ final class AppSessionHolder: ObservableObject {
     /// `persistForTermination` (no-op on nil).
     private var sleepController: SleepPreventionController?
 
+    /// The dock-badge overlay controller (enhancement, 2026-12-27: "Add
+    /// overlays over the dock icon, like Transmission does..."), or nil
+    /// when not wired: the test path (the F12 guard in `bootstrap` — a
+    /// hosted XCTest run launches the REAL app, so a test-driven torrent
+    /// must never mutate the real dock icon) or a failed bootstrap.
+    /// Retained for the PROCESS LIFETIME like the sleep controller: the
+    /// badge must survive the main window closing — showing speeds while
+    /// the app runs but is not visible on-screen is the requirement's
+    /// whole point (see DockBadgeController's doc). Torn down on the quit
+    /// path by `persistForTermination` (no-op on nil).
+    private var dockBadgeController: DockBadgeController?
+
     init(
         environmentFactory: @escaping @MainActor () throws -> AppEnvironment = {
             try AppEnvironment()
@@ -277,6 +289,29 @@ final class AppSessionHolder: ObservableObject {
                 controller.start()
                 sleepController = controller
             }
+            // Dock-badge overlay (enhancement, 2026-12-27): the
+            // PROCESS-WIDE controller (DockBadge.swift) — retained here
+            // for the process lifetime so the badge survives the main
+            // window closing (the requirement: "see if the app is doing
+            // anything when it is running but not visible on-screen").
+            // It rides the view model's EXISTING rows publisher — no new
+            // timer (the idle-CPU hard constraint). Wired AFTER the
+            // restore above like the sleep controller, so a relaunch
+            // mid-transfer shows the badge on start()'s synchronous first
+            // evaluation as soon as rates land.
+            // 🔴 GUARDED OFF THE TEST PATH (the same F12 discipline as
+            // the two guards above): a hosted XCTest run launches the
+            // REAL app, so a test-driven torrent must never mutate the
+            // real dock icon. The controller's logic is unit-tested
+            // directly (DockBadgeTests) with a recording fake tile
+            // instead.
+            if !PreferencesHolder.isTestPath {
+                let badgeController = DockBadgeController(
+                    viewModel: model,
+                    tile: DockTileBadgeTile())
+                badgeController.start()
+                dockBadgeController = badgeController
+            }
             // Retain the environment for persistForTermination (session-
             // state save at quit). Set only after the model is fully live.
             self.environment = environment
@@ -317,6 +352,12 @@ final class AppSessionHolder: ObservableObject {
         // though the process exit would drop it anyway. No-op when the
         // watcher was never wired (test path / failed bootstrap).
         sleepController?.detach()
+        // Dock-badge overlay (enhancement, 2026-12-27): tear the overlay
+        // down at quit — the system renders the plain dock icon again
+        // (DockBadgeController.detach; idempotent, never throws). No-op
+        // when the controller was never wired (test path / failed
+        // bootstrap).
+        dockBadgeController?.detach()
         guard let model = viewModel else { return }
         await model.persistTorrentStates()
         if let environment {
