@@ -130,6 +130,14 @@ targets:
             LSHandlerRank: Owner
             LSItemContentTypes:
               - com.littorrent.torrent
+        # The app's version, declared here because app/Info.plist is
+        # GENERATED from this block (and gitignored) — editing the plist
+        # directly is futile, XcodeGen overwrites it on every generation.
+        # CFBundleShortVersionString is what the user sees (About, Get Info);
+        # CFBundleVersion is the integer build number. Keep the short version
+        # in step with the git tag / GitHub release.
+        CFBundleShortVersionString: "0.9.1"
+        CFBundleVersion: "1"
         # Minimum-OS declaration — must match deploymentTarget above and
         # -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh — plus the
         # platform declaration.
