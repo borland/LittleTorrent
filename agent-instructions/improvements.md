@@ -164,7 +164,8 @@ Requirements below were added by the user; work through them one at a time per t
 - ✅ **DONE 2026-12-28** — "Move all the working files we used here; plan.md, improvements.md, breakdown-1 through 5 into a folder called agent-instructions so they are out of the repo root. Add a preamble to plan.md explaining that this was the initial buildout plan, and once the app was mature enough that it worked end-to-end, we switched to iterative bugfixes and improvements through improvements.md"
     - Files moved via `git mv` (history preserved) with rename purity proven byte-for-byte; plan.md gained the historical preamble. (Since then `decisions.md` and `breakdown.md` also moved into `agent-instructions/` — this file, decisions.md, plan.md and all breakdown files now live there.)
 
-- Bug: The reveal in finder functionality only opens the folder, it doesn't select the revealed item.
+- ✅ **DONE 2026-12-31** — "Bug: The reveal in finder functionality only opens the folder, it doesn't select the revealed item."
+    - Root cause: reveal resolution only knew the canonical name, so a mid-download torrent's `.part` file never matched and it fell back to selecting/opening the save folder. Fix: resolution now queries the `.part` name (via the same `PartFileNaming` the rename pass uses) before the folder fallback, so the partial file gets selected; folder fallback remains only when nothing exists on disk. User-eyeball: Finder selection highlight on a `.part` file.
 
 - Enhancement: I want a toolbar button for start/stop. Start/stop should be one icon which changes state based on the selected torrent(s).
 

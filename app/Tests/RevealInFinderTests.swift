@@ -3,11 +3,12 @@ import XCTest
 @testable import LittleTorrent
 
 // "Reveal in Finder", pinned non-vacuously: the pure enablement derivation
-// (any-revealable-target), the revealable-row filter, the three-branch
+// (any-revealable-target), the revealable-row filter, the ordered
 // target resolution (the libtorrent on-disk item wins when it exists —
 // FILE for a completed single-file torrent, FOLDER for a multi-file
-// torrent; the save path is the fallback; nil when neither is on disk),
-// the one-call/dedupe selection seam, the action title and alert wording
+// torrent; then the mid-download ".part" file; the save path is the
+// fallback; nil when nothing is on disk), the one-call/dedupe selection
+// seam, the action title and alert wording
 // (byte-pinned), the view's select-not-open wiring (source-pinned), and
 // the toolbar SF Symbol (pinned verbatim AND probed at runtime against
 // AppKit, StatusPill-style — a rename drift or a missing symbol fails
@@ -107,14 +108,35 @@ final class RevealInFinderTests: XCTestCase {
     }
 
     func testTargetURLFallsBackToSavePathWhenNamedItemAbsent() {
-        // The named item is NOT on disk — the honest fallback (a
-        // multi-file subfolder libtorrent has not created yet, or a
-        // mid-download ".part" name, which never matches the canonical
-        // row name). The save folder is inside-of-which the item lives.
+        // Neither the named item NOR its ".part" name is on disk — the
+        // honest fallback for a multi-file subfolder libtorrent has not
+        // created yet. The save folder is inside-of-which the item lives.
         let url = RevealInFinder.targetURL(
             for: makeRow(name: "file.mkv"),
             fileExists: { $0 == self.base })
         XCTAssertEqual(url, base)
+    }
+
+    func testTargetURLSelectsThePartialFileMidDownload() {
+        // The mid-download single-file case: the canonical name is NOT
+        // on disk, but the ".part" file IS (PartFileNaming's suffix on
+        // the leaf) — SELECTING the partial file is the reveal; falling
+        // back to the folder would only open the folder, which is the
+        // bug this branch fixes. The stub records the query order: the
+        // partial check must come BEFORE the save-path fallback.
+        let partial = base.appendingPathComponent("movie.mkv.part")
+        var queried: [URL] = []
+        let url = RevealInFinder.targetURL(
+            for: makeRow(name: "movie.mkv"),
+            fileExists: { candidate in
+                queried.append(candidate)
+                return candidate == partial || candidate == self.base
+            })
+        XCTAssertEqual(url, partial,
+                       "a mid-download torrent reveals its .part file")
+        XCTAssertEqual(queried,
+                       [base.appendingPathComponent("movie.mkv"), partial],
+                       "canonical name first, then its .part name")
     }
 
     func testTargetURLIsNilWhenNeitherExists() {

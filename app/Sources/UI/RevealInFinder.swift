@@ -33,16 +33,19 @@
 //       `TorrentStatus` surface, so the resolution is a DISK CHECK, in
 //       order: (a) `savePath/<name>` exists -> that item (file OR folder —
 //       no isDirectory distinction is needed; whatever exists there IS
-//       the torrent's on-disk item); (b) else `savePath` exists -> the
-//       save path itself (the honest fallback for a multi-file torrent
-//       whose subfolder libtorrent has not created yet — e.g. not
-//       started/allocated); (c) else nil. An empty row name (metadata not
-//       fetched) skips (a) — there is no item name to look for yet.
+//       the torrent's on-disk item); (b) else `savePath/<name>.part`
+//       exists -> that item; (c) else `savePath` exists -> the save path
+//       itself (the honest fallback for a multi-file torrent whose
+//       subfolder libtorrent has not created yet — e.g. not
+//       started/allocated); (d) else nil. An empty row name (metadata not
+//       fetched) skips (a) and (b) — there is no item name to look for
+//       yet.
 //     - MID-DOWNLOAD single-file torrents carry ".part" on-disk names
 //       (PartFileNaming renames the FILE, the row's metadata name stays
-//       canonical), so `savePath/<name>` does not exist yet and the target
-//       falls back to the save folder — which contains the ".part" file.
-//       Honest, and no resolution extension chases the ".part" name.
+//       canonical), so branch (a) misses and (b) queries the ".part"
+//       name — SELECTING the partial file itself, not merely opening the
+//       folder that contains it. The suffix comes from PartFileNaming so
+//       the two cannot drift.
 //
 // 3. MISSING-ITEM HONESTY — an unresolvable row (file removed/moved on
 //    disk since the download) is collected and reported by the caller,
@@ -97,8 +100,8 @@ enum RevealInFinder {
     /// by guessing.
     ///
     /// `fileExists` is the injected existence step: production defaults to
-    /// the real filesystem; unit tests drive the three branches with a
-    /// stub, so no test ever depends on (or races with) the real disk.
+    /// the real filesystem; unit tests drive every branch with a stub,
+    /// so no test ever depends on (or races with) the real disk.
     static func targetURL(
         for row: TorrentRow,
         fileExists: (URL) -> Bool = {
@@ -112,12 +115,21 @@ enum RevealInFinder {
         if !row.name.isEmpty {
             let named = savePath.appendingPathComponent(row.name)
             if fileExists(named) { return named }
+            // (b) The mid-download ".part" name — PartFileNaming holds
+            // the rule, so the suffix cannot drift from the rename pass.
+            // A natively-partial name (already ending ".part") yields a
+            // double-suffixed miss; branch (a) covers that file under
+            // its own name. Selecting the partial FILE beats revealing
+            // only the folder that contains it.
+            let partial = savePath.appendingPathComponent(
+                PartFileNaming.partialName(forPath: row.name))
+            if fileExists(partial) { return partial }
         }
-        // (b) The save path itself — the honest fallback while a
-        // multi-file subfolder (or a mid-download ".part" name) does not
-        // exist yet; the item is inside it either way.
+        // (c) The save path itself — the honest fallback while a
+        // multi-file subfolder libtorrent has not created yet (nothing
+        // written to disk at all); the item is inside it.
         if fileExists(savePath) { return savePath }
-        // (c) Neither exists: removed/moved on disk.
+        // (d) None of the above exists: removed/moved on disk.
         return nil
     }
 
