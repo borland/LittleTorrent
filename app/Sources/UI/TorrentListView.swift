@@ -334,9 +334,9 @@ struct TorrentListView: View {
                 }
         }
         // Drag-and-drop of `.torrent` files. Non-`.torrent` drops are
-        // ignored silently —
-        // never a crash. Each handled file routes through the SAME add rule
-        // as the toolbar menu (guiSaveFolder).
+        // ignored silently — never a crash. Each handled file routes
+        // through the PASSIVE shared rule (handleDroppedTorrents →
+        // guiSaveFolder) — NOT the toolbar menu's always-asks rule.
         .dropDestination(for: URL.self) { droppedURLs, _ in
             let torrentURLs = droppedURLs.filter { isTorrentFile($0) }
             guard !torrentURLs.isEmpty else { return false }
@@ -755,21 +755,34 @@ struct TorrentListView: View {
 
     // MARK: GUI add rule — save location
 
-    /// The save folder for a GUI add — the SHARED rule
-    /// (`GuiSaveFolderRule`, GuiSaveFolder.swift: the list view's
-    /// three GUI add paths and the LaunchServices open path consume ONE
-    /// rule, not two drifting copies). The rule and its provenance
-    /// (including the AE path's deliberate exclusion) are documented
-    /// there.
+    /// The save folder for a PASSIVE GUI add — the SHARED rule
+    /// (`GuiSaveFolderRule.resolve`, GuiSaveFolder.swift: the drop
+    /// handler and the LaunchServices open path consume ONE rule, not two
+    /// drifting copies). The toolbar "+" menu deliberately does NOT use
+    /// this — it always asks (`toolbarAddSaveFolder` below). The rule and
+    /// its provenance (including the AE path's deliberate exclusion) are
+    /// documented in GuiSaveFolder.swift.
     @MainActor
     private func guiSaveFolder() async -> URL? {
         await GuiSaveFolderRule.resolve()
     }
 
-    /// Handles dropped URLs that passed the `.torrent` check: the same add
-    /// rule as the toolbar menu (`guiSaveFolder`), the same error
-    /// surfacing. Unreadable files are skipped silently; a cancelled
-    /// ask-each-time panel skips that file silently.
+    /// The save folder for the toolbar "+" add paths — the ALWAYS-ASKS
+    /// rule (`GuiSaveFolderRule.resolveForToolbarAdd`, GuiSaveFolder.swift:
+    /// the chooser presents seeded with the fixed folder when one is
+    /// configured, so the user can pick a non-standard destination inside
+    /// the add flow; Enter accepts the seed). Cancelling returns nil and
+    /// the caller skips the add — nothing is added.
+    @MainActor
+    private func toolbarAddSaveFolder() async -> URL? {
+        await GuiSaveFolderRule.resolveForToolbarAdd()
+    }
+
+    /// Handles dropped URLs that passed the `.torrent` check: the shared
+    /// add rule (`guiSaveFolder` — NOT the toolbar's always-asks rule;
+    /// drops keep the passive behavior), the same error surfacing.
+    /// Unreadable files are skipped silently; a cancelled ask-each-time
+    /// panel skips that file silently.
     @MainActor
     private func handleDroppedTorrents(_ urls: [URL]) async {
         for url in urls {
@@ -792,22 +805,27 @@ struct TorrentListView: View {
         url.pathExtension.caseInsensitiveCompare("torrent") == .orderedSame
     }
 
-    /// Magnet add through the GUI rule: the sheet confirms the
-    /// link; the save folder then comes from `guiSaveFolder` — under
-    /// ask-each-time the chooser presents before the add. The
-    /// AE/scripting magnet path never comes through here.
+    /// Magnet add through the toolbar-add rule: the sheet confirms the
+    /// link, then the ALWAYS-ASKS folder chooser presents (seeded with
+    /// the fixed folder when configured — the user can pick a
+    /// non-standard destination inside this add flow); cancelling the
+    /// chooser adds nothing. The AE/scripting magnet path never comes
+    /// through here.
     private func addMagnetGUI(_ link: String) {
         Task { @MainActor in
-            guard let savePath = await guiSaveFolder() else { return }
+            guard let savePath = await toolbarAddSaveFolder() else { return }
             perform { try await viewModel.addMagnet(link: link, savePath: savePath) }
         }
     }
 
     /// "Add Torrent File…": NSOpenPanel restricted to
     /// `.torrent`, multiple selection allowed, defaulting to the Downloads
-    /// folder. Each chosen file's contents go to `add(torrentData:savePath:)`
-    /// — the save folder comes from the GUI add rule (`guiSaveFolder`:
-    /// ask-each-time presents the folder chooser first).
+    /// folder; then ONE toolbar-add folder chooser for the whole batch
+    /// (the user can pick a non-standard destination inside this add
+    /// flow; Enter accepts the seeded fixed folder). Each chosen file's
+    /// contents go to `add(torrentData:savePath:)` with that folder.
+    /// Cancelling the chooser adds NOTHING — no file is added, matching
+    /// the requirement's cancel semantics.
     private func addTorrentFiles() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -825,11 +843,11 @@ struct TorrentListView: View {
             guard response == .OK else { return }
             let urls = panel.urls
             Task { @MainActor in
+                // Toolbar-add rule: one chooser for the whole batch — a
+                // cancel skips every file (nothing is added).
+                guard let savePath = await toolbarAddSaveFolder() else { return }
                 for url in urls {
                     guard let data = try? Data(contentsOf: url) else { continue }
-                    // GUI add rule: ask-each-time presents the
-                    // folder chooser; cancelling skips this file silently.
-                    guard let savePath = await guiSaveFolder() else { continue }
                     do {
                         _ = try await viewModel.add(torrentData: data, savePath: savePath)
                     } catch {
