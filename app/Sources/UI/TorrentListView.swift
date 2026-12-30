@@ -398,6 +398,37 @@ struct TorrentListView: View {
                     Image(systemName: "plus")
                 }
             }
+            // Start/Stop toggle: ONE button whose icon and action flip
+            // with the VISIBLE selection (`StartStopToggle.action` — the
+            // isActive-first rule: Start binds the context menu's SAME
+            // `startEnabled` predicate; the stop icon binds
+            // `TorrentState.isActive`, STRICTER than the menu's
+            // `stopEnabled` by design — StartStopToggle.swift's header
+            // records why a paused selection reads play). Declared
+            // between the "+" menu and Reveal in Finder,
+            // so it renders third-from-right in the automatic trailing
+            // block (declaration order = visual order — the rule the
+            // Properties comment below records). ICON-ONLY by design (the
+            // same reading as Reveal in Finder beside it). The symbol
+            // and the title come from the derivation's TOTAL
+            // functions — a nil action (nothing admitted: empty selection
+            // or all states unobserved) renders the disabled "Start"
+            // affordance. Enablement is exactly `action == nil`, applied
+            // to the VISIBLE selection (the same
+            // never-address-a-filter-hidden-torrent discipline as
+            // `toolbarRevealTargets`).
+            ToolbarItem {
+                let action = StartStopToggle.action(for: toolbarVisibleSelection)
+                Button {
+                    guard let action else { return }
+                    performStartStop(action, targets: toolbarVisibleSelection)
+                } label: {
+                    Image(systemName: StartStopToggle.symbolName(for: action))
+                }
+                .help(StartStopToggle.title(for: action))
+                .accessibilityLabel(StartStopToggle.title(for: action))
+                .disabled(action == nil)
+            }
             // Reveal in Finder: declared
             // between the "+" menu and Properties, so it renders second-
             // from-right in the automatic trailing block (declaration order
@@ -428,7 +459,7 @@ struct TorrentListView: View {
             // renders at the rightmost end of the automatic trailing block
             // (declaration order = visual order — the same rule the filter
             // textbox's comment above records). CROWDING NOTE: the trailing
-            // block packs 6 items against the 480 pt minWidth — at the
+            // block packs 7 items against the 480 pt minWidth — at the
             // minimum width macOS may collapse items into its own ⋯
             // overflow (the platform's behavior; a known residual as the
             // block grows). Enabled only when exactly ONE
@@ -458,7 +489,7 @@ struct TorrentListView: View {
         // The "Blank Canvas" fix: an OVERLAY — not a replacement of the
         // List — so the
         // List keeps everything the empty state must not lose: the toolbar
-        // items (filters, "+", Reveal in Finder, Properties — toolbar
+        // items (filters, "+", Start/Stop, Reveal in Finder, Properties — toolbar
         // content is collected from the view HIERARCHY, so replacing the
         // List would drop them),
         // the `.dropDestination` (drag a .torrent onto the empty area and
@@ -579,12 +610,14 @@ struct TorrentListView: View {
         PropertiesEnablement.targetID(toolbarVisibleSelection)
     }
 
-    /// The rows of the VISIBLE selection (the Reveal in Finder toolbar
-    /// button): the same never-address-a-filter-hidden-torrent reading
+    /// The rows of the VISIBLE selection (the Reveal in Finder AND the
+    /// Start/Stop toggle toolbar buttons): the same
+    /// never-address-a-filter-hidden-torrent reading
     /// `toolbarPropertiesTarget` applies, as RAW rows — the enablement
-    /// derivation (`RevealInFinder.isEnabled`) and the addressed rows
-    /// (`RevealInFinder.revealable`) are that property's inputs, the
-    /// single-derivation discipline the context menu shares.
+    /// derivations (`RevealInFinder.isEnabled`, `StartStopToggle.action`)
+    /// and the addressed rows (`RevealInFinder.revealable`) are that
+    /// property's inputs, the single-derivation discipline the context
+    /// menu shares.
     private var toolbarVisibleSelection: [TorrentRow] {
         viewModel.visibleRows.filter { viewModel.selection.contains($0.id) }
     }
@@ -598,6 +631,25 @@ struct TorrentListView: View {
     private func openProperties(for id: TorrentID) {
         AppSessionHolder.shared.setPropertiesTarget(id)
         openWindow(id: TorrentPropertiesScene.id)
+    }
+
+    // MARK: Start/Stop toggle invocation
+
+    /// Dispatches the toggle's action through the view model's BULK
+    /// start/stop — the whole visible selection, in one call each. The
+    /// bulk contract absorbs rows that do not need the action
+    /// (start-on-active resumes idempotently, stop-on-stopped is a
+    /// no-op — TorrentListView's type doc), so the addressed set is
+    /// never filtered per row.
+    private func performStartStop(
+        _ action: StartStopToggle.Action, targets: [TorrentRow]
+    ) {
+        switch action {
+        case .start:
+            perform { try await viewModel.start(ids: targets.map(\.id)) }
+        case .stop:
+            perform { try await viewModel.stop(ids: targets.map(\.id)) }
+        }
     }
 
     // MARK: Reveal in Finder invocation
