@@ -380,6 +380,31 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
                       "force start keeps engine membership — no removal")
     }
 
+    func testMoveToTopLeavesTheRecordUntouched() async throws {
+        // moveToTop's persistence honesty: libtorrent does NOT persist
+        // queue positions (the resume blob carries no position key), so
+        // the move is the engine's running-session fact and NOT an
+        // app-level intent — the record must be byte-identical before and
+        // after the move. A mutation that invented a record field (or
+        // mirrored paused/autoManaged off the move) fails here: the whole
+        // record is Equatable, so ANY field drift trips the pin.
+        let engine = FakeEngine()
+        let vm = await viewModel(engine: engine)
+        let id = try await vm.add(torrentData: Data("x".utf8))
+        let before = try XCTUnwrap(
+            TorrentLibraryStore(directory: dir).load().first)
+
+        try await vm.moveToTop(id: id)
+
+        let after = try XCTUnwrap(
+            TorrentLibraryStore(directory: dir).load().first)
+        XCTAssertEqual(after, before,
+                       "move to top must not write the library record — "
+                       + "the queue position is the engine's fact")
+        XCTAssertTrue(engine.removals.isEmpty,
+                      "move to top keeps engine membership — no removal")
+    }
+
     func testStartOnStoppedReAddsFromTheRecordAndMirrorsRunning() async throws {
         // The re-add path's persistence half: start on a stopped row
         // re-adds from the record (source + blob, paused: false), enforces

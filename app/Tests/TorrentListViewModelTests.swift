@@ -528,6 +528,65 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertEqual(t2.recordedCalls, ["setAutoManage(false)", "resume"])
     }
 
+    // MARK: Move to top
+
+    func testMoveToTopSendsTheTopDirection() async throws {
+        // moveToTop(id) is the frozen protocol's own relative move —
+        // moveQueuePosition(.top), the engine's bridge to libtorrent's
+        // queue_position_top(). The recorded call log is the proof: a
+        // mutation that sent .up / .bottom / setQueuePosition instead of
+        // .top fails by name. Engine membership is KEPT (the move reorders
+        // the wait queue; nothing leaves the session) — NO removal is
+        // recorded, the same membership pin forceStart carries.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        try await vm.moveToTop(id: id)
+        XCTAssertEqual(torrent.recordedCalls, ["moveQueuePosition(top)"])
+        XCTAssertTrue(engine.removals.isEmpty,
+                      "move to top keeps engine membership — no removal")
+    }
+
+    func testMoveToTopUnknownIDThrows() async {
+        // Same unknown-id contract as start/stop/pause/forceStart: the
+        // error carries the id it was addressed with.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
+        do {
+            try await vm.moveToTop(id: bogusID)
+            XCTFail("moveToTop(bogus) did not throw")
+        } catch let error as TorrentListError {
+            guard case .unknownTorrent(let threwID) = error else {
+                XCTFail("wrong TorrentListError case: \(error)")
+                return
+            }
+            XCTAssertEqual(threwID, bogusID)
+        } catch {
+            XCTFail("wrong error type: \(error)")
+        }
+    }
+
+    func testBulkMoveToTopMovesEveryID() async throws {
+        // The bulk contract: EVERY torrent's recorded log carries the
+        // top-move — a mutation that moved only the first id fails this
+        // by name.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id1 = try await vm.addMagnet(link: "magnet:?xt=urn:btih:aaa")
+        let id2 = try await vm.addMagnet(link: "magnet:?xt=urn:btih:bbb")
+        guard let t1 = engine.fakeTorrent(id1),
+              let t2 = engine.fakeTorrent(id2) else {
+            XCTFail("the session is missing a torrent"); return
+        }
+        try await vm.moveToTop(ids: [id1, id2])
+        XCTAssertEqual(t1.recordedCalls, ["moveQueuePosition(top)"])
+        XCTAssertEqual(t2.recordedCalls, ["moveQueuePosition(top)"])
+    }
+
     // MARK: Held-row enablement + mutations
 
     func testQueuedRowIsPauseableAndPauseSequenceSticks() async throws {

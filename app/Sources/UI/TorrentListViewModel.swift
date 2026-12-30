@@ -36,7 +36,8 @@
 //    (nil = off, pure tests). Every add/remove/state mutation is mirrored
 //    to it and `restoreLibrary()` re-adds the persisted list at launch.
 //  - Bulk `start(ids:)` / `stop(ids:)` / `pause(ids:)` /
-//    `forceStart(ids:)` / `remove(ids:deleteFiles:)` are fail-fast loops
+//    `forceStart(ids:)` / `moveToTop(ids:)` /
+//    `remove(ids:deleteFiles:)` are fail-fast loops
 //    over the single-id methods (an empty id list is a successful no-op;
 //    on a failure the ids before it have already been applied and the
 //    ones after it are NOT processed).
@@ -354,6 +355,12 @@ final class TorrentListViewModel: ObservableObject {
     /// contract as `start(ids:)`.
     func forceStart(ids: [TorrentID]) async throws {
         for id in ids { try await forceStart(id: id) }
+    }
+
+    /// Applies `moveToTop(id:)` to every id, in order — same fail-fast
+    /// contract as `start(ids:)`.
+    func moveToTop(ids: [TorrentID]) async throws {
+        for id in ids { try await moveToTop(id: id) }
     }
 
     /// Applies `remove(id:deleteFiles:)` to every id, in order — the whole
@@ -693,6 +700,60 @@ final class TorrentListViewModel: ObservableObject {
             $0.autoManaged = false
             $0.forceStarted = true
         }
+    }
+
+    /// Moves a torrent to the TOP of the session's download queue:
+    /// `moveQueuePosition(.top)` — the frozen protocol's own relative-move
+    /// member, which the engine implements with libtorrent's
+    /// `torrent_handle::queue_position_top()`. Verified against the
+    /// vendored 2.1.3 source: `queue_position_top()` IS
+    /// `queue_position_set(0)` (torrent_handle.cpp) — the torrent is
+    /// inserted at index 0 of the session's download queue and every other
+    /// torrent shifts back to make room (session_impl.cpp
+    /// `set_queue_position`; the relative order of the others stays
+    /// intact). Queue positions are 0-based contiguous indices — smaller =
+    /// closer to the front — and the ONLY negative value libtorrent ever
+    /// reports is -1 ("not in the queue": seeding/finished/removed);
+    /// negative INPUT is rejected at the handle API, so -1 never means
+    /// "front". The queue manager's recalculation partial-sorts the
+    /// auto-managed downloaders BY position and hands out the free slots
+    /// smallest-first, so position 0 is exactly "gets the next free slot"
+    /// — it works at AND over the session's queue limit, which is the
+    /// whole point of the feature.
+    ///
+    /// Why a queued torrent is the ONLY meaningful target (the enablement
+    /// lives in the UI's derivation, `moveToTopEnabled` — `.queued` only,
+    /// the same state Force Start reads): the manager's recalculation only
+    /// considers AUTO-MANAGED torrents, so the move has a scheduling effect
+    /// only on a torrent waiting in the queue. A hard-paused or
+    /// force-started torrent keeps a position (paused torrents stay in the
+    /// download queue) but the manager will never act on it — the move
+    /// would be observably inert; an active torrent holds a slot; a stopped
+    /// torrent has no engine membership. This method itself is
+    /// state-agnostic — it applies the move to whatever the engine holds,
+    /// the same contract `forceStart(id:)` carries.
+    ///
+    /// NO record mirror — and an honest LIMITATION, not an oversight:
+    /// libtorrent does NOT persist queue positions (write_resume_data.cpp
+    /// saves only the `auto_managed` flag; the resume blob carries no
+    /// queue-position key), and on load every torrent is appended to the
+    /// queue in ADD order (session_impl.cpp `add_torrent_impl`). So
+    /// move-to-top is a RUNNING-SESSION operation: after a restart the
+    /// manager re-derives order from add order and the move is gone. The
+    /// record deliberately gains no field for it — storing an app-side copy
+    /// would create a second source of truth for a fact the engine itself
+    /// does not persist, and re-applying stored positions at restore would
+    /// be the app re-implementing queue management. Same honesty discipline
+    /// that keeps Stop's `autoManaged` as-is rather than inventing one.
+    ///
+    /// - Throws: `TorrentListError.unknownTorrent` if the session does not
+    ///   know the id (a STOPPED row has no engine membership — the UI
+    ///   disables the move there), or whatever the engine throws.
+    func moveToTop(id: TorrentID) async throws {
+        guard let torrent = await engine.torrent(id: id) else {
+            throw TorrentListError.unknownTorrent(id)
+        }
+        try await torrent.moveQueuePosition(.top)
     }
 
     /// Re-adds a persisted record to the engine (the shared add + blob-less

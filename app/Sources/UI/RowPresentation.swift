@@ -236,4 +236,30 @@ extension TorrentRow {
     ///  - `nil` state = no enablement yet (the house rule every derivation
     ///    above shares).
     var forceStartEnabled: Bool { state == .queued }
+
+    /// Whether Move to Top is available: the torrent is `.queued` — the ONE
+    /// state where libtorrent's queue manager holds the torrent in a wait
+    /// queue whose order the user can reorder. `.queued` is the manager's
+    /// graceful pause (paused + auto-managed, LibTorrentTorrent.mapStatus):
+    /// the torrent IS in the manager's download queue, so moving it to the
+    /// top of that queue means it gets the next free slot ahead of every
+    /// other queued torrent (TorrentListViewModel.moveToTop →
+    /// `moveQueuePosition(.top)`). Every other state reads NO enablement:
+    ///  - `.paused` is a USER hold taken OUT of the manager's hands (Pause
+    ///    clears auto-manage first): a hard-paused torrent never counts
+    ///    against a queue limit, and although it keeps a queue position
+    ///    (paused torrents stay in the download queue), the manager's
+    ///    recalculation only considers auto-managed torrents — the move
+    ///    would be observably inert until the torrent is started;
+    ///  - a force-started torrent is likewise out of the manager's lists
+    ///    (setAutoManage(false)) and already RUNNING — its queue position
+    ///    cannot win it a slot it already runs in, and it reads an active
+    ///    state, not `.queued`;
+    ///  - active states (`.downloading`, `.seeding`, ...) hold a slot —
+    ///    reordering the wait queue cannot help a torrent that is already
+    ///    running;
+    ///  - `.stopped` has no engine membership and no queue position;
+    ///  - `nil` state = no enablement yet (the house rule every derivation
+    ///    above shares).
+    var moveToTopEnabled: Bool { state == .queued }
 }

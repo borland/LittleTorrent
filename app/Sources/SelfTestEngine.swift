@@ -47,10 +47,18 @@ extension SelfTest {
     ///    the real engine: a torrent re-parked over the limit runs anyway
     ///    and STAYS running (out of the queue manager's lists — the
     ///    manager cannot re-pause it).
+    ///  - `queue-position-top` — the app's moveToTop (moveQueuePosition
+    ///    (.top) → libtorrent's queue_position_top, verified as
+    ///    queue_position_set(0): insert at index 0, others shift back).
+    ///    This leg proves the reordering changes WHO gets the next free
+    ///    slot at the limit: the deeper of two parked torrents is moved to
+    ///    the front, the slot-holder is removed, and the MOVED torrent —
+    ///    not the control — is promoted.
     ///
     /// Timing: bounded polls (2 s / 5 s / 5 s / 5 s + a 2 s stability
-    /// window — ceilings are failure evidence only, never a pass risk;
-    /// typical resolution < 0.5 s each).
+    /// window, then 5 s / 5 s / 5 s for the move-to-top leg — ceilings
+    /// are failure evidence only, never a pass risk; typical resolution
+    /// < 0.5 s each).
     static func sessionScenario(_ scenario: String) -> Bool {
         let expectedVersion = "2.1.3.0"
 
@@ -321,6 +329,154 @@ extension SelfTest {
                          + "autoManaged=false, stable over 2s; \(forceDetail) "
                          + "waitedS=\(seconds(forceWaited))")
                 ok = ok && forceOK
+
+                // (f) MOVE TO TOP: libtorrent's queue_position_top — the
+                // manager's own front-of-queue move (verified in the
+                // vendored 2.1.3 source: it IS queue_position_set(0) —
+                // insert at index 0 of the download queue, others shift
+                // back; positions are 0-based contiguous, the only
+                // negative ever reported is -1 = "not in the queue").
+                // This leg proves the reordering TAKES EFFECT at the
+                // limit, not just that the call landed: three
+                // auto-managed candidates (the fixture + two hand-built
+                // name variants — (e)'s forced torrent is out of the
+                // manager's lists and never queues) against
+                // active_downloads=1 converge to exactly TWO .queued; the
+                // DEEPER one is moved to the top; the active torrent is
+                // then REMOVED to free the slot — the manager hands slots
+                // out smallest-position-first, so it must promote the
+                // MOVED torrent, not the control. The observed positions
+                // ride the detail strings.
+                let partproof2ID = try await queueEngine.addTorrent(
+                    data: partproofTorrentData(name: "partproof2.bin"),
+                    options: TorrentAddOptions(savePath: queueSave))
+                let partproof3ID = try await queueEngine.addTorrent(
+                    data: partproofTorrentData(name: "partproof3.bin"),
+                    options: TorrentAddOptions(savePath: queueSave))
+                let topIDs = queueIDs + [partproof2ID, partproof3ID]
+
+                // Park: exactly two .queued (the third auto-managed
+                // candidate holds the one slot; the forced torrent never
+                // queues). Bounded poll — the two fresh torrents check
+                // serially (active_checking=1) but find nothing on empty
+                // disk, the same pattern leg (c) parks on.
+                var topParkWaited = 0.0
+                var queuedIDs: [TorrentID] = []
+                var topParkDetail = "timeout"
+                while topParkWaited < 5.0 {
+                    var queued: [TorrentID] = []
+                    var states: [String] = []
+                    for id in topIDs {
+                        if let torrent = await queueEngine.torrent(id: id),
+                           let status = try? await torrent.status() {
+                            states.append("\(stateName(status.state))")
+                            if status.state == .queued { queued.append(id) }
+                        }
+                    }
+                    topParkDetail = "states=[\(states.joined(separator: " "))]"
+                    if queued.count == 2 {
+                        queuedIDs = queued
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    topParkWaited += 0.15
+                }
+
+                var topOK = false
+                var topDetail = "park failed (want two .queued): \(topParkDetail)"
+                if queuedIDs.count == 2,
+                   let ta = await queueEngine.torrent(id: queuedIDs[0]),
+                   let tb = await queueEngine.torrent(id: queuedIDs[1]),
+                   let sa = try? await ta.status(),
+                   let sb = try? await tb.status() {
+                    // The DEEPER parked torrent (larger queue_position) is
+                    // the mover; the other stays the control.
+                    let moverID: TorrentID
+                    let mover: any Torrent
+                    let control: any Torrent
+                    let moverPos: Int
+                    let controlPos: Int
+                    if sa.queuePosition >= sb.queuePosition {
+                        moverID = queuedIDs[0]; mover = ta; control = tb
+                        moverPos = sa.queuePosition
+                        controlPos = sb.queuePosition
+                    } else {
+                        moverID = queuedIDs[1]; mover = tb; control = ta
+                        moverPos = sb.queuePosition
+                        controlPos = sa.queuePosition
+                    }
+
+                    // The app's exact call (moveToTop →
+                    // moveQueuePosition(.top)). The handle call is async
+                    // inside libtorrent (async_call), hence the polls.
+                    try await mover.moveQueuePosition(.top)
+
+                    // Reordering: the mover's position must land strictly
+                    // ahead of the control's — a no-op move fails.
+                    var reorderWaited = 0.0
+                    var moverPosNow = moverPos
+                    var controlPosNow = controlPos
+                    while reorderWaited < 5.0 {
+                        if let sm = try? await mover.status(),
+                           let sc = try? await control.status() {
+                            moverPosNow = sm.queuePosition
+                            controlPosNow = sc.queuePosition
+                            if moverPosNow < controlPosNow { break }
+                        }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        reorderWaited += 0.15
+                    }
+                    let reorderOK = moverPosNow < controlPosNow
+
+                    // Discrimination: the freed slot must go to the MOVER,
+                    // not merely "some torrent". Identify the active
+                    // auto-managed slot-holder (the control is .queued and
+                    // the forced torrent is not auto-managed — neither can
+                    // match), remove it, and the manager must promote the
+                    // mover while the control STAYS queued.
+                    var activeID: TorrentID?
+                    for id in topIDs where id != moverID {
+                        if let t = await queueEngine.torrent(id: id),
+                           let s = try? await t.status(),
+                           s.autoManaged, s.state != .queued {
+                            activeID = id
+                            break
+                        }
+                    }
+                    var promoteOK = false
+                    var promoteDetail = "no active auto-managed slot-holder found"
+                    if reorderOK, let activeID,
+                       await queueEngine.torrent(id: activeID) != nil {
+                        try await queueEngine.removeTorrent(
+                            id: activeID, deleteFiles: false)
+                        var promoteWaited = 0.0
+                        while promoteWaited < 5.0 {
+                            if let sm = try? await mover.status(),
+                               let sc = try? await control.status() {
+                                promoteDetail =
+                                    "mover=\(stateName(sm.state))@\(sm.queuePosition) "
+                                    + "control=\(stateName(sc.state))@\(sc.queuePosition) "
+                                    + "removed=\(activeID)"
+                                if sm.state != .queued && sc.state == .queued {
+                                    promoteOK = true
+                                    break
+                                }
+                            }
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            promoteWaited += 0.15
+                        }
+                    }
+                    topOK = reorderOK && promoteOK
+                    topDetail = "moverPos \(moverPos)->\(moverPosNow) "
+                        + "controlPos \(controlPos)->\(controlPosNow) "
+                        + "reorderOK=\(reorderOK); \(promoteDetail) "
+                        + "waitedS=\(seconds(topParkWaited))"
+                }
+                report(scenario, "queue-position-top", passed: topOK,
+                       detail: "want the deeper .queued torrent moved to the "
+                         + "front (position 0) and promoted when the slot "
+                         + "frees, control stays queued; \(topDetail)")
+                ok = ok && topOK
 
                 await queueEngine.stop()
                 queueOutcome.value = ok
@@ -1195,9 +1351,17 @@ extension SelfTest {
     }
 
     /// The bytes of a minimal single-file v1 `.torrent` for the ".part"
-    /// selftest leg: one file "partproof.bin", 32768 bytes of 0x00, ONE piece
-    /// of 32768, no announce key (no tracker traffic — the test1 fixture's
-    /// pattern, so the leg is deterministic and offline).
+    /// selftest leg: one file `name` (default "partproof.bin"), 32768 bytes
+    /// of 0x00, ONE piece of 32768, no announce key (no tracker traffic —
+    /// the test1 fixture's pattern, so the leg is deterministic and
+    /// offline).
+    ///
+    /// The `name` parameter exists for the queue legs, which need SEVERAL
+    /// distinct torrents: the name is part of the info dict, so a different
+    /// name yields a different info-hash even with identical content — no
+    /// hash collision, no fixture dependency. The bencode length prefix is
+    /// the name's UTF-8 BYTE count (the dict is emitted as `.utf8`), so a
+    /// multi-byte name still encodes correctly.
     ///
     /// The piece hash is the SHA-1 of 32768 zero bytes, precomputed on this
     /// host with `dd if=/dev/zero bs=32768 count=1 | shasum -a 1` =
@@ -1205,13 +1369,13 @@ extension SelfTest {
     /// Bencode dict keys must be sorted: "length" < "name" < "piece length" <
     /// "pieces" (the space 0x20 in "piece length" sorts before 's' 0x73, so
     /// "piece length" precedes "pieces"). Structure: d 4:info d <info> e e.
-    static func partproofTorrentData() -> Data {
+    static func partproofTorrentData(name: String = "partproof.bin") -> Data {
         let sha1OfZeros: [UInt8] = [
             0x51, 0x88, 0x43, 0x18, 0x49, 0xb4, 0x61, 0x31, 0x52, 0xfd,
             0x7b, 0xdb, 0xa6, 0xa3, 0xff, 0x0a, 0x4f, 0xd6, 0x42, 0x4b,
         ]
         var out = Data((
-            "d4:infod6:lengthi32768e4:name13:partproof.bin"
+            "d4:infod6:lengthi32768e4:name\(name.utf8.count):\(name)"
                 + "12:piece lengthi32768e6:pieces20:").utf8)
         out.append(contentsOf: sha1OfZeros)
         out.append(Data("ee".utf8))

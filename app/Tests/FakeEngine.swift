@@ -352,7 +352,13 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     func setUploadLimit(bytesPerSecond: Int?) async throws {}
     func downloadLimit() async throws -> Int? { nil }
     func uploadLimit() async throws -> Int? { nil }
-    func moveQueuePosition(_ direction: QueueDirection) async throws {}
+    // moveQueuePosition is RECORDED (the moveToTop tests assert the exact
+    // direction that reached the engine — a mutation that sent .up or
+    // .bottom instead of .top fails by name). setQueuePosition stays an
+    // inert stub: the app layer never calls it.
+    func moveQueuePosition(_ direction: QueueDirection) async throws {
+        record("moveQueuePosition(\(direction))")
+    }
     func setQueuePosition(_ position: Int) async throws {}
 }
 

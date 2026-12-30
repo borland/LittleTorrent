@@ -328,6 +328,26 @@ struct TorrentListView: View {
                         }
                     }
                     .disabled(!targets.contains { $0.forceStartEnabled })
+                    // Move to Top: the queue-REORDERING sibling of Force
+                    // Start — it does not escape the limit (the torrent
+                    // still waits for a free slot), it just guarantees the
+                    // NEXT free slot goes to it. Any-target enablement from
+                    // the ONE derivation (RowPresentation.moveToTopEnabled:
+                    // queued only — a hard-paused or force-started torrent
+                    // is out of the queue manager's lists, so the reorder
+                    // would be inert even though the torrent KEEPS a queue
+                    // position; an active torrent holds a slot already, a
+                    // stopped torrent has no engine membership). Beside
+                    // Force Start: both are the queue-management pair; the
+                    // action routes through the view model's bulk moveToTop
+                    // over the selection-aware targets.
+                    Button("Move to Top") {
+                        perform {
+                            try await viewModel.moveToTop(
+                                ids: targets.map(\.id))
+                        }
+                    }
+                    .disabled(!targets.contains { $0.moveToTopEnabled })
                     Button("Pause") {
                         perform { try await viewModel.pause(ids: targets.map(\.id)) }
                     }
