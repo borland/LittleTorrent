@@ -1,7 +1,9 @@
 # LittleTorrent — Release Process
 
-How to cut a release, written after cutting **v0.9.1** (2026-12-31, the first one). A future
-agent should be able to repeat it from this file alone.
+How to cut a release, written after cutting **v0.9.1** (2026-12-31). A future agent should be
+able to repeat it from this file alone. Earlier tags exist (`v0.9.0`, `v0.0.4`) — check
+`git tag -l` before assuming a release is the first one; the release notes should describe
+what changed since the previous tag, not restate what the app is.
 
 Repo: `https://github.com/borland/LittleTorrent` — push to `main`, publish via `gh`.
 Author identity: commits carry **no** attribution trailer; the user is the sole author
@@ -111,9 +113,17 @@ downloading the app, not for a reviewer of the diff: features and what they do, 
 
 ## Known gaps
 
-- **Not notarized.** The bundle is ad-hoc signed, so Gatekeeper warns on other Macs. Whether
-  this can be fixed at all depends on the developer account's tier — see the notarization
-  question in the conversation log; a free (non-paid) Apple Developer account cannot produce
-  a Developer ID certificate, and notarization requires one.
+- **Not notarized, and not notarizable on a free account.** Notarization requires a
+  *Developer ID Application* certificate, which only the paid Apple Developer Program
+  ($99/yr) issues; Apple's notarization doc explicitly disqualifies ad-hoc signatures
+  ("Don't use a Mac Distribution, ad hoc, Apple Developer, or local development
+  certificate"). The notary service itself is free — the membership is the cost. If the
+  membership is ever taken out, the change is: sign with the Developer ID identity via
+  `LT_CODE_SIGN_IDENTITY`, enable Hardened Runtime, then `notarytool submit` +
+  `stapler staple`. Until then, users on other Macs must clear the quarantine attribute
+  themselves (`xattr -d com.apple.quarantine LittleTorrent.app`); on macOS 15+ the
+  right-click→Open bypass is gone, so it is System Settings → Privacy & Security →
+  "Open Anyway", or the `xattr` route, which is the more reliable one for an ad-hoc
+  signature (the signature differs per build, so "Open Anyway" approvals do not stick).
 - **No changelog file in the repo.** The release notes on GitHub are the changelog.
 - **No CI.** Every step above is manual.
