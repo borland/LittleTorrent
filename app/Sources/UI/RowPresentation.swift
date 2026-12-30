@@ -208,4 +208,32 @@ extension TorrentRow {
         guard let state else { return false }
         return state != .paused && state != .stopped
     }
+
+    /// Whether Force Start is available: the torrent is `.queued` — the ONE
+    /// state where force start has something to force. `.queued` is
+    /// libtorrent's queue manager's graceful pause (paused + auto-managed,
+    /// LibTorrentTorrent.mapStatus): the torrent is waiting for an active
+    /// slot at or over the session's queue limit. Force Start is the escape
+    /// hatch from those limits — it takes the torrent OUT of the queue
+    /// manager's hands (`setAutoManage(false)`; only auto-managed torrents
+    /// ever enter its lists) and resumes it, so it runs NOW even at or over
+    /// the limit (TorrentListViewModel.forceStart).
+    /// Every other state reads NO enablement:
+    ///  - `.paused` is a USER hold (the Pause action's own
+    ///    setAutoManage(false)+pause() sequence) — Start is the tool that
+    ///    resumes it; force-starting would override an explicit hold the
+    ///    user placed themselves, and the queue limit is not what's holding
+    ///    it;
+    ///  - active states (`.downloading`, `.seeding`, ...) are already
+    ///    running — there is nothing to force;
+    ///  - `.stopped` has no engine membership — Start's re-add path is the
+    ///    way back, and it does NOT re-force-start: if the record carries
+    ///    the durable forceStarted marker it restores the NORMAL
+    ///    queue-managed state (setAutoManage(true)+resume, marker
+    ///    consumed — bullet 2), otherwise it re-adds with resume() only so
+    ///    a deliberately-paused torrent is never re-queued
+    ///    (TorrentListViewModel.start);
+    ///  - `nil` state = no enablement yet (the house rule every derivation
+    ///    above shares).
+    var forceStartEnabled: Bool { state == .queued }
 }

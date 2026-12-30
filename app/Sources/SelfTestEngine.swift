@@ -41,9 +41,16 @@ extension SelfTest {
     ///    queued torrent with NO user action (libtorrent's own auto manager
     ///    re-runs on the settings change) — the live re-evaluation the
     ///    idle-CPU attention gate relies on.
+    ///  - `queue-limits-force-start` — libtorrent 2.x has no `force_start`
+    ///    handle method; the app's force start composes
+    ///    setAutoManage(false)+resume(). This leg proves the composition on
+    ///    the real engine: a torrent re-parked over the limit runs anyway
+    ///    and STAYS running (out of the queue manager's lists — the
+    ///    manager cannot re-pause it).
     ///
-    /// Timing: bounded polls (2 s / 5 s / 5 s ceilings — failure evidence
-    /// only, never a pass risk; typical resolution < 0.5 s each).
+    /// Timing: bounded polls (2 s / 5 s / 5 s / 5 s + a 2 s stability
+    /// window — ceilings are failure evidence only, never a pass risk;
+    /// typical resolution < 0.5 s each).
     static func sessionScenario(_ scenario: String) -> Bool {
         let expectedVersion = "2.1.3.0"
 
@@ -233,6 +240,87 @@ extension SelfTest {
                        detail: "want zero .queued after limit raised to 2; "
                          + "\(promoteDetail) waitedS=\(seconds(promoteWaited))")
                 ok = ok && promoteOK
+
+                // (e) FORCE-START: libtorrent 2.x has NO `force_start`
+                // handle method (removed with the 1.x API — the vendored
+                // 2.1.3 source carries no trace of it; the simulation
+                // suite's `force_started` test defines the state as "not
+                // auto-managed and not paused"). The app's forceStart
+                // composes the frozen protocol's own members
+                // (setAutoManage(false) THEN resume()); this leg proves
+                // the composition against the REAL engine: re-park (limit
+                // back to 1), take the .queued torrent out of the queue
+                // manager's lists and resume it — it must run OVER the
+                // limit and STAY running (the manager's recalculation
+                // only considers auto-managed torrents, so it cannot
+                // re-pause one that left the lists).
+                await queueEngine.setQueueLimits(
+                    QueueLimits(maxActiveDownloads: 1, maxActiveSeeds: 4))
+                var reparkWaited = 0.0
+                var reparkedID: TorrentID?
+                var reparkDetail = "timeout"
+                while reparkWaited < 5.0 {
+                    var queued: [TorrentID] = []
+                    var states: [String] = []
+                    for id in queueIDs {
+                        if let torrent = await queueEngine.torrent(id: id),
+                           let status = try? await torrent.status() {
+                            states.append("\(stateName(status.state))")
+                            if status.state == .queued { queued.append(id) }
+                        }
+                    }
+                    reparkDetail = "states=[\(states.joined(separator: " "))]"
+                    if queued.count == 1 {
+                        reparkedID = queued[0]
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    reparkWaited += 0.15
+                }
+                var forceWaited = 0.0
+                var forceOK = false
+                var forceDetail = "re-park failed (want one .queued): \(reparkDetail)"
+                if let forcedID = reparkedID,
+                   let forced = await queueEngine.torrent(id: forcedID) {
+                    // The app's exact sequence — auto-manage OFF FIRST, so
+                    // the manager's recalculation (fired by the
+                    // auto_managed change itself) already sees the torrent
+                    // out of its lists when the resume un-pauses it.
+                    try await forced.setAutoManage(false)
+                    try await forced.resume()
+                    while forceWaited < 5.0 {
+                        if let status = try? await forced.status() {
+                            forceDetail = "state=\(stateName(status.state)) "
+                                + "autoManaged=\(status.autoManaged)"
+                            if status.state != .queued && !status.autoManaged {
+                                forceOK = true
+                                break
+                            }
+                        }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        forceWaited += 0.15
+                    }
+                    // STABILITY: a 2 s window proves the queue manager
+                    // cannot re-pause it — the other torrent is the only
+                    // auto-managed active downloader (one = the limit), so
+                    // nothing else gets paused either and the forced
+                    // torrent's facts must not move.
+                    if forceOK {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        if let status = try? await forced.status(),
+                           status.state == .queued || status.autoManaged {
+                            forceOK = false
+                            forceDetail = "STABILITY FAILED after 2s: "
+                                + "state=\(stateName(status.state)) "
+                                + "autoManaged=\(status.autoManaged)"
+                        }
+                    }
+                }
+                report(scenario, "queue-limits-force-start", passed: forceOK,
+                       detail: "want the .queued torrent running with "
+                         + "autoManaged=false, stable over 2s; \(forceDetail) "
+                         + "waitedS=\(seconds(forceWaited))")
+                ok = ok && forceOK
 
                 await queueEngine.stop()
                 queueOutcome.value = ok

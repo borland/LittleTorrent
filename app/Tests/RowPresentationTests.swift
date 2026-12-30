@@ -114,6 +114,7 @@ final class RowPresentationTests: XCTestCase {
         XCTAssertFalse(row.startEnabled)
         XCTAssertFalse(row.stopEnabled)
         XCTAssertFalse(row.pauseEnabled)
+        XCTAssertFalse(row.forceStartEnabled)
         XCTAssertNil(row.stateLabel)
         XCTAssertEqual(row.displayName, "Fetching metadata…")
         XCTAssertEqual(row.progressText, "0.0%")
@@ -133,6 +134,12 @@ final class RowPresentationTests: XCTestCase {
         XCTAssertTrue(row.pauseEnabled,
                       "a queued torrent IS pauseable now — Pause makes the "
                       + "hold observably final (2026-12-27 pause/stop fix)")
+        XCTAssertTrue(row.forceStartEnabled,
+                      ".queued is THE force-start state — the torrent is "
+                      + "waiting for an active slot at/over the queue "
+                      + "limit, and force start is the escape hatch "
+                      + "(setAutoManage(false)+resume: runs now, out of "
+                      + "the queue manager's hands)")
         XCTAssertEqual(row.stateLabel, "Queued")
     }
 
@@ -149,6 +156,10 @@ final class RowPresentationTests: XCTestCase {
                       "a paused torrent IS stoppable now — Stop is the "
                       + "app-level removal (2026-12-27 pause/stop fix)")
         XCTAssertFalse(row.pauseEnabled)
+        XCTAssertFalse(row.forceStartEnabled,
+                       ".paused is a USER hold (Pause's own sequence) — "
+                       + "Start is the tool that resumes it; the queue "
+                       + "limit is not what's holding it")
         XCTAssertEqual(row.stateLabel, "Paused")
     }
 
@@ -164,6 +175,11 @@ final class RowPresentationTests: XCTestCase {
                        "Stop on a stopped row is a no-op — disabled")
         XCTAssertFalse(row.pauseEnabled,
                        "a stopped torrent has no engine membership to pause")
+        XCTAssertFalse(row.forceStartEnabled,
+                       "a stopped torrent has no engine membership to "
+                       + "force start — Start's re-add path is the way "
+                       + "back, and it re-adds with resume() only (it does "
+                       + "not re-force-start)")
         XCTAssertEqual(row.stateLabel, "Stopped")
     }
 
@@ -172,6 +188,9 @@ final class RowPresentationTests: XCTestCase {
         XCTAssertFalse(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
         XCTAssertTrue(row.pauseEnabled)
+        XCTAssertFalse(row.forceStartEnabled,
+                       "an active torrent is already running — nothing "
+                       + "to force")
         XCTAssertEqual(row.stateLabel, "Downloading")
     }
 

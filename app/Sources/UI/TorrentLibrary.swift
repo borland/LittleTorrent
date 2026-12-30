@@ -66,9 +66,9 @@ enum TorrentSource: Codable, Equatable {
 /// must restore.
 ///
 /// SCHEMA EVOLUTION: the Codable conformance is CUSTOM so a library.json
-/// written before the `stopped` field existed still decodes — `stopped`
-/// defaults to `false` when the key is missing. Without this, adding a
-/// REQUIRED field would make every pre-existing library undecodable, and
+/// written before `stopped`/`forceStarted` existed still decodes — those
+/// fields default to `false` when the key is missing. Without this, adding
+/// a REQUIRED field would make every pre-existing library undecodable, and
 /// `load()`'s corruption rule would drop the user's ENTIRE list to the
 /// empty state (the file store is one JSON array, not per-key like
 /// PreferencesStore — there is no per-field degrade). Encoding always
@@ -102,9 +102,23 @@ struct TorrentLibraryRecord: Codable, Equatable {
     /// Decoding-defaults to `false` for pre-feature libraries (see the
     /// type doc).
     var stopped: Bool
+    /// The user FORCE-STARTED this torrent (out of the queue manager's
+    /// hands) and nothing has superseded that intent. `autoManaged` alone
+    /// cannot express it: a user-PAUSED torrent carries the same
+    /// `autoManaged == false`, and Start on a stopped row must restore
+    /// queue management for the force-started one WITHOUT re-queuing the
+    /// deliberately-paused one. Set by `forceStart`, cleared by an
+    /// explicit `start` on a stopped row (the restore) or by `pause`
+    /// (a deliberate hold supersedes the force), preserved by `stop`
+    /// (bullet 1: Stop is the same as otherwise) and by a plain restart
+    /// (bullet 2's restore happens only on an explicit Start).
+    /// Decoding-defaults to `false` for pre-feature libraries (see the
+    /// type doc).
+    var forceStarted: Bool
 
     init(id: TorrentID, source: TorrentSource, savePath: URL, name: String,
-         paused: Bool, autoManaged: Bool, stopped: Bool = false) {
+         paused: Bool, autoManaged: Bool, stopped: Bool = false,
+         forceStarted: Bool = false) {
         self.id = id
         self.source = source
         self.savePath = savePath
@@ -112,10 +126,12 @@ struct TorrentLibraryRecord: Codable, Equatable {
         self.paused = paused
         self.autoManaged = autoManaged
         self.stopped = stopped
+        self.forceStarted = forceStarted
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, source, savePath, name, paused, autoManaged, stopped
+        case id, source, savePath, name, paused, autoManaged, stopped,
+             forceStarted
     }
 
     init(from decoder: Decoder) throws {
@@ -130,6 +146,10 @@ struct TorrentLibraryRecord: Codable, Equatable {
         // `stopped` existed has no such key — every one of its records
         // was an in-engine torrent, so `false` is the honest decode.
         stopped = (try? c.decode(Bool.self, forKey: .stopped)) ?? false
+        // Same evolution rule for `forceStarted`: a pre-force-start
+        // library never force-started anything, so `false` is honest.
+        forceStarted =
+            (try? c.decode(Bool.self, forKey: .forceStarted)) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -141,6 +161,7 @@ struct TorrentLibraryRecord: Codable, Equatable {
         try c.encode(paused, forKey: .paused)
         try c.encode(autoManaged, forKey: .autoManaged)
         try c.encode(stopped, forKey: .stopped)
+        try c.encode(forceStarted, forKey: .forceStarted)
     }
 }
 

@@ -466,6 +466,68 @@ final class TorrentListViewModelTests: XCTestCase {
         }
     }
 
+    // MARK: Force start
+
+    func testForceStartAppliesSetAutoManageFalseThenResume() async throws {
+        // forceStart(id) is setAutoManage(false) THEN resume(), in that
+        // order — the composition standing in for libtorrent 2.x's REMOVED
+        // force_start handle method ("not auto-managed and not paused",
+        // per the vendored simulation suite's force_started test). The
+        // auto-manage-first order is load-bearing and the recorded call
+        // log is the proof: resuming before clearing auto-manage leaves an
+        // over-limit torrent active AND auto-managed for a window — the
+        // queue manager's next recalculation could gracefully pause it,
+        // silently undoing the force. Force start KEEPS engine membership
+        // — NO removal is recorded (Stop is the only removal path).
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        try await vm.forceStart(id: id)
+        XCTAssertEqual(torrent.recordedCalls, ["setAutoManage(false)", "resume"])
+        XCTAssertTrue(engine.removals.isEmpty,
+                      "force start keeps engine membership — no removal")
+    }
+
+    func testForceStartUnknownIDThrows() async {
+        // Same unknown-id contract as start/stop/pause: the error carries
+        // the id it was addressed with.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
+        do {
+            try await vm.forceStart(id: bogusID)
+            XCTFail("forceStart(bogus) did not throw")
+        } catch let error as TorrentListError {
+            guard case .unknownTorrent(let threwID) = error else {
+                XCTFail("wrong TorrentListError case: \(error)")
+                return
+            }
+            XCTAssertEqual(threwID, bogusID)
+        } catch {
+            XCTFail("wrong error type: \(error)")
+        }
+    }
+
+    func testBulkForceStartAppliesSequenceToEveryID() async throws {
+        // The bulk contract: EVERY torrent's recorded log carries the
+        // force-start sequence — a mutation that applied it to only the
+        // first id fails this by name.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id1 = try await vm.addMagnet(link: "magnet:?xt=urn:btih:aaa")
+        let id2 = try await vm.addMagnet(link: "magnet:?xt=urn:btih:bbb")
+        guard let t1 = engine.fakeTorrent(id1),
+              let t2 = engine.fakeTorrent(id2) else {
+            XCTFail("the session is missing a torrent"); return
+        }
+        try await vm.forceStart(ids: [id1, id2])
+        XCTAssertEqual(t1.recordedCalls, ["setAutoManage(false)", "resume"])
+        XCTAssertEqual(t2.recordedCalls, ["setAutoManage(false)", "resume"])
+    }
+
     // MARK: Held-row enablement + mutations
 
     func testQueuedRowIsPauseableAndPauseSequenceSticks() async throws {

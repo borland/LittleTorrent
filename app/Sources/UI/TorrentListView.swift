@@ -310,6 +310,24 @@ struct TorrentListView: View {
                         perform { try await viewModel.start(ids: targets.map(\.id)) }
                     }
                     .disabled(!targets.contains { $0.startEnabled })
+                    // Force Start: the queue-limit escape hatch — runs a
+                    // QUEUED torrent now even at/over the limit
+                    // (setAutoManage(false)+resume; the derivation lives in
+                    // RowPresentation.forceStartEnabled: queued only — a
+                    // paused torrent is a user hold that Start resumes, an
+                    // active torrent has nothing to force, a stopped
+                    // torrent's Start is the re-add path, which restores
+                    // the normal queue-managed state only when the record
+                    // carries the forceStarted marker). Beside Start: it IS a start,
+                    // the queue-defying one. Any-target enablement, same
+                    // as its neighbours.
+                    Button("Force Start") {
+                        perform {
+                            try await viewModel.forceStart(
+                                ids: targets.map(\.id))
+                        }
+                    }
+                    .disabled(!targets.contains { $0.forceStartEnabled })
                     Button("Pause") {
                         perform { try await viewModel.pause(ids: targets.map(\.id)) }
                     }
