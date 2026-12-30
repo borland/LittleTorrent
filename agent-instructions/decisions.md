@@ -19,7 +19,7 @@ Running log of decisions made BY THE USER for this project — add a bullet when
 
 - **Boost vendoring mechanism = fetch at build time, NOT committed** (user, 2026-12-24): `scripts/vendor-boost.sh` downloads the pinned 1.93.0 tarball, sha256-verifies it, and extracts the header tree into gitignored `vendor/boost/`. The extracted tree is not committed.
 
-- **Real-torrent test fixtures: public torrents from linuxtracker.org** (user, 2026-12-24). Step 7 testing uses real torrents, not synthetic ones — this retracts the earlier "we can't test with real torrents, so stop at that part of the plan" instruction; the testing step is no longer a hard stop. User caveat: these are real torrents — seed/peer availability is not guaranteed and download duration is unknown, so a test that stalls or finds zero peers is not evidence of a bug. The fixture choices and full URLs/info-hashes are recorded in `plan.md`.
+- **Real-torrent test fixtures: public torrents from linuxtracker.org** (user, 2026-12-24). Step 7 testing uses real torrents, not synthetic ones — this retracts the earlier "we can't test with real torrents, so stop at that part of the plan" instruction; the testing step is no longer a hard stop. User caveat: these are real torrents — seed/peer availability is not guaranteed and download duration is unknown, so a test that stalls or finds zero peers is not evidence of a bug. The fixture choices and full URLs/info-hashes are recorded in the fixtures note in `agent-instructions/improvements.md`.
 
 - **The orchestrator delegates all detail work, including verification** (user, 2026-12-24): when acting as orchestrator, the main agent must not do investigation, verification, diagnosis, builds, tests, or authoring itself — it launches a subagent for that and acts on the report. The orchestrator is solely responsible for ensuring the next step is taken, not for the detail. Recorded as a rule in `breakdown.md`'s execution protocol.
 
@@ -61,7 +61,7 @@ Running log of decisions made BY THE USER for this project — add a bullet when
 
 - **Dock badge confirmed working by the user** (user, 2026-12-28): "The badge overlay works well" — confirming the Dock speed-overlay behavior shipped in commit `0937498`.
 
-- **decisions.md scope — user decisions only** (user, 2026-12-28). The user directed: this file captures decisions made by THEM — not orchestrator/agent implementation records, evidence summaries, rulings, adjudications, or disclosures. All agent-authored content was removed on 2026-12-28 (recoverable from git history). The standing rule is recorded in the improvements.md orchestrator bootstrap and decision-tracking rule; implementation/verification records live in improvements.md's ✅ DONE evidence blocks, durable rationale in code comments.
+- **decisions.md scope — user decisions only** (user, 2026-12-28). The user directed: this file captures decisions made by THEM — not orchestrator/agent implementation records, evidence summaries, rulings, adjudications, or disclosures. All agent-authored content was removed on 2026-12-28 (recoverable from git history). The standing rule is recorded in the `agent-instructions/improvements.md` orchestrator bootstrap; implementation/verification records live in improvements.md's ✅ DONE entries, durable rationale in code comments.
 
 ## Open questions
 
