@@ -405,8 +405,8 @@ struct TorrentListView: View {
             // `TorrentState.isActive`, STRICTER than the menu's
             // `stopEnabled` by design — StartStopToggle.swift's header
             // records why a paused selection reads play). Declared
-            // between the "+" menu and Reveal in Finder,
-            // so it renders third-from-right in the automatic trailing
+            // between the "+" menu and the Remove button,
+            // so it renders fourth-from-right in the automatic trailing
             // block (declaration order = visual order — the rule the
             // Properties comment below records). ICON-ONLY by design (the
             // same reading as Reveal in Finder beside it). The symbol
@@ -428,6 +428,35 @@ struct TorrentListView: View {
                 .help(StartStopToggle.title(for: action))
                 .accessibilityLabel(StartStopToggle.title(for: action))
                 .disabled(action == nil)
+            }
+            // Remove: the toolbar delete button — removes the VISIBLE
+            // selection from the app, with the per-torrent file handling
+            // decided by `RemoveSelection.partition`, which deletes a
+            // row's files ONLY when its data is proven incomplete
+            // (complete, Stopped, and not-yet-observed rows keep theirs —
+            // see that file's header for why completeness cannot be a
+            // state-equality test). Declared between Start/Stop and Reveal in
+            // Finder, so it renders third-from-right in the automatic
+            // trailing block (declaration order = visual order — the rule
+            // the Properties comment below records). ICON-ONLY by design
+            // (the same reading as its neighbours). The tooltip carries
+            // the conditional file handling in full
+            // (`RemoveSelection.helpDetail`); the accessibility label is
+            // the action's name (`actionTitle`). Enablement is the
+            // derivation's `isEnabled` (non-empty selection) applied to
+            // the VISIBLE selection (the same
+            // never-address-a-filter-hidden-torrent discipline as
+            // `toolbarRevealTargets`).
+            ToolbarItem {
+                Button {
+                    performRemove(targets: toolbarVisibleSelection)
+                } label: {
+                    Image(systemName: RemoveSelection.toolbarSymbolName)
+                }
+                .help(RemoveSelection.helpDetail)
+                .accessibilityLabel(RemoveSelection.actionTitle)
+                .disabled(!RemoveSelection.isEnabled(
+                    toolbarVisibleSelection))
             }
             // Reveal in Finder: declared
             // between the "+" menu and Properties, so it renders second-
@@ -459,7 +488,7 @@ struct TorrentListView: View {
             // renders at the rightmost end of the automatic trailing block
             // (declaration order = visual order — the same rule the filter
             // textbox's comment above records). CROWDING NOTE: the trailing
-            // block packs 7 items against the 480 pt minWidth — at the
+            // block packs 8 items against the 480 pt minWidth — at the
             // minimum width macOS may collapse items into its own ⋯
             // overflow (the platform's behavior; a known residual as the
             // block grows). Enabled only when exactly ONE
@@ -489,7 +518,7 @@ struct TorrentListView: View {
         // The "Blank Canvas" fix: an OVERLAY — not a replacement of the
         // List — so the
         // List keeps everything the empty state must not lose: the toolbar
-        // items (filters, "+", Start/Stop, Reveal in Finder, Properties — toolbar
+        // items (filters, "+", Start/Stop, Remove, Reveal in Finder, Properties — toolbar
         // content is collected from the view HIERARCHY, so replacing the
         // List would drop them),
         // the `.dropDestination` (drag a .torrent onto the empty area and
@@ -649,6 +678,25 @@ struct TorrentListView: View {
             perform { try await viewModel.start(ids: targets.map(\.id)) }
         case .stop:
             perform { try await viewModel.stop(ids: targets.map(\.id)) }
+        }
+    }
+
+    // MARK: Remove invocation
+
+    /// Dispatches Remove through the view model's bulk remove — TWO calls
+    /// in one perform: the KEEP-files ids FIRST, the DELETE-files ids
+    /// second. The order is load-bearing under the bulk contract's
+    /// fail-fast: a failure in the keep pass aborts before any file
+    /// deletion is attempted. Empty id lists are successful no-ops, so
+    /// neither call needs a guard (a selection that is entirely complete,
+    /// or entirely partial, simply exercises one side).
+    private func performRemove(targets: [TorrentRow]) {
+        let plan = RemoveSelection.partition(targets)
+        perform {
+            try await viewModel.remove(
+                ids: plan.keepFiles, deleteFiles: false)
+            try await viewModel.remove(
+                ids: plan.deleteFiles, deleteFiles: true)
         }
     }
 
