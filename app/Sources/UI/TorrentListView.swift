@@ -192,6 +192,20 @@ struct TorrentListView: View {
 
     /// Drives the magnet-link sheet.
     @State private var showsMagnetSheet = false
+    /// Drives the remove-confirmation sheet (the shared entry point's
+    /// "are you sure" dialog).
+    @State private var showsRemoveConfirmation = false
+    /// The selection awaiting removal confirmation — the rows the sheet
+    /// was opened with. The CONFIRMED removal re-reads these ids against
+    /// the view model's LIVE rows before partitioning (see
+    /// `confirmRemoval`), so a row that completed or vanished while the
+    /// dialog was open is never deleted from a stale snapshot.
+    @State private var pendingRemoval: [TorrentRow] = []
+    /// The confirmation sheet's checkbox state — SEEDED from
+    /// `RemoveSelection.defaultDeleteFiles` every time the sheet opens
+    /// (never a sticky user preference: the default is derived from the
+    /// selection's download state, per the requirement).
+    @State private var pendingRemovalDeleteFiles = false
     /// Last action failure's message, shown in an alert; nil when there is
     /// nothing to show.
     @State private var actionError: String?
@@ -242,6 +256,16 @@ struct TorrentListView: View {
         .sheet(isPresented: $showsMagnetSheet) {
             MagnetLinkSheet { link in
                 addMagnetGUI(link)
+            }
+        }
+        // The remove-confirmation sheet — the shared entry point's "are
+        // you sure" dialog (the toolbar Remove button AND the
+        // backspace/delete key both open it; see `beginRemoval`).
+        .sheet(isPresented: $showsRemoveConfirmation) {
+            RemoveConfirmationSheet(
+                targets: pendingRemoval,
+                deleteFiles: $pendingRemovalDeleteFiles) {
+                confirmRemoval()
             }
         }
         .alert(
@@ -347,6 +371,18 @@ struct TorrentListView: View {
             }
             return true
         }
+        // The backspace/delete key — the KEYBOARD half of the shared
+        // remove entry point: it routes to the SAME `beginRemoval` the
+        // toolbar button calls (see `handleDeleteKey`), with the
+        // text-field hazard guard and the toolbar button's own
+        // enablement. `.onDeleteCommand` is the sanctioned macOS surface
+        // for the delete key (the platform's own "delete the selected
+        // item" command); a `.keyboardShortcut` on the button cannot
+        // carry a modifier-less key reliably, and a menu command would
+        // ignore the list's selection context.
+        .onDeleteCommand {
+            handleDeleteKey()
+        }
         .toolbar {
             // Filter/sort controls — thin bindings through the view model's
             // setters (setNameFilter/setStatusFilter/setRowSort publish AND
@@ -429,13 +465,16 @@ struct TorrentListView: View {
                 .accessibilityLabel(StartStopToggle.title(for: action))
                 .disabled(action == nil)
             }
-            // Remove: the toolbar delete button — removes the VISIBLE
-            // selection from the app, with the per-torrent file handling
-            // decided by `RemoveSelection.partition`, which deletes a
-            // row's files ONLY when its data is proven incomplete
-            // (complete, Stopped, and not-yet-observed rows keep theirs —
-            // see that file's header for why completeness cannot be a
-            // state-equality test). Declared between Start/Stop and Reveal in
+            // Remove: the toolbar delete button — the SHARED remove entry
+            // point (`beginRemoval`, the same function the backspace/delete
+            // key invokes): it opens the confirmation sheet, whose
+            // checkbox gates the per-torrent file handling decided by
+            // `RemoveSelection.partition` — a row's files are deleted ONLY
+            // when its data is proven incomplete (complete, Stopped, and
+            // not-yet-observed rows keep theirs — see that file's header
+            // for why completeness cannot be a state-equality test, and
+            // its section 5 for how the checkbox composes with the
+            // partition). Declared between Start/Stop and Reveal in
             // Finder, so it renders third-from-right in the automatic
             // trailing block (declaration order = visual order — the rule
             // the Properties comment below records). ICON-ONLY by design
@@ -449,7 +488,7 @@ struct TorrentListView: View {
             // `toolbarRevealTargets`).
             ToolbarItem {
                 Button {
-                    performRemove(targets: toolbarVisibleSelection)
+                    beginRemoval(targets: toolbarVisibleSelection)
                 } label: {
                     Image(systemName: RemoveSelection.toolbarSymbolName)
                 }
@@ -683,21 +722,108 @@ struct TorrentListView: View {
 
     // MARK: Remove invocation
 
-    /// Dispatches Remove through the view model's bulk remove — TWO calls
-    /// in one perform: the KEEP-files ids FIRST, the DELETE-files ids
-    /// second. The order is load-bearing under the bulk contract's
-    /// fail-fast: a failure in the keep pass aborts before any file
-    /// deletion is attempted. Empty id lists are successful no-ops, so
-    /// neither call needs a guard (a selection that is entirely complete,
-    /// or entirely partial, simply exercises one side).
-    private func performRemove(targets: [TorrentRow]) {
-        let plan = RemoveSelection.partition(targets)
-        perform {
-            try await viewModel.remove(
-                ids: plan.keepFiles, deleteFiles: false)
-            try await viewModel.remove(
-                ids: plan.deleteFiles, deleteFiles: true)
+    /// The SHARED remove entry point — the ONE function the toolbar Remove
+    /// button AND the backspace/delete key both invoke (the requirement's
+    /// "same function"): it opens the confirmation sheet for the given
+    /// rows, seeding the sheet's checkbox from
+    /// `RemoveSelection.defaultDeleteFiles` (the derivation's reading of
+    /// the selection's download state — ON exactly when some selected row
+    /// is proven incomplete, so the default and the deletion the checkbox
+    /// gates can never disagree). An empty target list addresses nothing
+    /// and opens nothing.
+    private func beginRemoval(targets: [TorrentRow]) {
+        guard !targets.isEmpty else { return }
+        pendingRemoval = targets
+        pendingRemovalDeleteFiles = RemoveSelection.defaultDeleteFiles(
+            targets)
+        showsRemoveConfirmation = true
+    }
+
+    /// The backspace/delete key's handler — the keyboard half of the
+    /// shared entry point: it routes to the SAME `beginRemoval` the
+    /// toolbar button calls, over the SAME visible selection, under the
+    /// SAME enablement.
+    ///
+    /// THE TEXT-FIELD HAZARD (a real data-loss risk): a backspace typed
+    /// into the filter textbox — or any other text control — belongs to
+    /// THAT control, never to the list. The guard below reads the key
+    /// window's first responder: while a text-editing control owns it
+    /// (the control itself or its field editor — `isDeleteKeySafe` covers
+    /// both AppKit text classes), the delete key is the control's own
+    /// editing command and this handler declines. The check is a pure
+    /// predicate over the responder (`isDeleteKeySafe`), unit-tested
+    /// headlessly with real AppKit controls.
+    private func handleDeleteKey() {
+        // Enablement parity with the toolbar button: an empty visible
+        // selection addresses nothing (the same `isEnabled` the button's
+        // `.disabled` binds).
+        guard RemoveSelection.isEnabled(toolbarVisibleSelection) else {
+            return
         }
+        // The text-field hazard guard (see the type doc above).
+        guard TorrentListView.isDeleteKeySafe(
+            responder: NSApp.keyWindow?.firstResponder) else { return }
+        // No sheet in flight: the delete key must not stack a second
+        // modal over the magnet sheet or an already-open confirmation.
+        guard !showsMagnetSheet && !showsRemoveConfirmation else { return }
+        beginRemoval(targets: toolbarVisibleSelection)
+    }
+
+    /// Whether the delete key may be read as "remove torrents" — FALSE
+    /// while the key window's first responder is a text-editing control.
+    /// TWO classes, because AppKit's text hierarchy does NOT funnel
+    /// through one base: an editing `NSTextField`'s field editor is an
+    /// `NSTextView` (an `NSText` subclass), while `NSTextField` itself
+    /// descends from `NSControl`, NOT `NSText` (verified: `tf is NSText`
+    /// is statically always false) — so BOTH readings are needed to
+    /// cover the control and its editor. Internal (not private) so the
+    /// hazard guard is unit-testable with real AppKit controls; nil (no
+    /// key window / no responder) is SAFE — with no responder there is
+    /// no text control to steal the key from.
+    static func isDeleteKeySafe(responder: Any?) -> Bool {
+        guard let responder else { return true }
+        return !(responder is NSText || responder is NSTextField)
+    }
+
+    /// Runs the CONFIRMED removal from the sheet's checkbox state:
+    ///
+    ///  - CHECKED: the per-row partition — TWO bulk calls in one perform,
+    ///    the KEEP-files ids FIRST, the DELETE-files ids second. The
+    ///    order is load-bearing under the bulk contract's fail-fast: a
+    ///    failure in the keep pass aborts before any file deletion is
+    ///    attempted. Checking the box never widens the deletion beyond
+    ///    the partition's delete side (complete, stopped, and unobserved
+    ///    rows keep their files — RemoveSelection's file header section
+    ///    5). Empty id lists are successful no-ops, so neither call needs
+    ///    a guard.
+    ///  - UNCHECKED: ONE bulk remove with deleteFiles: false — every
+    ///    selected row leaves the app, no files are touched.
+    ///
+    /// The partition (and the unchecked path's id list) is derived from
+    /// the view model's LIVE rows, re-read at confirm time: the sheet
+    /// holds a snapshot taken when it opened, and a torrent that
+    /// COMPLETED (or vanished) while the dialog was open must never be
+    /// deleted from the stale snapshot — the conservative rule holds
+    /// across the dialog's lifetime, not just at its opening.
+    private func confirmRemoval() {
+        let ids = Set(pendingRemoval.map(\.id))
+        let liveRows = viewModel.rows.filter { ids.contains($0.id) }
+        showsRemoveConfirmation = false
+        if pendingRemovalDeleteFiles {
+            let plan = RemoveSelection.partition(liveRows)
+            perform {
+                try await viewModel.remove(
+                    ids: plan.keepFiles, deleteFiles: false)
+                try await viewModel.remove(
+                    ids: plan.deleteFiles, deleteFiles: true)
+            }
+        } else {
+            perform {
+                try await viewModel.remove(
+                    ids: liveRows.map(\.id), deleteFiles: false)
+            }
+        }
+        pendingRemoval = []
     }
 
     // MARK: Reveal in Finder invocation
@@ -1236,6 +1362,78 @@ struct MagnetLinkSheet: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(link.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding()
+    }
+}
+
+// MARK: - Remove confirmation sheet
+
+/// The remove action's confirmation dialog — the "are you sure" the
+/// shared entry point (`beginRemoval`) presents, and the home of the ONE
+/// checkbox that gates file deletion for the whole selection.
+///
+/// Composition with the per-row partition (RemoveSelection's file header
+/// section 5): the checkbox SUBORDINATES to the partition, never
+/// overrides it — confirming with the box checked still partitions, so
+/// complete, stopped, and unobserved rows keep their files. The message
+/// is `RemoveSelection.helpDetail` reused VERBATIM (the toolbar tooltip's
+/// sentence — the dialog and the tooltip cannot drift in what they
+/// promise), the checkbox is `deleteFilesCheckboxLabel` (scoped to
+/// "known to be incomplete" — what checking it actually deletes), and a
+/// selection containing stopped rows shows `stoppedFilesNote` (the one
+/// deletion that can never be performed). The sheet holds NO logic of
+/// its own: the confirm button dismisses and calls the owner's
+/// `confirmRemoval`, which owns the dispatch.
+struct RemoveConfirmationSheet: View {
+    /// The rows the confirmation was opened with (the owner re-reads them
+    /// against live state at confirm time — see `confirmRemoval`).
+    let targets: [TorrentRow]
+    /// The checkbox state — a BINDING to the owner's seeded state
+    /// (`defaultDeleteFiles` at open time; the sheet never re-derives it).
+    @Binding var deleteFiles: Bool
+    /// Called on Remove, AFTER the sheet dismisses (the owner dispatches
+    /// the confirmed removal).
+    let onConfirm: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // The "are you sure" title — the count pluralized, so the
+            // dialog names what it is about to remove.
+            Text(targets.count == 1
+                 ? "Remove 1 torrent?"
+                 : "Remove \(targets.count) torrents?")
+                .font(.headline)
+            // The conditional file handling in full — the toolbar
+            // tooltip's own sentence, reused verbatim (one statement of
+            // what Remove does to files, two surfaces).
+            Text(RemoveSelection.helpDetail)
+            // The checkbox: ONE for the whole selection, defaulted by the
+            // owner from the derivation (never sticky), scoped by its
+            // label to what checking it deletes.
+            Toggle(RemoveSelection.deleteFilesCheckboxLabel,
+                   isOn: $deleteFiles)
+            // The stopped-files honesty note: shown when the selection
+            // CONTAINS stopped rows — the dialog says outright that their
+            // files cannot be deleted, instead of letting the checkbox
+            // imply it.
+            if targets.contains(where: { $0.state == .stopped }) {
+                Text(RemoveSelection.stoppedFilesNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Remove") {
+                    dismiss()
+                    onConfirm()
+                }
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding()

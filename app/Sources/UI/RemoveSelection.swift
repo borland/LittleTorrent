@@ -1,6 +1,8 @@
-// LittleTorrent — app layer: the toolbar Remove button's PURE
-// derivation — ONE button that removes the selected torrents from the
-// app, deciding PER TORRENT whether its files are kept or deleted.
+// LittleTorrent — app layer: the remove action's PURE derivation — ONE
+// entry point (the toolbar Remove button AND the backspace/delete key
+// both invoke it) that removes the selected torrents from the app after
+// a confirmation, deciding PER TORRENT whether its files are kept or
+// deleted.
 //
 // Boundary discipline: app/Sources/UI/, names only the frozen Engine value
 // types (TorrentRow is UI-layer) and Foundation. NO platform call lives
@@ -99,6 +101,30 @@
 //    toolbar's other icons (plus, folder, info.circle — the same
 //    rationale RevealInFinder recorded when it rejected filled
 //    variants).
+//
+// 5. THE CONFIRMATION DIALOG'S CHECKBOX — the shared entry point asks
+//    "are you sure" in ONE sheet whose checkbox ("Also delete the files
+//    of downloads known to be incomplete" — the `deleteFilesCheckboxLabel`
+//    constant verbatim) gates file deletion for the WHOLE
+//    selection, while the partition above decides PER ROW. The two
+//    compose by SUBORDINATION, never by override:
+//     - The checkbox DEFAULTS from the same reading that fills the
+//       partition's delete side (`defaultDeleteFiles` = "some selected
+//       row is proven incomplete"): ON when there is something the
+//       conservative rule would delete, OFF when the selection is
+//       entirely complete, stopped, unobserved, or empty — a checkbox
+//       defaulting ON there would promise a deletion it cannot perform.
+//     - CHECKING it never widens the deletion beyond the partition's
+//       delete side: the confirmed removal still partitions, so
+//       complete, stopped, and unobserved rows keep their files even
+//       with the box checked. The conservative rule holds under the
+//       checkbox exactly as it holds without it.
+//     - The dialog's message (`helpDetail`, reused verbatim) and the
+//       checkbox label carry the scoping to the user, and the
+//       stopped-files note states the one deletion that can NEVER be
+//       performed (a stopped row's files — the view model's documented
+//       limitation), so the dialog never promises what the code cannot
+//       do.
 
 import Foundation
 
@@ -125,6 +151,23 @@ enum RemoveSelection {
     /// The toolbar icon's SF Symbol name. ONE constant, so the name cannot
     /// drift from the rendered one.
     static let toolbarSymbolName = "trash"
+
+    /// The confirmation sheet's checkbox label — scoped to what checking
+    /// it actually deletes (the rows the partition PROVES incomplete), so
+    /// the dialog never promises a deletion of complete, stopped, or
+    /// unobserved torrents' files. ONE constant, so the sheet cannot drift
+    /// from the rule.
+    static let deleteFilesCheckboxLabel =
+        "Also delete the files of downloads known to be incomplete"
+
+    /// The confirmation sheet's note for selections containing stopped
+    /// rows: the ONE deletion that can never be performed (a stopped
+    /// row's files — enumerating them needs the metadata Stop released,
+    /// the view model's documented limitation). The dialog says so
+    /// instead of letting the checkbox imply it.
+    static let stoppedFilesNote =
+        "Stopped torrents keep their files — deleting them needs the "
+        + "engine's metadata, which Stop releases."
 
     /// Whether the row's data is PROVEN incomplete — the only reading that
     /// licenses a deletion (see the file header). A nil state proves
@@ -167,6 +210,18 @@ enum RemoveSelection {
             }
         }
         return (keepFiles, deleteFiles)
+    }
+
+    /// The confirmation sheet's checkbox DEFAULT — ON exactly when the
+    /// selection CONTAINS a proven-incomplete row, the SAME
+    /// `isKnownIncomplete` reading that fills the partition's delete
+    /// side (file header section 5), so the checkbox's default and the
+    /// deletion it gates can never disagree. An all-complete, all-stopped,
+    /// all-unobserved, or empty selection seeds OFF: the conservative
+    /// partition would delete nothing there, and a checkbox defaulting ON
+    /// would promise a deletion it cannot perform.
+    static func defaultDeleteFiles(_ rows: [TorrentRow]) -> Bool {
+        rows.contains(where: isKnownIncomplete)
     }
 
     /// The enablement derivation: a non-empty selection. Every row is
