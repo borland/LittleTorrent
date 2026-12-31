@@ -1,14 +1,10 @@
 import XCTest
 @testable import LittleTorrent
 
-// The properties sub-window's pure logic and its data model, driven
-// against FakeEngine — no libtorrent, no bridge, no window. The view
-// wiring itself (the context-menu/toolbar Buttons, the openWindow call,
-// the Canvas draw) is structural proof plus user-eyeball territory; the
-// logic beneath it is all pinned here. The REAL-engine leg of the
-// availability grid (vendored empty-vs-count semantics, bridge
-// marshaling) is pinned by the addremove selftest scenario; everything
-// pure lives in this file.
+// The properties sub-window's pure logic and data model, against
+// FakeEngine — no libtorrent, no bridge, no window. The view wiring is
+// structural proof plus user eyeball; the real-engine availability grid
+// semantics live in the addremove selftest scenario.
 
 final class TorrentPropertiesTests: XCTestCase {
 
@@ -93,16 +89,15 @@ final class TorrentPropertiesTests: XCTestCase {
     // MARK: Pure presentation — color collapse & enablement
 
     func testPieceCellColorCollapse() {
-        // The frozen surface's Bool bitmap admits exactly two colors:
-        // present -> green(.downloaded), absent -> white(.notDownloaded).
+        // The Bool bitmap admits exactly two colors: present -> green,
+        // absent -> white.
         XCTAssertEqual(PieceCellColor.color(have: true), .downloaded)
         XCTAssertEqual(PieceCellColor.color(have: false), .notDownloaded)
     }
 
     func testAvailabilityCellLevelBands() {
-        // The four bands, BOUNDARY-pinned: every edge of every band is a
-        // distinct assertion, so moving a threshold (2->3, 4->5) fails a
-        // leg — mutation-provable.
+        // The four bands, boundary-pinned: every edge of every band is a
+        // distinct assertion, so moving a threshold fails here.
         XCTAssertEqual(AvailabilityCellLevel.level(availability: 0), .unavailable)
         XCTAssertEqual(AvailabilityCellLevel.level(availability: 1), .rare)
         XCTAssertEqual(AvailabilityCellLevel.level(availability: 2), .moderate)
@@ -148,10 +143,8 @@ final class TorrentPropertiesTests: XCTestCase {
     // MARK: Model over FakeEngine
 
     /// A model whose lookup resolves through FakeEngine's session map —
-    /// the same shape the production closure rides (the holder's seam).
-    /// async: the model's init is main-actor isolated, and the test body
-    /// is a nonisolated XCTest context (the house pattern — TorrentList
-    /// ViewModelTests' makeViewModel).
+    /// the same shape the production closure rides. async: the model's
+    /// init is main-actor isolated and the test body is not.
     private func makeModel(
         engine: FakeEngine, id: TorrentID
     ) async -> TorrentPropertiesModel {
@@ -160,8 +153,7 @@ final class TorrentPropertiesTests: XCTestCase {
         }
     }
 
-    /// Adds a magnet through FakeEngine and gives its torrent a named,
-    /// downloading status — the shared fixture for the model tests.
+    /// The shared fixture: a magnet with a named, downloading status.
     private func addFakeTorrent(
         to engine: FakeEngine, name: String = "test.iso"
     ) async throws -> (TorrentID, FakeTorrent) {
@@ -194,7 +186,7 @@ final class TorrentPropertiesTests: XCTestCase {
         await model.refresh()
 
         // The published state is main-actor isolated; the nonisolated test
-        // body reads it with await (the house pattern — `await vm.rows`).
+        // body reads it with await.
         let state = await model.state
         guard case .available(let snapshot) = state else {
             XCTFail("a present torrent with a readable status must publish "
@@ -226,11 +218,9 @@ final class TorrentPropertiesTests: XCTestCase {
     func testRefreshSelfHealsWhenTorrentReappears() async throws {
         let engine = FakeEngine()
         let (id, torrent) = try await addFakeTorrent(to: engine)
-        // The session-presence toggle stands in for forget/re-add WITH THE
-        // SAME id: FakeEngine's add path mints fresh ids ("fake-N"), so a
-        // real re-add cannot reproduce the identity the model watches. The
-        // property under test — absence is never terminal, every pass
-        // re-evaluates the lookup — is exactly what the toggle exercises.
+        // The toggle stands in for forget/re-add WITH THE SAME id:
+        // FakeEngine's add path mints fresh ids, so a real re-add cannot
+        // reproduce the identity the model watches.
         let box = HandleBox()
         box.torrent = torrent
         let model = await TorrentPropertiesModel(torrentID: id) { _ in
@@ -266,8 +256,8 @@ final class TorrentPropertiesTests: XCTestCase {
         let model = await makeModel(engine: engine, id: id)
 
         // A status throw BEFORE any observation keeps .loading — it must
-        // not fabricate .absent (the torrent IS in the session; the throw
-        // is transient or a removal racing the pass).
+        // not fabricate .absent (the throw is transient or a removal
+        // racing the pass).
         torrent.setStatusError(FakeEngineError.statusThrew)
         await model.refresh()
         var state = await model.state
@@ -303,9 +293,8 @@ final class TorrentPropertiesTests: XCTestCase {
     func testFilesQueryFailurePublishesNilFiles() async throws {
         let engine = FakeEngine()
         let (id, torrent) = try await addFakeTorrent(to: engine)
-        // The no-metadata shape: each per-torrent query fails
-        // INDEPENDENTLY (files() throws where the bridge returns nil) and
-        // the status snapshot still publishes. Here: files fails, pieces OK.
+        // Each per-torrent query fails INDEPENDENTLY (files() throws where
+        // the bridge returns nil) and the status snapshot still publishes.
         torrent.setFilesError(FakeEngineError.filesThrew)
         torrent.setPieceStatus(TorrentPieceStatus(
             pieceCount: 2, pieceLength: 1024, havePieces: [true, false]))
@@ -346,8 +335,8 @@ final class TorrentPropertiesTests: XCTestCase {
     func testAvailabilityQueryFailurePublishesNilAvailability() async throws {
         let engine = FakeEngine()
         let (id, torrent) = try await addFakeTorrent(to: engine)
-        // The no-metadata shape for the THIRD query: it fails INDEPENDENTLY
-        // of files/pieces, and the rest of the snapshot still publishes.
+        // The THIRD query fails INDEPENDENTLY of files/pieces; the rest of
+        // the snapshot still publishes.
         torrent.setPieceAvailabilityError(FakeEngineError.pieceAvailabilityThrew)
         torrent.setPieceStatus(TorrentPieceStatus(
             pieceCount: 2, pieceLength: 1024, havePieces: [true, false]))
@@ -369,11 +358,9 @@ final class TorrentPropertiesTests: XCTestCase {
     func testAvailabilityEmptyIsTheRealNotTrackedAnswer() async throws {
         let engine = FakeEngine()
         let (id, torrent) = try await addFakeTorrent(to: engine)
-        // The EMPTY array is a real query ANSWER (the engine is not tracking
-        // availability — no piece picker: complete/seeding or seed mode), NOT a
-        // failure: it must publish as [] and stay distinguishable from the
-        // nil (failed) case above. The FakeTorrent default is [] — setting
-        // it explicitly makes the leg's intent load-bearing.
+        // The EMPTY array is a real query ANSWER (availability not
+        // tracked), NOT a failure — it must stay distinguishable from the
+        // nil (failed) case. Set explicitly: the FakeTorrent default is [].
         torrent.setPieceAvailability([])
 
         let model = await makeModel(engine: engine, id: id)
@@ -414,15 +401,15 @@ final class TorrentPropertiesTests: XCTestCase {
             },
             scriptingInstaller: { _ in })
 
-        // Before bootstrap: no environment -> nil (the window's .absent
-        // path — honest for a restored window on a cold launch, and
-        // self-healing because the model keeps polling).
+        // Before bootstrap: no environment -> nil — honest for a restored
+        // window on a cold launch, and self-healing (the model keeps
+        // polling).
         let before = await holder.torrent(id: "anything")
         XCTAssertNil(before)
 
-        // After bootstrap: the seam resolves a KNOWN id (precondition for
-        // the unknown-id leg below — a seam that confuses ids must not
-        // pass both legs at once).
+        // After bootstrap: the seam resolves a KNOWN id — a precondition
+        // for the unknown-id check below (a seam that confuses ids must
+        // not pass both at once).
         await holder.startBootstrapIfNeeded()
         let viewModel = try await MainActor.run {
             try XCTUnwrap(holder.viewModel)
@@ -431,9 +418,8 @@ final class TorrentPropertiesTests: XCTestCase {
         let known = await holder.torrent(id: knownID)
         XCTAssertNotNil(known)
 
-        // ... and an id the session does not know is nil — the seam must
-        // resolve THE REQUESTED id, never "whatever the session happens
-        // to hold" (an id-confusing seam fails this leg).
+        // An id the session does not know is nil — the seam must resolve
+        // THE REQUESTED id, never "whatever the session happens to hold".
         let unknown = await holder.torrent(id: "no-such-id")
         XCTAssertNil(unknown)
     }
@@ -455,10 +441,10 @@ final class TorrentPropertiesTests: XCTestCase {
 
         let resolved = await holder.torrent(id: id)
         XCTAssertEqual(resolved?.id, id)
-        // ... and it IS the session's handle (identity, not a copy — the
-        // window's queries must land on the same torrent object the list
-        // acts on). `any Torrent` is not a class-constrained protocol, so
-        // the identity check bridges through AnyObject.
+        // It IS the session's handle (identity, not a copy — the window's
+        // queries must land on the same torrent object the list acts on).
+        // The check bridges through AnyObject: `any Torrent` is not a
+        // class-constrained protocol.
         let direct = await engine.torrent(id: id)
         let resolvedObject = try XCTUnwrap(resolved) as AnyObject
         let directObject = try XCTUnwrap(direct) as AnyObject
@@ -468,10 +454,9 @@ final class TorrentPropertiesTests: XCTestCase {
 
 // MARK: - Test helpers
 
-/// A lock-guarded mutable torrent handle — the CompletionFlag pattern
-/// (TorrentListViewModel.swift), used by the self-heal test to toggle
-/// session presence for ONE identity (FakeEngine's add path mints fresh
-/// ids, so it cannot reproduce a re-add under the same id).
+/// A lock-guarded mutable torrent handle, used by the self-heal test to
+/// toggle session presence for ONE identity (FakeEngine's add path mints
+/// fresh ids, so it cannot reproduce a re-add under the same id).
 private final class HandleBox: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: (any Torrent)?

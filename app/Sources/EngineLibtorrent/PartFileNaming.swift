@@ -2,35 +2,27 @@ import Foundation
 
 // LittleTorrent — ".part" partial-file naming.
 //
-// libtorrent has NO built-in incomplete-file naming — every ".part" in the
-// vendored tree (src/part_file.cpp and friends) is the PIECE-level scratch
-// file libtorrent writes incomplete pieces into, not a naming convention.
-// qBittorrent's "!qB" suffix and Transmission's "rename-partial-files" are
-// client-side conventions built on `torrent_handle::rename_file`
-// (torrent_handle.hpp:1422), which:
-//   - works at ANY torrent state — torrent.cpp:9423 gates only on session
-//     shutdown, never on downloading/checking/seeding;
+// libtorrent has NO built-in incomplete-file naming (its src/part_file.cpp
+// is the PIECE-level scratch file, not a naming convention). This is a
+// client-side convention built on `torrent_handle::rename_file`, which:
+//   - works at ANY torrent state;
 //   - completes asynchronously via file_renamed_alert / file_rename_failed_alert;
-//   - succeeds even when the file does not exist yet — the recorded name then
-//     applies to the file libtorrent will CREATE (storage_utils.cpp:367-378),
-//     so a magnet's rename lands after metadata and before the first byte is
-//     written, and a half-completed file is never briefly visible under its
-//     final name;
-//   - refuses to overwrite an existing target (file_exists error,
-//     storage_utils.cpp:397-404) — collisions fail loudly instead of
-//     silently destroying a file;
+//   - succeeds even when the file does not exist yet — the recorded name
+//     applies to the file libtorrent will CREATE, so a half-completed file
+//     is never briefly visible under its final name;
+//   - refuses to overwrite an existing target (file_exists error) —
+//     collisions fail loudly instead of silently destroying a file;
 //   - persists through resume data: renames are exported as "mapped_files"
-//     (write_resume_data.cpp:204-214) and restored at add (torrent.cpp:2050),
-//     and the hash-check paths resolve names THROUGH the rename layer, so a
-//     ".part" file on disk still matches its resume data across restarts.
+//     and restored at add, and the hash-check paths resolve names THROUGH
+//     the rename layer, so a ".part" file on disk still matches its resume
+//     data across restarts.
 //
 // NAMING RULE (per file): the suffix goes AFTER the extension —
 // "file.mkv" -> "file.mkv.part"; directory components are kept, only the
 // leaf is suffixed. Trailing ".part" rather than an inserted ".part."
 // because macOS resolves a file's type by its FINAL extension:
 // "file.part.mkv" would still be typed as a movie and Finder/QuickLook
-// would offer to OPEN the half-downloaded file, while ".part" is not a
-// type macOS recognises.
+// would offer to OPEN the half-downloaded file.
 //
 // A file whose ORIGINAL name already ends in ".part" is left completely
 // alone — it is natively partial, its name already satisfies the rule, and
@@ -48,7 +40,7 @@ enum PartFileNaming {
     /// appended to the LEAF component, keeping any directory components
     /// ("dir/file.mkv" -> "dir/file.mkv.part"). Torrent paths use '/' as the
     /// separator (libtorrent's file_storage contract), so splitting on '/' —
-    /// not the platform separator — is the right decomposition.
+    /// not the platform separator — is correct.
     static func partialName(forPath path: String) -> String {
         if let slash = path.lastIndex(of: "/") {
             return path.prefix(upTo: slash) + "/" + partialName(forLeaf: String(path[path.index(after: slash)...]))
@@ -69,23 +61,21 @@ enum PartFileNaming {
     /// carry ".part" names).
     ///
     /// Deliberately NOT `progress == 1.0`: libtorrent's progress counts only
-    /// WANTED pieces (total_wanted_done / total_wanted, torrent.cpp:12875),
-    /// so a torrent with deselected files reaches progress 1.0 while still
-    /// incomplete on disk — progress alone cannot express the choice; the
-    /// state set makes it explicit.
+    /// WANTED pieces, so a torrent with deselected files reaches progress 1.0
+    /// while still incomplete on disk — progress alone cannot express the
+    /// choice; the state set makes it explicit.
     ///
     /// KNOWN RESIDUAL: `finished = 4` means "download finished but some
-    /// pieces are filtered" (torrent_status.hpp:84-87). A torrent that
-    /// reaches state 4 with files still deselected is complete HERE, so the
-    /// naming pass strips ".part" from ALL of its files — including the
-    /// never-downloaded ones. Harmless for files never written (libtorrent
-    /// creates files on first write, and zero-size creation skips priority-0
-    /// files, storage_utils.cpp:700-705), but a file PARTIALLY downloaded
-    /// before being deselected loses its ".part" suffix at state 4, sitting
-    /// under its canonical name with partial data. Deselection is only
-    /// reachable through the engine API (not the UI), and re-selecting a
-    /// file returns the torrent to downloading(3), where the next pass
-    /// re-applies ".part".
+    /// pieces are filtered". A torrent that reaches state 4 with files still
+    /// deselected is complete HERE, so the naming pass strips ".part" from
+    /// ALL of its files. Harmless for files never written (libtorrent
+    /// creates files on first write, and zero-size creation skips
+    /// priority-0 files), but a file PARTIALLY downloaded before being
+    /// deselected loses its ".part" suffix at state 4, sitting under its
+    /// canonical name with partial data. Deselection is only reachable
+    /// through the engine API (not the UI), and re-selecting a file returns
+    /// the torrent to downloading(3), where the next pass re-applies
+    /// ".part".
     static func isComplete(stateRaw: Int) -> Bool {
         stateRaw == 4 || stateRaw == 5
     }
@@ -95,23 +85,18 @@ enum PartFileNaming {
     /// output produced yields an EMPTY plan.
     ///
     /// `originalNames` is each file's canonical path as the .torrent declares
-    /// it (the bridge's `LTFile.name`); `currentNames` is each file's CURRENT
-    /// path with renames applied (`LTFile.currentName`), parallel to
-    /// `originalNames`; `complete` is `isComplete(stateRaw:)`.
+    /// it (`LTFile.name`); `currentNames` is each file's CURRENT path with
+    /// renames applied (`LTFile.currentName`), parallel to `originalNames`;
+    /// `complete` is `isComplete(stateRaw:)`.
     ///
     /// Rules (all per file, by index):
-    ///  - Mismatched array lengths -> empty plan (defensive; the bridge
-    ///    guarantees parallel arrays, but a plan built from disagreeing
-    ///    inputs must not rename anything).
+    ///  - Mismatched array lengths -> empty plan (defensive).
     ///  - Original name already ends in ".part" (natively partial) -> never
-    ///    touched in EITHER direction: not suffixed again (no "x.part.part"),
-    ///    and never stripped at completion — stripping is keyed on the name
-    ///    this rule created, below.
-    ///  - Incomplete and current != expected (the ".part" name) -> rename to
-    ///    the expected name. This is also the FAILURE-RETRY path: a rename
-    ///    that failed earlier (file moved/locked/permission) left the current
-    ///    name unrenamed, so the next trigger re-plans it. The trigger is any
-    ///    alert for the torrent EXCEPT the rename-failure alert itself
+    ///    touched in EITHER direction: not suffixed again, and never stripped
+    ///    at completion — stripping is keyed on the name this rule created.
+    ///  - Incomplete and current != expected -> rename to the expected name.
+    ///    This is also the FAILURE-RETRY path: the trigger is any alert for
+    ///    the torrent EXCEPT the rename-failure alert itself
     ///    (LibTorrentEngine.drainAlerts excludes file_rename_failed from the
     ///    touched set), so a persistently failing rename is re-planned once
     ///    per external trigger and never re-attempts on its own failure.
@@ -127,7 +112,6 @@ enum PartFileNaming {
         var renames: [(index: Int, newName: String)] = []
         renames.reserveCapacity(originalNames.count)
         for (index, original) in originalNames.enumerated() {
-            // Natively partial: the name already says ".part"; leave it be.
             if original.hasSuffix(suffix) { continue }
             let expected = partialName(forPath: original)
             let current = currentNames[index]

@@ -2,22 +2,14 @@ import AppKit
 import XCTest
 @testable import LittleTorrent
 
-// The column-width defaults, pinned as ARITHMETIC against font metrics
-// MEASURED ON THIS HOST (the probe is the positive control):
-//  - "Downloading" truncated to "Downloadi…" at the old 96 pt Status
-//    column: the pill needs the text (78.53 pt at the 13 pt system font)
-//    + the SF Symbol (13 pt for arrow.down.circle.fill; the widest pill
-//    symbol, internaldrive.fill, 16 pt) + the Label's icon/title spacing
-//    (8 pt budgeted) ≈ 102.5 pt.
-//  - "100%" wrapped its "%" to a second line: "100.0%" in monospaced
-//    digits at 13 pt measures 48.19 pt — OVER the old 48 pt text frame.
+// The column-width defaults, pinned as arithmetic against font metrics
+// measured on this host (the probe is the positive control): the old
+// 96 pt Status column truncated "Downloading" (~102.5 pt of content),
+// and the old 48 pt text frame wrapped "100.0%" (48.19 pt measured).
 //
-// The width MODEL is pure (TorrentColumnWidths.swift); persistence rides
-// the house PreferencesStore pattern (ephemeral UUID suites only).
-// The live NSFont measurements below run against the HOST's current font:
-// if a future macOS revision changes the metrics, these tests fail loudly
-// and the defaults get re-probed — that is the point of measuring instead
-// of asserting a frozen number twice.
+// The live measurements run against the host's current font: if a future
+// macOS revision changes the metrics, these tests fail loudly and the
+// defaults get re-probed.
 
 final class TorrentColumnWidthsTests: XCTestCase {
 
@@ -42,9 +34,8 @@ final class TorrentColumnWidthsTests: XCTestCase {
     /// 48.19 pt — OVER the old 48 pt text frame (the wrap).
     private static let probedOneHundredPercentTextWidth: CGFloat = 48.19
 
-    /// The pre-fix literals (TorrentListColumns' removed
-    /// statusWidth/progressTextWidth) — pinned so "the new defaults are
-    /// larger" is an assertion against the OLD values, not a vibes check.
+    /// The pre-fix literals — pinned so "the new defaults are larger" is
+    /// an assertion against the OLD values.
     private let oldStatusWidth: CGFloat = 96
     private let oldProgressTextWidth: CGFloat = 48
     private let oldProgressColumnWidth: CGFloat = 132 // 80 + 4 + 48
@@ -88,9 +79,8 @@ final class TorrentColumnWidthsTests: XCTestCase {
             TorrentColumnWidths.defaultStatusWidth, pillContent,
             "the default status width must fit the 'Downloading' pill in full "
                 + "(the user's first symptom); budget \(pillContent) pt")
-        // The pinned-budget variant (survives even if the live font probe
-        // above is the thing that drifted): the DEFAULTS and the MINIMUM
-        // both clear the probed content width — the minimum is the resize
+        // The pinned-budget variant: the DEFAULTS and the MINIMUM both
+        // clear the probed content width — the minimum is the resize
         // contract's floor and must never re-truncate.
         XCTAssertGreaterThanOrEqual(
             TorrentColumnWidths.defaultStatusWidth,
@@ -150,10 +140,10 @@ final class TorrentColumnWidthsTests: XCTestCase {
     // MARK: - Clamping (the resize contract)
 
     func testStatusWidthClampsToMinimumAndNameFloorCeiling() {
-        // PINNED NUMBERS, not the model's own constants: a clamp test that
-        // compares against the same constant the clamp reads cannot catch
-        // the constant changing (the mutation would move both sides). The
-        // pinned band: min 104, Name floor 80, spacing 8, Progress min 134.
+        // PINNED NUMBERS, not the model's own constants: comparing against
+        // the same constant the clamp reads cannot catch the constant
+        // changing. Pinned band: min 104, Name floor 80, spacing 8,
+        // Progress min 134.
         let available: CGFloat = 456 // the 480 pt window minWidth's content width
         XCTAssertEqual(
             TorrentColumnWidths.clampStatusWidth(
@@ -215,8 +205,7 @@ final class TorrentColumnWidthsTests: XCTestCase {
             statusWidth: -5, progressWidth: 100_000).sanitized()
         XCTAssertEqual(clamped.statusWidth, TorrentColumnWidths.minStatusWidth)
         XCTAssertEqual(clamped.progressWidth, TorrentColumnWidths.maxProgressWidth)
-        // Non-finite: degrades that field to its DEFAULT (the house
-        // per-field degrade rule).
+        // Non-finite: degrades that field to its DEFAULT.
         let nan = TorrentColumnWidths(
             statusWidth: .nan, progressWidth: .infinity).sanitized()
         XCTAssertEqual(nan.statusWidth, TorrentColumnWidths.defaultStatusWidth)
@@ -225,7 +214,7 @@ final class TorrentColumnWidthsTests: XCTestCase {
         XCTAssertEqual(fine.sanitized(), fine)
     }
 
-    // MARK: - Persistence through the house PreferencesStore pattern
+    // MARK: - Persistence through PreferencesStore
 
     func testColumnWidthsRoundTripThroughTheStore() {
         let store = PreferencesStore(defaults: defaults)
@@ -265,10 +254,9 @@ final class TorrentColumnWidthsTests: XCTestCase {
     }
 
     func testWidthsSurviveOtherFieldWrites() {
-        // The merge-on-write contract's width half (the list view is the
-        // THIRD disjoint holder): a toolbar-style write (load → apply ONE
-        // field → save) must PRESERVE the widths. A writer that saved a
-        // whole fresh struct clobbering the widths FAILS here.
+        // A toolbar-style write (load, apply ONE field, save) must
+        // PRESERVE the widths — a writer that saved a whole fresh struct
+        // would clobber them.
         let store = PreferencesStore(defaults: defaults)
         let widths = TorrentColumnWidths(statusWidth: 145, progressWidth: 180)
         var seeded = AppPreferences()

@@ -1,16 +1,9 @@
 import XCTest
 @testable import LittleTorrent
 
-// The scripting executor's pure error paths and mapping, plus the
-// handler's synchronous failure and typeNull contract — driven against
-// the in-memory FakeEngine, with real synthesized NSAppleEventDescriptors
-// where the AE path is under test. Integration through the REAL
-// LibTorrentEngine lives in the LT_SELFTEST `scriptingeA` scenario.
-//
-// The handler's sync BRIDGE (main-run-loop pumping over a real session)
-// is deliberately NOT unit-tested here — that is integration behavior;
-// the unit surface here needs no main-actor progress (the codec itself
-// is covered by ScriptingAECodecTests).
+// The executor's pure error paths and mapping, plus the handler's
+// synchronous failure and typeNull contract. The sync bridge (main-run-loop
+// pumping over a real session) is integration behavior, not unit-tested.
 
 final class ScriptingCommandsTests: XCTestCase {
 
@@ -21,7 +14,7 @@ final class ScriptingCommandsTests: XCTestCase {
         return (ScriptingCommands(viewModel: vm), vm)
     }
 
-    // MARK: add torrent file — the executor's own error paths
+    // MARK: add torrent file
 
     func testAddMissingFileThrowsFileNotFound() async {
         let (commands, vm) = await makeCommands(engine: FakeEngine())
@@ -34,8 +27,7 @@ final class ScriptingCommandsTests: XCTestCase {
                 XCTFail("wrong ScriptingError case: \(error)")
                 return
             }
-            // The scripting layer's OWN error, carrying the path it was
-            // addressed with.
+            // The error carries the path it was addressed with.
             XCTAssertEqual(threwPath, missingPath)
         } catch {
             XCTFail("wrong error type: \(error)")
@@ -45,8 +37,6 @@ final class ScriptingCommandsTests: XCTestCase {
     }
 
     func testAddDirectoryPathThrowsFileNotFound() async throws {
-        // The executor's isDirectory guard rejects a directory as
-        // fileNotFound.
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lt-xctest-dir-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -68,8 +58,7 @@ final class ScriptingCommandsTests: XCTestCase {
     }
 
     func testAddFileReadsContentsAndAddsThroughViewModel() async throws {
-        // The session must receive exactly the file's bytes — no
-        // transformation on the way through.
+        // The session must receive exactly the file's bytes, untransformed.
         let engine = FakeEngine()
         let (commands, vm) = await makeCommands(engine: engine)
         let tempFile = FileManager.default.temporaryDirectory
@@ -87,11 +76,9 @@ final class ScriptingCommandsTests: XCTestCase {
         XCTAssertEqual(rows.count, 1)
     }
 
-    // MARK: list/count — presentation mapping through the executor
+    // MARK: list/count
 
     func testListMapsRowPresentationValues() async throws {
-        // A freshly-added row maps to presentation values — the record
-        // carries presentation, never raw facts.
         let (commands, _) = await makeCommands(engine: FakeEngine())
         _ = try await commands.addMagnet(link: "magnet:?xt=urn:btih:abc123&dn=alpine.iso")
         let records = await commands.list()
@@ -108,11 +95,9 @@ final class ScriptingCommandsTests: XCTestCase {
         XCTAssertEqual(count, records.count)
     }
 
-    // MARK: Mutation commands — guards and flag pass-through
+    // MARK: mutation commands
 
     func testUnknownIDCommandsSurfaceViewModelGuard() async {
-        // The view model's guard fires BEFORE any engine op —
-        // deterministic, no polling.
         let (commands, _) = await makeCommands(engine: FakeEngine())
         let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
         do {
@@ -142,9 +127,7 @@ final class ScriptingCommandsTests: XCTestCase {
     }
 
     func testRemoveCommandsPassTheDeleteFilesFlag() async throws {
-        // The executor only passes the flag through — delete semantics
-        // live in the engine. Two distinct ids so the second remove can't
-        // depend on the first.
+        // Two distinct ids so the second remove can't depend on the first.
         let engine = FakeEngine()
         let (commands, _) = await makeCommands(engine: engine)
         let id1 = try await commands.addMagnet(link: "magnet:?xt=urn:btih:aaa")
@@ -191,9 +174,9 @@ final class ScriptingEventHandlerTests: XCTestCase {
     }
 
     func testWrongEventClassYieldsErrorEnvelopeWithoutMainActorWork() async {
-        // A foreign-class event fails at DECODE — before the sync bridge's
-        // Task is ever created — so the handler answers synchronously. The
-        // handler never throws into the AE manager (its contract).
+        // A foreign-class event fails at decode, before any bridge Task is
+        // created; the handler answers synchronously and never throws into
+        // the AE manager.
         let engine = FakeEngine()
         let handler = await makeHandler(engine: engine)
         let event = makeEvent(eventClass: 0x12345678, eventID: ScriptingAE.list)
@@ -210,18 +193,16 @@ final class ScriptingEventHandlerTests: XCTestCase {
     }
 
     func testTypeNullReplyIsNotTouchedButCommandStillRuns() async {
-        // A typeNull reply means the sender requested no reply and must
-        // not be touched — but the command STILL executes (side effects
-        // are the point).
+        // A typeNull reply means no reply is requested; the command still
+        // executes.
         let engine = FakeEngine()
         let vm = await TorrentListViewModel(engine: engine, savePath: savePath)
         let handler = ScriptingEventHandler(commands: ScriptingCommands(viewModel: vm))
         let event = makeEvent(
             eventClass: ScriptingAE.eventClass, eventID: ScriptingAE.addMagnet,
             param: "magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine.iso")
-        // typeNull with no data is the "sender wants no reply" descriptor;
-        // the assertion below guards the construction so a non-typeNull
-        // fails instead of passing vacuously.
+        // Guarded so a non-typeNull descriptor fails instead of passing
+        // vacuously.
         guard let reply = NSAppleEventDescriptor(descriptorType: typeNull, data: nil) else {
             XCTFail("could not construct a typeNull descriptor")
             return

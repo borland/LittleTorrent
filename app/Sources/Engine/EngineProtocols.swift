@@ -1,18 +1,14 @@
 // LittleTorrent — engine boundary: the TorrentEngine + Torrent protocols.
 //
 // The stable UI/engine boundary: pure Swift only — no bridge/Obj-C imports,
-// no engine-implementation concepts, no libtorrent names. Foundation is
-// limited to portable types (Data, URL, Date). This surface is FROZEN;
-// additions need explicit user approval. Authorized so far:
-//  - `Torrent.pieceAvailability()` — shape rationale in its doc comment.
-//  - `TorrentState.stopped` — rationale in TorrentStatus.swift.
-//  - `TorrentEngine.setQueueLimits(_:)` / `queueLimits()` — rationale in
-//    their doc comments.
+// no engine-implementation concepts. This surface is FROZEN; additions need
+// explicit user approval. Authorized: `pieceAvailability()`,
+// `TorrentState.stopped`, `setQueueLimits(_:)` / `queueLimits()` (rationale
+// in their doc comments).
 //
-// Threading: the whole public API is `async`. Implementations own all
-// engine-internal access on one serial queue and hop results back to the
-// caller; events reach `EngineEventHandler` on the main actor (see
-// EngineEvent.swift). Callers never need to lock.
+// Threading: the whole public API is `async`; implementations own all
+// engine-internal access on one serial queue. Events reach
+// `EngineEventHandler` on the main actor. Callers never need to lock.
 
 import Foundation
 
@@ -105,45 +101,27 @@ protocol TorrentEngine: Sendable {
 
     // MARK: Queue management
 
-    /// Sets the session's queue-management limits (see `QueueLimits`).
-    ///
-    /// Authorized boundary addition — the frozen surface only expressed
-    /// these limits at session construction, but the settings screen needs
-    /// to change them on a running session. Shape follows the global-speed-
-    /// limit members above: a `nil` = unlimited value type in, applied live.
-    ///
-    /// No restart needed: libtorrent registers a re-queue callback for both
-    /// limits (settings_pack.cpp @ 87b77c0:270-271 — `trigger_auto_manage`),
-    /// so applying a pack post-start re-runs the queue manager immediately.
-    /// The apply is asynchronous inside the engine (same caveat as
-    /// `setGlobalDownloadLimit`): POLL `queueLimits()` — and any observed
-    /// queue effect — rather than assume it landed on return.
-    ///
-    /// Non-throwing, like the global-limit setters: a failure (no running
-    /// session) is reported on stderr, and the caller can verify with
-    /// `queueLimits()`.
+    /// Set the session's queue-management limits (see `QueueLimits`).
+    /// Authorized frozen-surface addition so the settings screen can change
+    /// limits on a running session; shape follows the global-limit setters.
+    /// Non-throwing: a failure (no running session) goes to stderr.
+    /// libtorrent re-queues on pack apply, so no restart is needed — but
+    /// the apply is asynchronous inside the engine, so poll `queueLimits()`
+    /// to verify rather than assume it landed on return.
     func setQueueLimits(_ limits: QueueLimits) async
 
     /// The session's current queue-management limits; a `nil` member means
-    /// unlimited.
-    ///
-    /// Reads libtorrent's live settings back (`get_settings()` synchronously
-    /// reads the applied pack), so this is the honest verification path
-    /// after `setQueueLimits` — the setter's write is async inside the
-    /// engine, so poll it, don't assume. With no running session you get
-    /// the identity value (both `nil` = unlimited), the same "no fact yet"
-    /// shape `globalDownloadLimit()` uses with its `nil`.
+    /// unlimited. Reads libtorrent's applied settings, so this is the honest
+    /// verification path after `setQueueLimits` (whose write is async).
+    /// With no running session, returns the identity value (both `nil`) —
+    /// the same "no fact yet" shape as `globalDownloadLimit()`.
     func queueLimits() async -> QueueLimits
 
     // MARK: Session-state persistence
 
-    /// Force an immediate write of session state (queue positions, DHT node
-    /// cache, ...) into the session's resume directory.
-    ///
-    /// The engine additionally persists this automatically: session state is
-    /// saved on `stop()` and per-torrent resume blobs are written as they
-    /// complete. This method exists for explicit "save now" requests (e.g.
-    /// before quit).
+    /// Force an immediate write of session state into the resume directory.
+    /// The engine also persists automatically (on `stop()`, and resume blobs
+    /// as they complete); this exists for explicit "save now" requests.
     ///
     /// - Throws: if the state cannot be written.
     func saveSessionState() async throws
@@ -191,18 +169,10 @@ protocol Torrent: Sendable {
 
     /// Per-piece swarm availability, indexed by piece index (parallel to
     /// `pieceStatus()`'s bitmap): each entry is how many peers the engine
-    /// knows to have that piece — a COUNT, never a fraction, so entries run
-    /// from 0 (no known peer has the piece) upward.
-    ///
-    /// A bare `[Int]` rather than a wrapper struct: piece count and piece
-    /// length already live in `pieceStatus()`, and duplicating them here
-    /// would be a second source of truth — when non-empty, the array's own
-    /// length IS the piece count.
-    ///
-    /// An EMPTY result is the honest "not tracked" answer: engines may stop
-    /// tracking availability once the torrent itself is complete, and never
-    /// track it before metadata exists — that case throws, like
-    /// `pieceStatus()`.
+    /// knows to have that piece — a COUNT, never a fraction, from 0 upward.
+    /// A bare `[Int]` avoids duplicating piece count/length (the array's own
+    /// length is the piece count). An EMPTY result is the honest "not
+    /// tracked" answer (engines may stop tracking once complete).
     ///
     /// - Throws: if the torrent has no metadata or the query fails.
     func pieceAvailability() async throws -> [Int]
@@ -265,13 +235,10 @@ protocol Torrent: Sendable {
 
     // MARK: Fastresume
 
-    /// Request fresh resume data for this torrent. The completion delivers
-    /// the blob, suitable for passing back as `TorrentAddOptions.resumeData`
-    /// on a re-add.
-    ///
-    /// The engine additionally persists resume blobs automatically as they
-    /// complete (see `SessionSettings.resumeDirectory`); this method exists
-    /// for callers that need the blob explicitly.
+    /// Request fresh resume data for this torrent; the blob is suitable for
+    /// passing back as `TorrentAddOptions.resumeData` on a re-add. The engine
+    /// also persists blobs automatically; this exists for callers that need
+    /// the blob explicitly.
     ///
     /// - Throws: if resume data cannot be generated (the engine also reports
     ///   failure via `EngineEvent.resumeDataFailed`).
@@ -280,7 +247,6 @@ protocol Torrent: Sendable {
 
 // MARK: - Queue directions
 
-/// Direction for `Torrent.moveQueuePosition(_:)`.
 enum QueueDirection: Sendable, Hashable {
     case up
     case down

@@ -1,36 +1,30 @@
 // LittleTorrent — app layer: Apple event handler plumbing.
 //
 // Boundary rule: this directory never names a bridge type (see
-// ScriptingCommands.swift). The handler talks only to ScriptingCommands,
-// so it inherits every guarantee the executor has.
+// ScriptingCommands.swift). The handler talks only to ScriptingCommands.
 //
 // Handler contract: NSAppleEventManager invokes the @objc handler
 // SYNCHRONOUSLY ON THE MAIN THREAD, but the view model is @MainActor
-// async. The bridge pumps the current run loop while a Task awaits the
-// result — NEVER DispatchSemaphore.wait() on the main thread: a
-// semaphore-parked main thread can never service main-actor delivery.
-// Re-entrancy during a pump is tolerated; the one lock-guarded slot
-// below is the handoff mailbox, not a re-entrancy guard.
+// async. The bridge pumps the current run loop while a Task awaits —
+// NEVER DispatchSemaphore.wait(): a semaphore-parked main thread can
+// never service main-actor delivery. Re-entrancy during a pump is
+// tolerated; the lock-guarded slot below is the handoff mailbox, not a
+// re-entrancy guard. The @objc method is also the selftest's internal
+// entry point — same code path, testable headlessly.
 //
-// The @objc method is also the internal entry point the selftest calls
-// directly with synthesized descriptors — the same code path
-// NSAppleEventManager invokes, so the plumbing is testable headlessly.
-//
-// Reply envelope: the reply's direct object is a record with keyword
-// 'rslt' ("ok"/"error"), optionally 'rval' (the command's value — an AE
-// list of records for `list`, an int32 for `count`, a string torrent id
-// for the adds, ABSENT for the void mutations) and 'rerr' (the message)
-// on error. The SDK doesn't expose the standard AE error attributes, so
-// the suite carries its own self-describing error shape.
+// Reply envelope: the direct object is a record with keyword 'rslt'
+// ("ok"/"error"), optionally 'rval' (the value — absent for void
+// mutations) and 'rerr' (the message) on error. The SDK doesn't expose
+// the standard AE error attributes, so the suite carries its own
+// self-describing error shape.
 
 import Foundation
 
 // MARK: - AE constants
 
-/// The suite's Apple-event constants. Codes are hex — the big-endian
-/// bytes of the four-character code, spelled out in each comment. These
-/// MUST match what LittleTorrent.sdef declares; a mismatch shows up as
-/// "command not understood".
+/// The suite's Apple-event constants — hex, the big-endian bytes of the
+/// four-character code. MUST match LittleTorrent.sdef exactly; a mismatch
+/// shows up only at runtime as "command not understood".
 enum ScriptingAE {
     // Event class 'LTor' — the custom suite.
     static let eventClass: UInt32 = 0x4C546F72
@@ -65,20 +59,17 @@ enum ScriptingAE {
 
 // MARK: - Codec
 
-/// Codec failures — the AE plumbing layer's own errors.
 enum ScriptingAEError: Error {
-    /// The event's class is not the suite's class.
     case wrongEventClass(UInt32)
-    /// The event's id is not one of the suite's commands.
     case unknownEventID(UInt32)
-    /// A command that requires a keyDirectObject parameter arrived without
-    /// one (or with an empty/unreadable one).
+    /// A command that requires keyDirectObject arrived without one (or
+    /// with an empty/unreadable one).
     case missingParameter(String)
 }
 
 /// Decodes inbound Apple events into `ScriptingCommand`s and encodes
-/// results into reply descriptors. Pure plumbing — it never touches the
-/// view model or engine; execution is the handler's job.
+/// results into reply descriptors. Pure plumbing — never touches the
+/// view model or engine.
 enum ScriptingAECodec {
 
     // MARK: Decode
@@ -177,7 +168,6 @@ enum ScriptingAECodec {
 
 // MARK: - Result
 
-/// The outcome of one decoded command, in AE-plumbing terms.
 enum ScriptingAEResult {
     case list([ScriptingTorrentRecord])
     case count(Int)
@@ -188,18 +178,15 @@ enum ScriptingAEResult {
 
 // MARK: - Handler
 
-/// The Apple event handler: decodes inbound events, executes them through
-/// ScriptingCommands (sync-bridged), and encodes the result into the
-/// reply.
-///
-/// An NSObject because the AE manager messages handlers through the ObjC
-/// runtime — a SwiftUI App struct is not messageable.
+/// The Apple event handler: decodes events, executes them through
+/// ScriptingCommands (sync-bridged), encodes the reply. An NSObject
+/// because the AE manager messages handlers through the ObjC runtime —
+/// a SwiftUI App struct is not messageable.
 final class ScriptingEventHandler: NSObject {
 
-    /// Ceiling for one command's synchronous bridge. Commands are short
-    /// by design; this exists only so a wedged main-actor handoff shows
-    /// up as a visible error instead of freezing the app. Not a tuning
-    /// knob — if the bridge needs more, the bridge is wrong.
+    /// Ceiling for one command's synchronous bridge — so a wedged
+    /// main-actor handoff shows up as a visible error instead of freezing
+    /// the app. Not a tuning knob.
     static let handlerTimeout: TimeInterval = 5
 
     private let commands: ScriptingCommands
@@ -210,13 +197,12 @@ final class ScriptingEventHandler: NSObject {
 
     // MARK: Handler contract — the internal entry point
 
-    /// Invoked SYNCHRONOUSLY ON THE MAIN THREAD by NSAppleEventManager.
-    /// Also the internal entry point the selftest calls directly with
-    /// synthesized descriptors — same code path, no test-only seam.
+    /// Invoked SYNCHRONOUSLY ON THE MAIN THREAD by NSAppleEventManager;
+    /// also the selftest's direct entry point with synthesized
+    /// descriptors — same code path, no test-only seam.
     ///
-    /// The reply event is never nil; `descriptorType == typeNull` means
-    /// the sender requested no reply and it must not be touched. The
-    /// command still runs in that case — side effects are the point.
+    /// A typeNull replyEvent means the sender wants no reply — never
+    /// touch it. The command still runs: side effects are the point.
     @objc func handleAppleEvent(_ event: NSAppleEventDescriptor,
                                 withReplyEvent replyEvent: NSAppleEventDescriptor) {
         let wantsReply = replyEvent.descriptorType != typeNull
@@ -228,9 +214,8 @@ final class ScriptingEventHandler: NSObject {
 
     // MARK: Sync bridge
 
-    /// Decodes and executes one event. Codec and executor failures both
-    /// come back as `.failure` results — the handler never throws into
-    /// the AE manager.
+    /// Codec and executor failures both come back as `.failure` results —
+    /// the handler never throws into the AE manager.
     private func runCommand(_ event: NSAppleEventDescriptor) -> ScriptingAEResult {
         let command: ScriptingCommand
         do {
@@ -244,11 +229,9 @@ final class ScriptingEventHandler: NSObject {
             box.value = await execute(command)
         }
 
-        // Pump the current run loop while the Task awaits the executor —
-        // on the main thread that keeps main-actor delivery running.
-        // NEVER DispatchSemaphore.wait() here: a semaphore-parked main
-        // thread can never service main-actor delivery. Re-entrancy
-        // during a pump is tolerated; no locking machinery.
+        // Pump the run loop while the Task awaits — never
+        // DispatchSemaphore.wait(): a semaphore-parked main thread can't
+        // service main-actor delivery.
         let deadline = Date().addingTimeInterval(Self.handlerTimeout)
         while box.value == nil {
             if Date() >= deadline {
@@ -294,7 +277,6 @@ final class ScriptingEventHandler: NSObject {
 
 /// One-slot, lock-guarded mailbox between the pumping loop and the
 /// awaiting Task — a value written on one thread, polled on another.
-/// Not re-entrancy machinery; re-entrant AE delivery is tolerated.
 private final class ScriptingHandlerBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: Value?

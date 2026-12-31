@@ -1,18 +1,11 @@
 import XCTest
 @testable import LittleTorrent
 
-// ".part" partial-file naming — the pure-logic half. The real-engine half
-// (the rename primitive actually moving files, the completion rename-back
-// firing, resume data carrying the renames) lives in the `addremove` and
-// `resume` selftest legs, because only those run real libtorrent.
-//
-// Pinned: the NAMING RULE (".part" appended AFTER the extension, directory
-// components kept); the COMPLETION PREDICATE (state_t {finished=4,
-// seeding=5} only); IDEMPOTENCE (feeding plan() the state its own output
-// produced is a no-op — an already-renamed name is not renamed again); the
-// NATIVE-PART guard (a torrent file canonically named "x.part" is never
-// suffixed and never stripped — the strip keys on the expected name this
-// rule created); and the mismatched-inputs guard (defensive empty plan).
+// ".part" naming logic. The real-engine behavior (renames actually moving
+// files, completion rename-back, resume data) needs real libtorrent.
+// Pinned: the suffix goes after the extension, plan() is idempotent, a
+// natively-"x.part" file is never touched, and mismatched inputs yield an
+// empty plan.
 
 final class PartFileNamingTests: XCTestCase {
 
@@ -32,19 +25,17 @@ final class PartFileNamingTests: XCTestCase {
     func testPartialNameHandlesExtensionlessAndDottedNames() {
         XCTAssertEqual(PartFileNaming.partialName(forPath: "README"), "README.part")
         XCTAssertEqual(PartFileNaming.partialName(forPath: "archive.tar.gz"), "archive.tar.gz.part")
-        // Only the LEAF is suffixed — an interior ".part" is not special.
+        // Only the leaf is suffixed; an interior ".part" is not special.
         XCTAssertEqual(PartFileNaming.partialName(forPath: ".part/file"), ".part/file.part")
     }
 
     // MARK: - Completion predicate
 
     func testIsCompleteOnlyForFinishedAndSeeding() {
-        // state_t finished = 4, seeding = 5 — the ABI-2 set the bridge's
+        // state_t finished = 4, seeding = 5 — the ABI-2 values the bridge's
         // stateRaw carries.
         XCTAssertTrue(PartFileNaming.isComplete(stateRaw: 4))
         XCTAssertTrue(PartFileNaming.isComplete(stateRaw: 5))
-        // checking_files=1, downloading_metadata=2, downloading=3,
-        // checking_resume_data=7 — and any out-of-set value: incomplete.
         XCTAssertFalse(PartFileNaming.isComplete(stateRaw: 1))
         XCTAssertFalse(PartFileNaming.isComplete(stateRaw: 2))
         XCTAssertFalse(PartFileNaming.isComplete(stateRaw: 3))
@@ -53,7 +44,7 @@ final class PartFileNamingTests: XCTestCase {
         XCTAssertFalse(PartFileNaming.isComplete(stateRaw: 99))
     }
 
-    // MARK: - Plan: apply direction (incomplete torrent)
+    // MARK: - plan: apply
 
     func testPlanSuffixesEveryFileWhileIncomplete() {
         let plan = PartFileNaming.plan(
@@ -77,7 +68,7 @@ final class PartFileNamingTests: XCTestCase {
         XCTAssertTrue(second.isEmpty)
     }
 
-    // MARK: - Plan: strip direction (complete torrent)
+    // MARK: - plan: strip
 
     func testPlanStripsSuffixAtCompletion() {
         let plan = PartFileNaming.plan(
@@ -93,9 +84,8 @@ final class PartFileNamingTests: XCTestCase {
             originalNames: ["movie.mkv"],
             currentNames: ["movie.mkv"],
             complete: true).isEmpty)
-        // Incomplete + already stripped (e.g. the user renamed it back):
-        // re-planned to the ".part" name — the apply rule keys on
-        // current != expected, never on "has a suffix".
+        // Incomplete + already stripped (user renamed it back) re-plans to
+        // the ".part" name: the rule keys on current != expected.
         let plan = PartFileNaming.plan(
             originalNames: ["movie.mkv"],
             currentNames: ["movie.mkv"],
@@ -103,11 +93,10 @@ final class PartFileNamingTests: XCTestCase {
         XCTAssertEqual(plan.map { $0.newName }, ["movie.mkv.part"])
     }
 
-    // MARK: - Plan: native ".part" files and foreign renames
+    // MARK: - plan: native ".part" files and foreign renames
 
     func testPlanNeverTouchesNativelyPartialFiles() {
-        // A torrent file canonically named "x.part" is natively partial:
-        // no double suffix while incomplete, no strip at completion.
+        // A canonically-"x.part" file gets no double suffix and no strip.
         XCTAssertTrue(PartFileNaming.plan(
             originalNames: ["x.part"],
             currentNames: ["x.part"],
@@ -119,24 +108,22 @@ final class PartFileNamingTests: XCTestCase {
     }
 
     func testPlanForeignNameIsReplannedToExpectedNotLeftAlone() {
-        // Renamed from outside this rule: re-planned to the expected
-        // ".part" name. libtorrent refuses renames onto existing targets
-        // (storage_utils.cpp file_exists guard), so this is the honest
-        // attempt-and-report behavior.
+        // A foreign rename re-plans to the expected ".part" name; libtorrent
+        // refuses renames onto existing targets, so this is an honest
+        // attempt-and-report.
         let plan = PartFileNaming.plan(
             originalNames: ["movie.mkv"],
             currentNames: ["user-renamed.mkv"],
             complete: false)
         XCTAssertEqual(plan.map { $0.newName }, ["movie.mkv.part"])
-        // ...and at completion a foreign name is never stripped (strip keys
-        // on current == expected only).
+        // At completion a foreign name is never stripped.
         XCTAssertTrue(PartFileNaming.plan(
             originalNames: ["movie.mkv"],
             currentNames: ["user-renamed.mkv"],
             complete: true).isEmpty)
     }
 
-    // MARK: - Plan: defensive inputs
+    // MARK: - plan: defensive inputs
 
     func testPlanWithMismatchedCountsIsEmpty() {
         XCTAssertTrue(PartFileNaming.plan(
@@ -149,7 +136,7 @@ final class PartFileNamingTests: XCTestCase {
             complete: false).isEmpty)
     }
 
-    // MARK: - Round-trip: apply-then-strip returns to canonical names
+    // MARK: - round-trip
 
     func testApplyThenStripRoundTrips() {
         let originals = ["movie.mkv", "sample/sample.txt", "README"]

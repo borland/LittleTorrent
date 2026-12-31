@@ -1,11 +1,8 @@
 import XCTest
 @testable import LittleTorrent
 
-// The LaunchServices open-item router (TorrentOpenRouter.swift) — the app
-// side of handling magnet links and .torrent files. Driven against the
-// in-memory FakeEngine with EVERY external effect injected: no
-// libtorrent, no bridge, no window, no NSOpenPanel, no NSAlert — a test
-// can never present a real panel.
+// The LaunchServices open-item router, driven against FakeEngine with every
+// external effect injected, so a test can never present a real panel.
 
 final class TorrentOpenRouterTests: XCTestCase {
 
@@ -25,12 +22,8 @@ final class TorrentOpenRouterTests: XCTestCase {
 
     // MARK: Harness
 
-    /// A router over a FakeEngine-backed view model with every seam
-    /// injected: the save folder is always `savePath` (never a panel),
-    /// and the error presenter RECORDS (never alerts). The view model AND
-    /// the recording box are returned — assertions read them AFTER
-    /// `process` runs (🔴 the box, not a snapshot of its contents: a
-    /// `[String]` snapshot taken at return time is always empty).
+    /// Returns the recording box, not a snapshot of its contents — a
+    /// `[String]` snapshot taken at return time is always empty.
     @MainActor
     private func makeRouter(
         engine: FakeEngine,
@@ -38,9 +31,8 @@ final class TorrentOpenRouterTests: XCTestCase {
     ) async -> (router: TorrentOpenRouter, model: TorrentListViewModel,
                 errors: ErrorBox) {
         let box = ErrorBox()
-        // No `await` on the two inits: both are SYNCHRONOUS @MainActor
-        // inits and this harness is itself @MainActor — an await here is
-        // an unnecessary-effect-marker warning, not a hop.
+        // No await on the inits: they are synchronous @MainActor and this
+        // harness is itself @MainActor; an await would warn.
         let model = TorrentListViewModel(engine: engine, savePath: savePath)
         let router = TorrentOpenRouter(
             viewModelProvider: { model },
@@ -49,7 +41,6 @@ final class TorrentOpenRouterTests: XCTestCase {
         return (router, model, box)
     }
 
-    /// The error presenter's recording sink (the closure captures it).
     private final class ErrorBox: @unchecked Sendable {
         private let lock = NSLock()
         private var stored: [String] = []
@@ -62,7 +53,7 @@ final class TorrentOpenRouterTests: XCTestCase {
         }
     }
 
-    // MARK: Classification (pure)
+    // MARK: classification
 
     func testMagnetURLsClassifyAsMagnet() {
         let link = "magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84"
@@ -76,8 +67,7 @@ final class TorrentOpenRouterTests: XCTestCase {
     }
 
     func testMagnetSchemeCompareIsCaseInsensitive() {
-        // URL schemes are case-insensitive (RFC 3986) — whatever case
-        // NSURL preserves, the router's compare must land on .magnet.
+        // URL schemes are case-insensitive (RFC 3986).
         guard let url = URL(string: "MAGNET:?xt=urn:btih:abc") else {
             return XCTFail("fixture URL did not parse")
         }
@@ -230,7 +220,7 @@ final class TorrentOpenRouterTests: XCTestCase {
         let box = ErrorBox()
         let engine = FakeEngine()
         let router = await TorrentOpenRouter(
-            viewModelProvider: { nil }, // bootstrap failed / published nothing
+            viewModelProvider: { nil }, // bootstrap published nothing
             saveFolderResolver: { URL(fileURLWithPath: "/tmp") },
             errorPresenter: { box.record($0) })
 
@@ -247,14 +237,9 @@ final class TorrentOpenRouterTests: XCTestCase {
                       "nothing is added when the session never started")
     }
 
-    // MARK: The host bundle's declarations (project.yml -> built plist)
-
     func testHostAppBundleDeclaresMagnetSchemeAndTorrentDocumentType() throws {
-        // The hosted run's Bundle.main IS the app bundle — the Info.plist
-        // xcodegen generated from project.yml. These assertions are the
-        // rename-proof pin for the two string constants the router and
-        // the registration key on: a project.yml rename without a code
-        // rename fails HERE, not in the user's default-handler state.
+        // Rename-proof pin: a project.yml rename without a code rename
+        // fails here, not in the user's default-handler state.
         let info = try XCTUnwrap(
             Bundle.main.infoDictionary, "the host app bundle has no Info.plist")
 

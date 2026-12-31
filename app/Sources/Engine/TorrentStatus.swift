@@ -7,31 +7,23 @@ import Foundation
 
 // MARK: - State
 
-/// High-level lifecycle state of a torrent, in UI terms.
-///
-/// Progress deliberately lives in `TorrentStatus.progress`, not here —
-/// polled, not evented.
+/// High-level lifecycle state of a torrent, in UI terms. Progress lives in
+/// `TorrentStatus.progress` — polled, not evented.
 ///
 /// `.stopped` is the one case the engine never reports (user-authorized
-/// addition against this enum's freeze): libtorrent has no stopped state —
-/// its states are flag-derived (paused/queued read through
-/// `torrent_status.paused` + `is_auto_managed`; the ABI-2 `state_t` set has
-/// no stopped member), so Stopped is an APP-level fact: the app knows about
-/// a partially-completed torrent that has been REMOVED FROM THE ENGINE'S
-/// VIEW (resume blob saved first, files stay on disk). A `.stopped` row has
-/// no engine handle — its state comes from the app's own records, not
-/// status polling (TorrentListViewModel owns that derivation).
+/// addition against this enum's freeze): libtorrent has no stopped state
+/// (its states are flag-derived; the ABI-2 `state_t` set has no stopped
+/// member), so Stopped is an APP-level fact: a partially-completed torrent
+/// removed from the engine's view (resume blob saved, files stay on disk).
+/// A `.stopped` row has no engine handle — its state comes from the app's
+/// own records (TorrentListViewModel owns that derivation).
 enum TorrentState: Sendable, Hashable {
-    /// User-paused; no network activity. The app's Pause action lands
-    /// here and STAYS here until the user acts (the torrent is out of
-    /// the engine's queue manager's hands).
+    /// User-paused; no network activity. The app's Pause action lands here
+    /// and stays here until the user acts.
     case paused
-    /// Removed from the engine's view while the app keeps the library
-    /// record (Stop). No engine presence: no peers, no rates, no queue
-    /// slot — files stay on disk, progress survives through the saved
-    /// resume blob. NOT active (it touches neither network nor disk)
-    /// and NOT queue-eligible. See the enum's doc for why the engine
-    /// never reports this state.
+    /// Removed from the engine's view while the app keeps the library record
+    /// (Stop). No engine presence — files stay on disk, progress survives in
+    /// the saved resume blob. NOT active and NOT queue-eligible.
     case stopped
     /// Verifying previously downloaded data against the hash check.
     case checking
@@ -65,10 +57,8 @@ enum TorrentState: Sendable, Hashable {
 
 // MARK: - Status snapshot
 
-/// Point-in-time snapshot of a torrent's progress and health.
-///
-/// Snapshots are polled (via `Torrent.status()`), not pushed: the engine
-/// does not emit progress events.
+/// Point-in-time snapshot of a torrent's progress and health, polled via
+/// `Torrent.status()` — the engine emits no progress events.
 struct TorrentStatus: Sendable, Hashable {
     /// Torrent name, from metadata. Empty string while metadata has not
     /// been fetched yet.
@@ -79,7 +69,6 @@ struct TorrentStatus: Sendable, Hashable {
     var downloadRate: Int
     /// Current upload speed in bytes/second.
     var uploadRate: Int
-    /// Current lifecycle state.
     var state: TorrentState
     /// Total size of all files in bytes (0 until metadata is known).
     var totalSize: Int64

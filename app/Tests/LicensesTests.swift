@@ -1,21 +1,12 @@
 import XCTest
 @testable import LittleTorrent
 
-// Licenses: the pure loader seam and the bundle-resource contract.
-//
-// The hosted run's `Bundle.main` IS the built LittleTorrent.app, so the
-// bundle tests prove the RUNTIME side (the dialog's actual load path);
-// the build-output side is proven separately by the gate's ls/plutil
-// checks. The bundled file ships byte-identical from
-// app/Resources/licenses-full.txt (XcodeGen routes it into Copy Bundle
-// Resources, no transformation), so asserting the signature clauses
-// against the BUNDLE asserts them against the repo's source of truth.
-//
-// NOT tested here: the sheet's rendering (user-eyeball — TCC blocks UI
-// automation).
-//
-// Test isolation: no UserDefaults touches at all — the licenses carry no
-// persisted field, no engine, no resume dir.
+// Licenses: the pure loader seam and the bundle-resource contract. The
+// hosted run's Bundle.main IS the built app, so the bundle tests prove
+// the runtime load path; the bundled file ships byte-identical from
+// app/Resources/licenses-full.txt. NOT tested here: the sheet's
+// rendering (user eyeball). No UserDefaults touches — the licenses carry
+// no persisted field.
 
 final class LicensesTests: XCTestCase {
 
@@ -49,9 +40,8 @@ final class LicensesTests: XCTestCase {
 
     func testBundledResourceExistsInAppBundle() {
         // Positive control that Bundle.main is really the APP bundle —
-        // otherwise the checks below are vacuous. A bare
-        // CFBundleIdentifier check would NOT prove it; the XCTest runner
-        // bundle carries one too.
+        // a bare CFBundleIdentifier check would not prove it; the XCTest
+        // runner bundle carries one too.
         XCTAssertTrue(Bundle.main.executablePath?.hasSuffix("/LittleTorrent") ?? false,
                       "Bundle.main must be the LittleTorrent app bundle "
                       + "for this test to mean anything")
@@ -97,13 +87,10 @@ final class LicensesTests: XCTestCase {
 
     func testBundledLicensesContainLibtorrentNotices() {
         let text = bundledLicensesOrFail()
-        // libtorrent's aggregated notices file (vendor/libtorrent/LICENSE)
-        // verbatim. puff and ed25519 ARE compiled into the shipped archive
-        // (nm: T symbols); the bundled SHA-1/SHA-256 implementations are
-        // guarded OUT on Apple builds (CommonCrypto provides the hashes).
-        // The aggregated LICENSE is still the right file to ship — a
-        // strict superset of the BSD-only COPYING (the two differ at
-        // exactly one line, clause 3).
+        // libtorrent's aggregated notices file, verbatim. The bundled
+        // SHA-1/SHA-256 implementations are guarded out on Apple builds
+        // (CommonCrypto), but the aggregated LICENSE is still the right
+        // file to ship — a strict superset of the BSD-only COPYING.
         XCTAssertTrue(text.contains("libtorrent"))
         XCTAssertTrue(text.contains("Copyright (c) 2003-2020, Arvid Norberg"))
         XCTAssertTrue(text.contains("Redistribution and use in source and binary forms"))
@@ -121,11 +108,9 @@ final class LicensesTests: XCTestCase {
 
     func testBundledLicensesContainTrySignalNotices() {
         let text = bundledLicensesOrFail()
-        // try_signal — libtorrent's vendored signal-handling dependency,
-        // compiled into the shipped archive. Its BSD notice is NOT part of
-        // libtorrent's aggregated LICENSE; it ships as its own section.
-        // The copyright + clause-3 wording here is unique to its own
-        // LICENSE file.
+        // try_signal's BSD notice is NOT part of libtorrent's aggregated
+        // LICENSE; it ships as its own section, and its clause-3 wording
+        // is unique to its own LICENSE file.
         XCTAssertTrue(text.contains("try_signal"))
         XCTAssertTrue(text.contains("Copyright (c) 2016, Arvid Norberg"))
         XCTAssertTrue(text.contains("Neither the name of the copyright holder "
@@ -135,13 +120,9 @@ final class LicensesTests: XCTestCase {
 
     func testBundledLicensesContainBoostBSL() {
         let text = bundledLicensesOrFail()
-        // BSL 1.0, verbatim from the pinned 1.93.0 tarball's
-        // LICENSE_1_0.txt (vendor-boost.sh extracts only the boost/
-        // subtree — the tree carries no license file).
         // The section header is the anchor because the BSL title line
-        // ALSO occurs inside libtorrent's bindings/python notice —
-        // pinning to AFTER the header means deleting the Boost section
-        // fails this test instead of passing off libtorrent's copy.
+        // also occurs inside libtorrent's python notice — pinning to
+        // AFTER the header means deleting the Boost section fails here.
         guard let boostHeader = text.range(of: "Boost C++ Libraries") else {
             return XCTFail("Boost section header missing — the Boost section must ship")
         }
@@ -156,9 +137,8 @@ final class LicensesTests: XCTestCase {
     func testBundledLicensesOrderOursThenComponents() {
         let text = bundledLicensesOrFail()
         // Order: ours, libtorrent, try_signal, Boost. The Boost anchor is
-        // the section HEADER, not the BSL title — the title also occurs
-        // inside libtorrent's python notice, which would anchor into the
-        // WRONG section.
+        // the section HEADER, not the BSL title (the title also occurs
+        // inside libtorrent's python notice).
         guard let mitRange = text.range(of: "Copyright (c) 2026 Orion Edwards"),
               let ltRange = text.range(of: "Copyright (c) 2003-2020, Arvid Norberg"),
               let trySignalRange = text.range(of: "Copyright (c) 2016, Arvid Norberg"),

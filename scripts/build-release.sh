@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# build-release.sh — build the ENTIRE LittleTorrent macOS app in one command,
-# modeled on the user's reference script (MacBookLibConnect/build.sh):
+# build-release.sh — build the ENTIRE LittleTorrent macOS app in one command:
 #   1. fetch/vendor all pinned dependencies (CMake, XcodeGen, Boost headers),
 #   2. build the libtorrent static library (CMake, Release),
 #   3. generate app/LittleTorrent.xcodeproj from app/project.yml (XcodeGen),
@@ -12,12 +11,6 @@ set -euo pipefail
 # When it finishes, a ready-to-run app bundle is at:
 #   build/LittleTorrent.app   (a copy, for convenience)
 # and also at its original xcodebuild output location, printed at the end.
-#
-# LIVES IN scripts/ (not the repo root) because that is this repo's house
-# layout for build/fetch tooling (build-engine.sh, fetch-cmake.sh,
-# fetch-xcodegen.sh, generate-app-project.sh, run-selftest.sh, vendor-boost.sh
-# all sit here). The reference script lives at its repo root; this repo's
-# equivalent entry point is therefore scripts/build-release.sh.
 #
 # IDEMPOTENT / RE-RUNNABLE from a clean tree. Every stage is safe to repeat:
 #   - the fetch scripts skip downloads when .cache/downloads/ already holds the

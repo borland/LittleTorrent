@@ -1,34 +1,26 @@
 // LittleTorrent — app layer: row filter/sort pure functions.
+// UI code here must never name a bridge type.
 //
-// Boundary discipline: this lives in app/Sources/UI/ and must never name a
-// bridge type — only EngineLibtorrent/ touches the bridge. It depends only
-// on the frozen value types in Engine/ and the preference value types in
-// AppPreferences.swift (same directory, same layer).
-//
-// These are PURE matching/sort functions: no engine, no state, no views.
-// The view model's `visibleRows` consumes them; `rows` itself is NEVER
-// mutated by filtering/sorting — AE list/count read `rows` unfiltered, so
-// the display filters can't change what those report.
+// `visibleRows` consumes these; `rows` itself is never mutated by
+// filtering/sorting — AE list/count read `rows` unfiltered, so display
+// filters can't change what those report.
 
 import Foundation
 
 // MARK: - Filtering
 
-/// Pure row-matching predicates for the display filter.
 enum RowFilter {
-    /// Whether `row` passes the NAME filter: a case-insensitive substring of
-    /// the DISPLAY name (the "Fetching metadata…" fallback included); an
-    /// EMPTY query matches all rows.
+    /// Case-insensitive substring of the DISPLAY name (the
+    /// "Fetching metadata…" fallback included); an empty query matches all.
     static func matchesName(_ row: TorrentRow, query: String) -> Bool {
         guard !query.isEmpty else { return true }
         return row.displayName.localizedCaseInsensitiveContains(query)
     }
 
-    /// Whether `row` passes the STATUS filter: the single bucket mapping,
-    /// consumed — never duplicated. A NIL state (no refresh has observed
-    /// one yet) matches ONLY `.all`: treating nil as paused/queued/active
-    /// would encode a guess. A just-added row vanishing from every non-All
-    /// filter until the first refresh is correct, documented behavior.
+    /// A nil state (unobserved) matches only `.all` — treating it as
+    /// paused/queued/active would encode a guess. A just-added row
+    /// vanishing from non-All filters until the first refresh is
+    /// correct, documented behavior.
     static func matchesStatus(_ row: TorrentRow, filter: TorrentStatusFilter) -> Bool {
         filter.matches(row.state)
     }
@@ -36,22 +28,12 @@ enum RowFilter {
 
 // MARK: - Sorting
 
-/// Pure row ordering for the display list. Every sort is STABLE (Swift's
-/// `sorted(by:)` guarantees stability): rows with equal keys keep add
-/// order, so `.none` (add order) and tie-breaking are deterministic.
+/// Every sort is stable: equal keys keep add order, so tie-breaking is
+/// deterministic.
 enum RowSorting {
-    /// Returns `rows` ordered by `sort`:
-    ///  - `.none`     — add order, unchanged (the default; the AE `list`
-    ///                  order; the picker labels it "Added Order").
-    ///  - `.name`     — case-insensitive ascending by display name
-    ///                  (lowercased comparison — deterministic on every
-    ///                  host, unlike a locale-dependent ordering).
-    ///  - `.progress` — DESCENDING by progress (most-progressed first).
-    ///  - `.state`    — ascending by display label (`RowPresentation.
-    ///                  stateLabel`, plain `<` on the pinned label strings
-    ///                  — deterministic); rows with a NIL state (no fact
-    ///                  observed yet) sort FIRST — they carry the least
-    ///                  information.
+    /// `.name` compares lowercased (deterministic on every host, unlike
+    /// locale-dependent ordering). `.state` sorts nil-state rows FIRST —
+    /// they carry the least information.
     static func sorted(_ rows: [TorrentRow], by sort: RowSort) -> [TorrentRow] {
         switch sort {
         case .none:

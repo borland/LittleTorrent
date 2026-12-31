@@ -2,14 +2,10 @@ import AppKit
 import XCTest
 @testable import LittleTorrent
 
-// The toolbar Start/Stop toggle, pinned non-vacuously: the pure
-// action derivation (isActive-first, then startEnabled, else nil),
-// the title and symbol constants (byte-pinned), the SF Symbols'
-// runtime availability (StatusPill/RevealInFinder-style probe — a
-// rename drift or a missing symbol fails here, not as an empty box
-// on screen), and the view's wiring (source-pinned — the view never
-// runs in tests): the toggle must bind the ONE derivation over the
-// VISIBLE selection and disable on nil, never re-derive its own rule.
+// The toolbar Start/Stop toggle: the pure action derivation
+// (isActive-first), byte-pinned title/symbol constants, runtime SF
+// Symbol availability, and source-pinned view wiring — the toggle
+// binds the ONE derivation over the visible selection.
 
 final class StartStopToggleTests: XCTestCase {
 
@@ -102,11 +98,9 @@ final class StartStopToggleTests: XCTestCase {
     }
 
     func testEnabledActionAlwaysAdmitsAtLeastOneRow() {
-        // The enablement guarantee, over a spread of selections: a
-        // non-nil action always has a row that admits it — stop needs
-        // a stoppable row (isActive implies stopEnabled), start needs
-        // a startEnabled row. A derivation that could enable the
-        // button without an addressable row fails here.
+        // Enablement guarantee: a non-nil action always has a row that
+        // admits it — stop needs a stoppable row, start a startEnabled
+        // one.
         let selections: [[TorrentRow]] = [
             [makeRow(id: "a", state: .downloading)],
             [makeRow(id: "a", state: .paused)],
@@ -170,10 +164,8 @@ final class StartStopToggleTests: XCTestCase {
 
     // MARK: View wiring (source-pinned — the view never runs in tests)
 
-    /// TorrentListView.swift located relative to THIS test file's source
-    /// path — the tests run from the repo checkout, so the source tree
-    /// is the addressable truth (RevealInFinderTests' idiom). A missing
-    /// file THROWS: the pins below must never pass vacuously.
+    /// TorrentListView.swift located relative to this test file's source
+    /// path. A missing file THROWS — the pins must never pass vacuously.
     private func listViewSource(
         file: StaticString = #filePath, line: UInt = #line
     ) throws -> String {
@@ -188,10 +180,8 @@ final class StartStopToggleTests: XCTestCase {
     }
 
     func testViewBindsTheOneDerivationOverVisibleSelection() throws {
-        // The single-derivation discipline: the toolbar button's icon,
-        // tooltip, and enablement ALL read `StartStopToggle.action`
-        // applied to the VISIBLE selection (never-address-a-filter-hidden-
-        // torrent, the Reveal-in-Finder toolbar's discipline) — the view
+        // The toolbar button's icon, tooltip, and enablement ALL read
+        // StartStopToggle.action over the visible selection — the view
         // holds no rule of its own.
         let source = try listViewSource()
         XCTAssertTrue(
@@ -210,13 +200,10 @@ final class StartStopToggleTests: XCTestCase {
 
     func testViewRoutesTheToggleThroughTheBulkViewModelActions() throws {
         // The action must dispatch through the view model's bulk
-        // start(ids:)/stop(ids:) — never a direct engine call or a
-        // re-derived per-row loop in the view.
-        // PINNED AT THE TOGGLE'S OWN CALL SITE + dispatcher BODY: the
-        // context menu's Start/Stop ALSO contain
-        // "viewModel.start(ids:"/"viewModel.stop(ids:", so pinning those
-        // strings against the whole source would pass even with the
-        // toggle's wiring removed — the pins must be toggle-specific.
+        // start(ids:)/stop(ids:). Pinned at the toggle's own call site
+        // and the dispatcher's body: the context menu also contains the
+        // same strings, so whole-source pins would pass with the toggle's
+        // wiring removed.
         let source = try listViewSource()
         XCTAssertTrue(
             source.contains(

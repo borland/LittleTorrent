@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Headless selftest harness (piece 2c). Runs the built app in selftest mode:
+# Headless selftest harness. Runs the built app in selftest mode:
 #
 #   ./scripts/run-selftest.sh <scenario>
 #
@@ -26,8 +26,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Test fixtures live in the repo, NOT in the app bundle (the bundle is a
-# build artifact). Scenarios that need a fixture read this env var (piece
-# 2e's `addremove` uses test/fixtures/test1.torrent).
+# build artifact). Scenarios that need a fixture read this env var (the
+# `addremove` scenario uses test/fixtures/test1.torrent).
 export LT_FIXTURE_DIR="$ROOT/test/fixtures"
 
 WATCHDOG_SECONDS=20
@@ -81,7 +81,7 @@ kill "$watchdog_pid" 2>/dev/null || true
 wait "$watchdog_pid" 2>/dev/null || true
 
 # Surface the app's captured stdout+stderr on this script's stdout so callers
-# (and the Done-criteria greps) see the PASS/FAIL lines verbatim.
+# see the PASS/FAIL lines verbatim.
 cat "$OUT"
 
 if [[ "$app_status" -ne 0 ]]; then

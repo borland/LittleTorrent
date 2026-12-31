@@ -1,28 +1,21 @@
 import Foundation
 @testable import LittleTorrent
 
-// In-memory test doubles for the TorrentEngine / Torrent protocols. The
-// doubles implement the protocol as it stands — they never extend it.
-// Unit tests drive the pure app-layer logic (view model, scripting
-// executor, AE codec) against these doubles — no libtorrent, no bridge,
-// no window; integration against the REAL LibTorrentEngine stays in the
-// LT_SELFTEST harness.
-//
-// Boundary discipline: like all app-layer code, these never name a
-// bridge type — they implement the pure-Swift Engine/ protocols only.
+// In-memory test doubles for the TorrentEngine / Torrent protocols,
+// implementing them as they stand. Unit tests drive the pure app-layer
+// logic against these doubles; integration against the REAL
+// LibTorrentEngine stays in the LT_SELFTEST harness.
 
 // MARK: - Error the doubles throw on command
 
-/// Distinct error values the doubles can throw, so a test can assert the
-/// error SURFACED UNTOUCHED (the view model/executor never wrap or name
-/// engine-implementation errors — boundary discipline).
+/// Distinct error values so a test can assert the error surfaced
+/// untouched (the app layer never wraps engine errors).
 enum FakeEngineError: Error {
     case addRejected
     case removeRejected
     case statusThrew
-    /// saveResumeData()' throw switch — the stop-refuses-on-save-failure
-    /// leg: a failed blob save must remove NOTHING, and the error surfaces
-    /// untouched.
+    /// saveResumeData()' throw switch — a failed blob save must remove
+    /// NOTHING.
     case resumeSaveFailed
     /// files()' throw switch — the no-metadata / query-failure case (the
     /// real bridge returns nil and the engine throws).
@@ -35,13 +28,10 @@ enum FakeEngineError: Error {
 
 // MARK: - Suspension gate (refresh-race repro seam)
 
-/// A one-shot suspension seam for the refresh-race reproduction tests:
-/// `wait()` suspends the caller until `release()`; calls made AFTER
-/// release return immediately, so a gated call site (a torrent's
-/// `status()`, the engine's `torrents()`) suspends exactly the
-/// interleaving a test wants and every later call — including the next
-/// refresh pass — passes through. `hasEntered` is the bounded-poll signal
-/// that the seam was reached.
+/// One-shot suspension seam for the refresh-race reproduction tests:
+/// `wait()` suspends until `release()`; calls after release return
+/// immediately. `hasEntered` is the bounded-poll signal that the seam
+/// was reached.
 final class SuspensionGate: @unchecked Sendable {
     private let lock = NSLock()
     private var released = false
@@ -82,10 +72,9 @@ final class SuspensionGate: @unchecked Sendable {
 
 // MARK: - Status factory
 
-/// Inert defaults for the fields the app layer doesn't read; the mapped
-/// fields (name/progress/state, rates, peers) are configurable — defaults
-/// stay 0 so every existing call site keeps compiling and asserting the
-/// zero states.
+/// Defaults are inert for fields the app layer doesn't read; the mapped
+/// fields (name/progress/state, rates, peers) are configurable, with
+/// defaults staying 0 so existing call sites keep asserting zero states.
 func makeFakeStatus(
     name: String = "",
     progress: Double = 0.0,
@@ -97,9 +86,9 @@ func makeFakeStatus(
     // The refresh pass re-reads the row's save path from the status;
     // wiring tests need a value distinct from the default.
     savePath: URL = URL(fileURLWithPath: "/tmp"),
-    // The paused shape libtorrent actually produces is paused && NOT
-    // auto-managed (a paused AUTO-managed torrent reads .queued instead —
-    // LibTorrentTorrent.mapStatus), so held-row tests need the honest shape.
+    // libtorrent's paused shape is paused && NOT auto-managed (a paused
+    // auto-managed torrent reads .queued), so held-row tests need the
+    // honest shape.
     autoManaged: Bool = true
 ) -> TorrentStatus {
     TorrentStatus(
@@ -124,11 +113,8 @@ func makeFakeStatus(
 // MARK: - FakeTorrent
 
 /// A `Torrent` double: a configurable status snapshot, throw switches,
-/// and a recorded call log — the ORDER of pause/setAutoManage calls is
-/// what the ordering tests assert, and the recorded saveResumeData call
-/// proves the quit path's save leg. files()/pieceStatus()/
-/// pieceAvailability() are configurable + recorded (the Properties
-/// model's per-pass queries). Everything the app layer never calls is an
+/// and a recorded call log — the recorded call ORDER is what the
+/// ordering tests assert. Everything the app layer never calls is an
 /// inert stub.
 final class FakeTorrent: Torrent, @unchecked Sendable {
     let id: TorrentID
@@ -150,18 +136,14 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         lock.lock(); storedStatus = status; lock.unlock()
     }
 
-    /// Makes `status()` throw — a status throw on a torrent still in the
-    /// session snapshot leaves the row unchanged (refreshStatuses'
-    /// documented behavior).
+    /// Makes `status()` throw.
     func setStatusError(_ error: Error?) {
         lock.lock(); storedStatusError = error; lock.unlock()
     }
 
-    // The refresh-race repro seam: an optional gate awaited at the TOP of
-    // status(). Armed, the first status() call suspends the caller (a
-    // refresh pass mid-flight) until the gate is released — the test
-    // interleaves an add or a remove in that window. One-shot by the
-    // gate's semantics. nil (the default) = pre-seam behavior.
+    // Refresh-race repro seam: armed, the first status() call suspends
+    // until the gate is released, so a test can interleave an add or a
+    // remove in that window. nil (default) = no seam.
     private var storedStatusGate: SuspensionGate?
 
     /// Arms (or disarms, nil) the status() suspension gate.
@@ -169,8 +151,8 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         lock.lock(); storedStatusGate = gate; lock.unlock()
     }
 
-    /// Synchronous snapshot seam — lock sections live in synchronous
-    /// helpers (the NSLock-in-async discipline noted further down).
+    /// Synchronous snapshot seam — NSLock calls stay in sync helpers
+    /// (see the lock note further down).
     private func takeStatusGate() -> SuspensionGate? {
         lock.lock(); defer { lock.unlock() }
         return storedStatusGate
@@ -188,9 +170,6 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     // MARK: Torrent protocol
 
     func status() async throws -> TorrentStatus {
-        // Race-repro seam: a gated status() suspends HERE — before reading
-        // the status — so the test controls exactly when the refresh pass
-        // resumes. See the storedStatusGate doc.
         if let gate = takeStatusGate() { await gate.wait() }
         lock.lock()
         let error = storedStatusError
@@ -204,7 +183,7 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     func resume() async throws { record("resume") }
     func setAutoManage(_ enabled: Bool) async throws { record("setAutoManage(\(enabled))") }
 
-    // saveResumeData is RECORDED: the quit path must request it for every
+    // saveResumeData is recorded: the quit path must request it for every
     // torrent. The returned blob is configurable (default empty) so
     // restore-side tests can seed one.
     private var storedResumeBlob = Data()
@@ -232,11 +211,8 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
 
     // files()/pieceStatus()/pieceAvailability(): TorrentPropertiesModel
     // calls all three on every refresh pass — configurable values + throw
-    // switches (the no-metadata case: the real bridge returns nil and the
-    // engine throws) + call counts.
-    //
-    // The rest of the protocol: the app layer never calls these — inert
-    // stubs, deliberately NOT recorded (a call here would be a view model
+    // switches + call counts. The rest of the protocol is inert stubs,
+    // deliberately NOT recorded (a call there would be the view model
     // reaching beyond its contract).
 
     private var storedFiles: [TorrentFile] = []
@@ -255,13 +231,12 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         lock.lock(); storedFiles = files; lock.unlock()
     }
 
-    /// Makes `files()` throw (the no-metadata / query-failure case; nil
-    /// clears the switch).
+    /// Makes `files()` throw (nil clears the switch).
     func setFilesError(_ error: Error?) {
         lock.lock(); storedFilesError = error; lock.unlock()
     }
 
-    /// How many times `files()` was called — the per-pass plumbing proof.
+    /// How many times `files()` was called.
     var filesCallCount: Int {
         lock.lock(); defer { lock.unlock() }
         return storedFilesCallCount
@@ -284,7 +259,7 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     }
 
     /// The per-piece availability counts `pieceAvailability()` returns
-    /// (default: empty — the real engine's "not tracked" answer).
+    /// (default: empty).
     func setPieceAvailability(_ availability: [Int]) {
         lock.lock(); storedAvailability = availability; lock.unlock()
     }
@@ -300,10 +275,9 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         return storedAvailabilityCallCount
     }
 
-    // Lock sections live in SYNCHRONOUS helpers: NSLock's lock/unlock are
-    // annotated unavailable-from-async in current SDKs, and the file's
-    // pre-existing async methods carry that warning — the new methods
-    // deliberately do NOT add to it.
+    // Lock sections live in synchronous helpers: NSLock's lock/unlock are
+    // marked unavailable-from-async in current SDKs, and these methods
+    // deliberately add no such warnings.
 
     private func takeFilesSnapshot() -> (files: [TorrentFile], error: Error?) {
         lock.lock()
@@ -352,10 +326,9 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
     func setUploadLimit(bytesPerSecond: Int?) async throws {}
     func downloadLimit() async throws -> Int? { nil }
     func uploadLimit() async throws -> Int? { nil }
-    // moveQueuePosition is RECORDED (the moveToTop tests assert the exact
-    // direction that reached the engine — a mutation that sent .up or
-    // .bottom instead of .top fails by name). setQueuePosition stays an
-    // inert stub: the app layer never calls it.
+    // moveQueuePosition is recorded so the moveToTop tests assert the
+    // exact direction that reached the engine; setQueuePosition stays an
+    // inert stub — the app layer never calls it.
     func moveQueuePosition(_ direction: QueueDirection) async throws {
         record("moveQueuePosition(\(direction))")
     }
@@ -365,9 +338,8 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
 // MARK: - FakeEngine
 
 /// A `TorrentEngine` double: an in-memory session of `FakeTorrent`s,
-/// injectable add/remove errors, recorded add/remove traffic, recorded
-/// start/stop counts (the composition-root bootstrap-runs-the-session-
-/// AT-MOST-ONCE proof), the last `start(settings:)` value, and a
+/// injectable add/remove errors, recorded add/remove traffic and
+/// start/stop counts, the last `start(settings:)` value, and a
 /// registered event handler with a `deliverEvent(_:)` control. The
 /// global-limit surface is inert.
 final class FakeEngine: TorrentEngine, @unchecked Sendable {
@@ -383,8 +355,7 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     private var storedAddedData: [Data] = []
     private var storedAddedLinks: [String] = []
     private var storedAddedSavePaths: [URL] = []
-    // The add options' paused flag and resume blob, in add order — the
-    // restore path's contract is that both reach the add options.
+    // The add options' paused flag and resume blob, in add order.
     private var storedAddedPaused: [Bool] = []
     private var storedAddedResumeData: [Data?] = []
     /// When true, adds that CARRY resume data fail — a stale/corrupt blob
@@ -396,14 +367,12 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     private var storedStopCount = 0
     private var storedSaveSessionStateCount = 0
     private var storedLastStartSettings: SessionSettings?
-    // The handler attach() registered; the real libtorrent alert loop's
-    // side stays in the `alerts` selftest scenario.
+    // The handler setEventHandler registered.
     private var storedEventHandler: EngineEventHandler?
 
     // MARK: Lifecycle recording
 
-    /// How many times `start(settings:)` was called — the
-    /// composition-root idempotency proof.
+    /// How many times `start(settings:)` was called.
     var startCount: Int {
         lock.lock(); defer { lock.unlock() }
         return storedStartCount
@@ -431,8 +400,8 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     }
 
     /// Removes a torrent from the session map WITHOUT going through
-    /// `removeTorrent` — simulates the torrent vanishing from under the view
-    /// model (the remove-vs-refresh race's session side).
+    /// `removeTorrent` — simulates the torrent vanishing from under the
+    /// view model.
     func forget(_ id: TorrentID) {
         lock.lock(); storedTorrents[id] = nil; lock.unlock()
     }
@@ -450,7 +419,7 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     }
 
     /// The `options.savePath` values the session received via
-    /// `addTorrent`/`addMagnet`, in order — the save-path plumbing proof.
+    /// `addTorrent`/`addMagnet`, in order.
     var addedSavePaths: [URL] {
         lock.lock(); defer { lock.unlock() }
         return storedAddedSavePaths
@@ -484,18 +453,15 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
     }
 
     /// The settings the most recent `start(settings:)` received (nil if the
-    /// session was never started) — the composition-root settings-flow
-    /// proof.
+    /// session was never started).
     var lastStartSettings: SessionSettings? {
         lock.lock(); defer { lock.unlock() }
         return storedLastStartSettings
     }
 
-    /// Delivers a synthesized event through the handler most recently
-    /// registered via `setEventHandler(_:)` — ON THE MAIN ACTOR, matching
-    /// the protocol's threading contract. No handler registered is a no-op
-    /// (the wake-up test fails if `attach()` never registered one — the
-    /// absence is the failure).
+    /// Delivers a synthesized event through the registered handler, on the
+    /// main actor per the protocol's threading contract. No handler
+    /// registered is a no-op.
     @MainActor
     func deliverEvent(_ event: EngineEvent) {
         lock.lock()
@@ -527,10 +493,10 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         lock.lock()
         if let error = storedAddError { lock.unlock(); throw error }
         if storedFailAddsCarryingResumeData && options.resumeData != nil {
-            // The ATTEMPT is recorded before the throw — the
-            // restore-fallback test asserts on the attempt sequence
-            // (blob-carrying attempt first, blob-less retry second). No
-            // torrent is created for a failed add.
+            // The attempt is recorded before the throw — the
+            // restore-fallback test asserts the attempt sequence (blob-
+            // carrying attempt first, blob-less retry second). No torrent
+            // is created for a failed add.
             storedAddedData.append(data)
             storedAddedSavePaths.append(options.savePath)
             storedAddedPaused.append(options.paused)
@@ -582,11 +548,10 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
         lock.unlock()
     }
 
-    // The refresh-race repro seam, other half: an optional gate awaited by
-    // the NEXT torrents() call AFTER its snapshot is taken — the resumed
-    // call returns a snapshot that PREDATES whatever the test adds while
-    // the pass is suspended (the stale-snapshot interleaving). One-shot;
-    // nil (default) = pre-seam behavior.
+    // The refresh-race seam, other half: the gate is awaited by the next
+    // torrents() call AFTER its snapshot is taken, so the resumed call
+    // returns a snapshot that predates whatever the test adds while the
+    // pass is suspended. One-shot; nil (default) = no seam.
     private var storedSnapshotGate: SuspensionGate?
 
     /// Arms (or disarms, nil) the next-call torrents() suspension gate.
@@ -621,16 +586,14 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
 
     // MARK: Queue management
 
-    // 🔴 Recorded via a small synchronous box, NOT this engine's `lock`:
-    // NSLock calls inside async functions are the test target's
-    // PRE-EXISTING warning class, and the gate admits ZERO new warnings —
-    // the box's lock calls live in a SYNC method, so the async protocol
-    // members add none.
+    // Recorded via a small synchronous box, not this engine's `lock`:
+    // NSLock calls inside async functions are the warning class the test
+    // target avoids, so the box's lock calls live in a sync method.
     private let queueLimitsRecorder = QueueLimitsRecorder()
 
-    /// The limits most recently applied via `setQueueLimits(_:)` — the
-    /// LIVE-apply surface. Construction-side limits ride
-    /// `lastStartSettings`; this records running-session changes only.
+    /// The limits most recently applied via `setQueueLimits(_:)` —
+    /// running-session changes only; construction-side limits ride
+    /// `lastStartSettings`.
     var lastQueueLimits: QueueLimits? {
         queueLimitsRecorder.snapshot()
     }
@@ -646,7 +609,7 @@ final class FakeEngine: TorrentEngine, @unchecked Sendable {
 }
 
 /// See FakeEngine's use site for why the box exists. `@unchecked
-/// Sendable` over an NSLock-guarded field, the house double's pattern.
+/// Sendable` over an NSLock-guarded field.
 private final class QueueLimitsRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: QueueLimits?

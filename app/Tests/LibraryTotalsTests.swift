@@ -1,24 +1,15 @@
 import XCTest
 @testable import LittleTorrent
 
-// The footer's aggregates and the empty-list classification
-// (LibraryTotals.swift), pinned non-vacuously — sum math at non-trivial
-// values, the ACTIVE predicate per state, display-string wiring, and the
-// empty-vs-filtered distinction.
-//
-// 🔴 The view-model seams are mutation pins: the footer shows the GLOBAL
-// state irrespective of the table's filters.
-// testGlobalTotalsIgnoreNameAndStatusFilters fails BY NAME if
-// `TorrentListViewModel.globalTotals` is ever rewired from `rows` to
-// `visibleRows`, and testEmptyListStateSeamUsesRealDerivedCounts fails if
-// the empty-state seam stops classifying over the REAL derived counts.
-// The seams drive FakeEngine (no libtorrent, no bridge, no window).
+// The footer shows the GLOBAL state irrespective of the table's filters;
+// the view-model seams below fail by name if globalTotals is ever rewired
+// from rows to visibleRows.
 
 final class LibraryTotalsTests: XCTestCase {
 
     private let savePath = URL(fileURLWithPath: "/tmp/lt-xctest-totals")
 
-    // MARK: Pure aggregation math
+    // MARK: aggregation
 
     func testTotalsSumRatesAndCountActive() {
         let rows = [
@@ -28,8 +19,7 @@ final class LibraryTotalsTests: XCTestCase {
                        downloadRate: 0, uploadRate: 1024 * 1024),
             TorrentRow(id: "c", name: "c", progress: 0.0, state: .paused,
                        downloadRate: 7, uploadRate: 3),
-            // nil state: rates still SUM (an unobserved row honestly
-            // contributes what it has), but the row is NOT counted active.
+            // A nil-state row still contributes its rates but is not active.
             TorrentRow(id: "d", name: "d", progress: 0.0, state: nil,
                        downloadRate: 1, uploadRate: 0),
         ]
@@ -40,8 +30,7 @@ final class LibraryTotalsTests: XCTestCase {
     }
 
     func testActivePredicateCoversEveryState() {
-        // The state table is guarded against silent shrinkage (count
-        // guard — same discipline as the other state tables).
+        // The count guard catches silent shrinkage of the state table.
         let activeStates: [TorrentState] = [
             .checking, .checkingResumeData, .fetchingMetadata,
             .downloading, .seeding, .allocating, .moving,
@@ -78,11 +67,11 @@ final class LibraryTotalsTests: XCTestCase {
         XCTAssertEqual(totals.activeText, "0 active torrents")
     }
 
-    // MARK: Display strings (glyph + house formatter wiring)
+    // MARK: display strings
 
     func testTotalsDisplayStringsWireRightFieldToRightFormatter() {
-        // Swapping downloadRate/uploadRate, dropping the glyph, or
-        // bypassing RowPresentation.speedText fails here.
+        // Swapping the rates, dropping a glyph, or bypassing
+        // RowPresentation.speedText fails here.
         let totals = LibraryTotals(
             totalDownloadRate: 1536, totalUploadRate: 1024 * 1024,
             activeCount: 1)
@@ -105,7 +94,7 @@ final class LibraryTotalsTests: XCTestCase {
             "3 active torrents")
     }
 
-    // MARK: Empty-list classification (pure)
+    // MARK: empty-list classification
 
     func testEmptyListStateClassification() {
         XCTAssertEqual(EmptyListState.classify(rowsCount: 0, visibleCount: 0),
@@ -123,7 +112,7 @@ final class LibraryTotalsTests: XCTestCase {
         XCTAssertNil(EmptyListState.classify(rowsCount: 1, visibleCount: 1))
     }
 
-    // MARK: View-model seams (the mutation pins)
+    // MARK: view-model seams
 
     @MainActor
     func testGlobalTotalsIgnoreNameAndStatusFilters() async throws {
@@ -140,9 +129,7 @@ final class LibraryTotalsTests: XCTestCase {
         await vm.refreshStatuses()
         XCTAssertEqual(vm.rows.count, 2)
 
-        // Sanity: the filters REALLY narrow the visible list to one row —
-        // without this the test would pass vacuously against an
-        // unfiltered list.
+        // Without the narrowing below, the test would pass vacuously.
         vm.setNameFilter("alpha")
         vm.setStatusFilter(.downloading)
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["alpha"])
@@ -155,7 +142,6 @@ final class LibraryTotalsTests: XCTestCase {
         XCTAssertEqual(totals.activeCount, 2,
                        "both torrents are active globally despite the "
                        + "downloading-only filter")
-        // 2148 B/s = 2.097... KiB/s -> "2.1 KB/s".
         XCTAssertEqual(totals.downSpeedText, "↓ 1.5 KB/s")
         XCTAssertEqual(totals.upSpeedText, "↑ 2.1 KB/s")
         XCTAssertEqual(totals.activeText, "2 active torrents")

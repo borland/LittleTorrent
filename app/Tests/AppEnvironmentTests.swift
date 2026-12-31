@@ -1,23 +1,16 @@
 import XCTest
 @testable import LittleTorrent
 
-// The composition root's directory resolution and settings-construction
-// path are pure app-layer logic — driven here against FakeEngine (no
-// libtorrent, no bridge, no window). The real-engine persistence leg
-// (stop() writing session-state.dat) isn't FakeEngine-expressible; the
-// `resume` scenario proves it with the real engine.
-//
-// Test isolation: resume-directory resolution is asserted with
-// createIfAbsent: false, so the hosted suite never creates or touches the
-// user's real Application Support directory.
+// Directory resolution is asserted with createIfAbsent: false, so the
+// hosted suite never touches the user's real Application Support directory.
 
 final class AppEnvironmentTests: XCTestCase {
 
-    // MARK: Directory resolution
+    // MARK: directory resolution
 
     func testResolveDownloadsDirectoryHasDownloadsComponent() {
-        // Resolving the URL doesn't touch the folder's contents — this
-        // test is prompt-free and side-effect-free.
+        // Resolving the URL doesn't touch the folder's contents, so this is
+        // prompt-free and side-effect-free.
         let downloads = AppEnvironment.resolveDownloadsDirectory()
         XCTAssertNotNil(downloads,
                         "FileManager must resolve a downloadsDirectory URL")
@@ -36,13 +29,11 @@ final class AppEnvironmentTests: XCTestCase {
                       + "Support (path: \(resume.path))")
     }
 
-    // MARK: Settings construction
+    // MARK: settings construction
 
     func testStartSessionFlowsEnvironmentDirectoriesIntoEngineSettings() async throws {
-        // The environment's resume directory AND the given save path must
-        // reach the engine's start(settings:) untouched — both asserted
-        // distinctly, so a construction that swapped or dropped them can't
-        // pass.
+        // Both directories asserted distinctly, so a construction that
+        // swapped or dropped them can't pass.
         let resumeDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lt-xctest-appenv-resume-\(UUID().uuidString)",
                                    isDirectory: true)
@@ -66,8 +57,8 @@ final class AppEnvironmentTests: XCTestCase {
     }
 
     func testStartSessionFlowsQueueLimitsIntoEngineSettings() async throws {
-        // Distinctive values (7 downloads / 2 seeds) so a construction that
-        // dropped, swapped, or defaulted them can't pass.
+        // Distinctive values so a construction that dropped, swapped, or
+        // defaulted them can't pass.
         let resumeDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lt-xctest-appenv-qlimits-\(UUID().uuidString)",
                                    isDirectory: true)
@@ -89,9 +80,8 @@ final class AppEnvironmentTests: XCTestCase {
     }
 
     func testStartSessionFlowsUnlimitedSeedsAsNil() async throws {
-        // nil seeds (the documented unlimited default) must arrive as nil —
-        // the nil→-1 sentinel mapping is EngineLibtorrent's job; this leg
-        // pins the app layer never substitutes a number for "unlimited".
+        // The app layer must never substitute a number for "unlimited"; the
+        // nil→-1 sentinel mapping belongs to EngineLibtorrent.
         let resumeDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lt-xctest-appenv-qunl-\(UUID().uuidString)",
                                    isDirectory: true)

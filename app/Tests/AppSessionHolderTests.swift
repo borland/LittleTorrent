@@ -2,18 +2,9 @@ import AppKit
 import XCTest
 @testable import LittleTorrent
 
-// The process-wide app session: `AppSessionHolder` owns the composition
-// root's bootstrapped state OUTSIDE any window, and `startBootstrapIfNeeded`
-// must be idempotent — the first caller runs the bootstrap (starting the
-// session EXACTLY ONCE), every later caller (a dock-icon reopen after the
-// last window closed) joins the same task and observes the SAME published
-// state.
-//
-// Driven against FakeEngine over an injected environment factory — no
-// libtorrent, no bridge, no window. The window-lifecycle behavior itself
-// is verified interactively; what's pinned here is the logic that makes
-// it work: single bootstrap, same-model reopen, text-not-crash failure,
-// retryability after failure, and a once-only scripting handoff.
+// startBootstrapIfNeeded must be idempotent: the first caller starts the
+// session once, later callers (dock-icon reopen after the last window
+// closed) join the same task and observe the same published state.
 
 final class AppSessionHolderTests: XCTestCase {
 
@@ -31,8 +22,6 @@ final class AppSessionHolderTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempResumeDir)
     }
 
-    /// An environment factory over the given engine and the test's temp
-    /// resume directory — never the real Application Support location.
     private func factory(engine: FakeEngine) -> @MainActor () throws -> AppEnvironment {
         { try AppEnvironment(resumeDirectory: self.tempResumeDir, engine: engine) }
     }
@@ -71,7 +60,7 @@ final class AppSessionHolderTests: XCTestCase {
         let rowsBefore = await MainActor.run { first.rows.count }
         XCTAssertEqual(rowsBefore, 1)
 
-        // "Reopen": joins the completed bootstrap instead of re-running it.
+        // A reopen joins the completed bootstrap instead of re-running it.
         await holder.startBootstrapIfNeeded()
         let secondModel = await MainActor.run { holder.viewModel }
         let second = try XCTUnwrap(secondModel, "the reopened window must still see a view model")
@@ -102,8 +91,7 @@ final class AppSessionHolderTests: XCTestCase {
     }
 
     func testFailedBootstrapIsRetryableByALaterWindow() async throws {
-        // A failure must stay retryable by a later window — the
-        // reset-on-failure in bootstrap()'s catch keeps that behavior.
+        // A failure stays retryable — bootstrap()'s catch resets on failure.
         let engine = FakeEngine()
         var attempts = 0
         let holder = await AppSessionHolder(
@@ -147,13 +135,9 @@ final class AppSessionHolderTests: XCTestCase {
     // MARK: Queue limits construction flow
 
     func testBootstrapFlowsPersistedQueueLimitsIntoSessionStart() async throws {
-        // The bootstrap must load the PERSISTED queue limits BEFORE
-        // startSession and pass them into the session settings — starting
-        // without them cannot pass.
-        //
-        // The values go into the holder's EPHEMERAL suite (test isolation
-        // — never `.standard`). Tests run serially in this target; the
-        // defer restores the suite to its pre-test shape.
+        // Persisted queue limits must be loaded before startSession and
+        // passed into the session settings; held in the holder's ephemeral
+        // suite (never .standard), restored by the defer.
         await seedEphemeralSuiteQueueLimits()
         defer { await purgeEphemeralSuite() }
 
@@ -173,14 +157,10 @@ final class AppSessionHolderTests: XCTestCase {
                      + "arrive as unlimited (nil), never a number")
     }
 
-    /// Distinctive persisted limits (6 downloads, UNLIMITED seeds — the
-    /// -1 sentinel; a flow that dropped, swapped, or numericized them
-    /// fails the test).
-    ///
-    /// SYNCHRONOUS @MainActor on purpose: `PreferencesHolder.testSuiteName`
-    /// is main-actor isolated, and the cleanup's `Thread.sleep` is flagged
-    /// by the Swift 6 checker in async contexts — this target tolerates
-    /// zero new warnings, so the suite touches live in synchronous helpers.
+    /// Distinctive limits (6 downloads, unlimited seeds via the -1
+    /// sentinel) so a drop, swap, or numericization fails the test.
+    /// Synchronous @MainActor: testSuiteName is main-actor isolated, and
+    /// the cleanup's Thread.sleep trips the Swift 6 checker in async.
     @MainActor
     private func seedEphemeralSuiteQueueLimits() {
         let suite = UserDefaults(suiteName: PreferencesHolder.testSuiteName)
@@ -190,8 +170,7 @@ final class AppSessionHolderTests: XCTestCase {
         suite?.set(-1, forKey: "queueMaxActiveSeeds")
     }
 
-    /// Restores the suite to its pre-test shape. Synchronous for the same
-    /// zero-new-warnings reason as the seed helper.
+    /// Restores the suite to its pre-test shape.
     @MainActor
     private func purgeEphemeralSuite() {
         UserDefaults(suiteName: PreferencesHolder.testSuiteName)?
@@ -206,9 +185,8 @@ final class AppSessionHolderTests: XCTestCase {
     // MARK: Quit path
 
     func testPersistForTerminationWritesTheLibraryAndSavesSessionState() async throws {
-        // The library write is asserted through a SECOND store instance
-        // over the same resume dir — cross-instance durability, not just
-        // an in-memory read-back.
+        // Asserted through a second store instance over the same resume
+        // dir — cross-instance durability, not an in-memory read-back.
         let engine = FakeEngine()
         let holder = await AppSessionHolder(
             environmentFactory: factory(engine: engine),
@@ -232,7 +210,6 @@ final class AppSessionHolderTests: XCTestCase {
     }
 
     func testPersistForTerminationWithNoBootstrappedSessionIsANoOp() async throws {
-        // Nothing bootstrapped: the hook is an immediate, crash-free no-op.
         struct Boom: Error {}
         let holder = await AppSessionHolder(
             environmentFactory: { throw Boom() },
@@ -245,12 +222,9 @@ final class AppSessionHolderTests: XCTestCase {
     }
 
     func testApplicationShouldTerminateIsTerminateNowOnAnyTestPath() async {
-        // This process IS a test path (hosted XCTest run), so the delegate
-        // must return .terminateNow without touching the holder — a test
-        // run must never write the user's REAL resume directory.
-        // Regression pin: under an LT_SELFTEST-only guard this would return
-        // .terminateLater whenever the hosted app's bootstrap published a
-        // view model.
+        // Regression pin: an LT_SELFTEST-only guard returned .terminateLater
+        // whenever the hosted app's bootstrap published a view model, letting
+        // a test run write the user's real resume directory.
         let reply = await MainActor.run {
             ScriptingAppDelegate().applicationShouldTerminate(NSApplication.shared)
         }

@@ -1,11 +1,9 @@
 import XCTest
 @testable import LittleTorrent
 
-// The RowPresentation formatters are PURE logic — no engine, no window,
-// no state. Every assertion pins a real value (house discipline:
-// assertions assert values, not "ok"), including the non-trivial 0.4242
-// probe that a rounding-blind, scale-blind, or wiring-blind formatter
-// fails.
+// The RowPresentation formatters are pure logic. Every assertion pins a
+// real value, including the non-trivial 0.4242 probe that fails a
+// rounding-blind, scale-blind, or wiring-blind formatter.
 
 final class RowPresentationTests: XCTestCase {
 
@@ -25,15 +23,14 @@ final class RowPresentationTests: XCTestCase {
         // 42.44 stays 42.4 — rounds, does not ceil.
         XCTAssertEqual(RowPresentation.progressText(0.4244), "42.4%")
         XCTAssertEqual(RowPresentation.progressText(0.5), "50.0%")
-        // 99.99 renders as 100.0 — the formatter does not special-case the
-        // near-complete edge.
+        // 99.99 renders as 100.0 — no special case near completion.
         XCTAssertEqual(RowPresentation.progressText(0.9999), "100.0%")
     }
 
     func testProgressTextIsPinnedASCII() {
-        // The en_US_POSIX pin: the output is pinned ASCII (decimal point,
-        // percent sign) regardless of host locale — a comma decimal
-        // separator would break the decided format.
+        // The output is pinned ASCII (decimal point, percent sign)
+        // regardless of host locale — a comma decimal separator would
+        // break the decided format.
         let text = RowPresentation.progressText(0.4242)
         XCTAssertTrue(text.contains("."), "expected an ASCII decimal point in [\(text)]")
         XCTAssertFalse(text.contains(","), "unexpected comma decimal separator in [\(text)]")
@@ -122,13 +119,10 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowQueuedEnablement() {
-        // .queued is not active -> Start available. Stop IS available (the
-        // engine holds it; Stop is the app-level removal). And Pause IS
-        // available TOO — a queued torrent is queue-eligible and Pause
-        // takes it out of the queue manager's hands
-        // (setAutoManage(false)+pause); the old rule
-        // (pauseEnabled == isActive) disabled it, so this assertion is the
-        // regression pin.
+        // .queued is not active -> Start available. Pause is available
+        // too: a queued torrent is queue-eligible and Pause takes it out
+        // of the queue manager's hands — the old rule (pauseEnabled ==
+        // isActive) disabled it, so this is the regression pin.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         XCTAssertTrue(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
@@ -150,12 +144,10 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowPausedEnablement() {
-        // .paused is the held-in-engine state (paused && !autoManaged —
-        // LibTorrentTorrent.mapStatus). Start IS available (resume); Pause
-        // is NOT (already paused AND already out of auto-manage — a no-op
-        // sequence). Stop IS available TOO: Stop means "leave the engine"
-        // (app-level removal), meaningful on a paused torrent — the old
-        // rule disabled it when Stop meant "keep it down". Regression pin.
+        // .paused is the held-in-engine state (paused && !autoManaged).
+        // Start is available (resume); Pause is not (a no-op sequence);
+        // Stop IS — Stop means "leave the engine", a regression pin
+        // against the old rule that disabled it.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .paused)
         XCTAssertTrue(row.startEnabled)
         XCTAssertTrue(row.stopEnabled,
@@ -175,10 +167,9 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowStoppedEnablement() {
-        // .stopped: the torrent is OUT of the engine's view. Start IS
-        // available (the re-add path — .stopped is not isActive). Stop is
-        // NOT (idempotent no-op — the button honestly disables). Pause is
-        // NOT (no engine membership to pause).
+        // .stopped: the torrent is out of the engine's view. Start is
+        // available (the re-add path); Stop is not (idempotent no-op);
+        // Pause is not (no engine membership).
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .stopped)
         XCTAssertTrue(row.startEnabled,
                       "Start on a stopped row is the re-add path")
@@ -228,8 +219,8 @@ final class RowPresentationTests: XCTestCase {
     // MARK: speedText
 
     func testSpeedTextZeroAndByteRange() {
-        // ZERO is a REAL value ("0 B/s"), not the unknown placeholder —
-        // the decided format. Below 1 KB: whole bytes, no decimal.
+        // ZERO is a REAL value ("0 B/s"), not the unknown placeholder.
+        // Below 1 KB: whole bytes, no decimal.
         XCTAssertEqual(RowPresentation.speedText(0), "0 B/s")
         XCTAssertEqual(RowPresentation.speedText(1), "1 B/s")
         XCTAssertEqual(RowPresentation.speedText(999), "999 B/s")
@@ -240,18 +231,16 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testSpeedTextBinaryUnitLadder() {
-        // BINARY (1024-based) units — the torrent-client convention. The
-        // ladder probes pin each unit boundary; the true binary-vs-decimal
-        // discriminator is the last probe (1_500_000, explained there).
+        // BINARY (1024-based) units — the torrent-client convention; the
+        // last probe is the binary-vs-decimal discriminator.
         XCTAssertEqual(RowPresentation.speedText(1024), "1.0 KB/s")
         XCTAssertEqual(RowPresentation.speedText(1536), "1.5 KB/s")
         XCTAssertEqual(RowPresentation.speedText(1024 * 1024), "1.0 MB/s")
         XCTAssertEqual(RowPresentation.speedText(1536 * 1024), "1.5 MB/s")
         XCTAssertEqual(RowPresentation.speedText(1024 * 1024 * 1024), "1.0 GB/s")
         XCTAssertEqual(RowPresentation.speedText(1024 * 1024 * 1024 * 1024), "1.0 TB/s")
-        // The binary-vs-decimal discriminator: 1500000 B/s is 1464.84 KB/s
-        // -> 1.43 MB/s -> "1.4 MB/s" binary; a decimal formatter yields
-        // "1.5 MB/s". Fails a unit-base mutation HERE.
+        // 1500000 B/s is "1.4 MB/s" binary vs "1.5 MB/s" decimal — a
+        // unit-base mutation fails HERE.
         XCTAssertEqual(RowPresentation.speedText(1_500_000), "1.4 MB/s")
     }
 
@@ -264,33 +253,28 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testSpeedTextClampsNegatives() {
-        // Rates are engine facts (never negative in practice); the
-        // formatter is TOTAL — negative input clamps to the zero state.
+        // The formatter is TOTAL — negative input clamps to zero.
         XCTAssertEqual(RowPresentation.speedText(-1), "0 B/s")
         XCTAssertEqual(RowPresentation.speedText(-1_500_000), "0 B/s")
     }
 
     func testSpeedTextIntMaxStaysInTB() {
-        // Totality at the top of the range: Double(Int.max) / 1024^4 is
-        // exactly 2^23 = 8388608.0, and the unit ladder STOPS at TB/s —
-        // no overflow, no array overrun. Dropping the `unitIndex <
-        // units.count - 1` guard indexes past the units array's end
-        // (crash), so this test fails the mutation rather than hanging.
+        // The unit ladder STOPS at TB/s — no overflow, no array overrun.
+        // Dropping the `unitIndex < units.count - 1` guard indexes past
+        // the units array's end (crash).
         XCTAssertEqual(RowPresentation.speedText(Int.max), "8388608.0 TB/s")
     }
 
     func testSpeedTextIsPinnedASCII() {
-        // ASCII decimal point, no locale comma — same discipline as
-        // progressText.
+        // ASCII decimal point, no locale comma — same rule as progressText.
         let text = RowPresentation.speedText(1536)
         XCTAssertTrue(text.contains("."), "expected an ASCII decimal point in [\(text)]")
         XCTAssertFalse(text.contains(","), "unexpected comma decimal separator in [\(text)]")
         XCTAssertTrue(text.hasSuffix("KB/s"))
-        // Positive control that de_DE really renders "1,5" here — speedText
-        // must NOT match it. LIMITATION: full locale-independence can't be
-        // proven in-process (Locale.current is fixed at process start), so
-        // the en_US_POSIX pin itself is STRUCTURAL (the explicit `locale:`
-        // argument); this ASCII check is its positive control.
+        // Positive control: de_DE really renders "1,5" here. LIMITATION:
+        // full locale-independence can't be proven in-process (Locale.current
+        // is fixed at process start), so the en_US_POSIX pin is structural
+        // (the explicit `locale:` argument); this check is its positive control.
         let deText = String(format: "%.1f",
                             locale: Locale(identifier: "de_DE"),
                             arguments: [1.5])
@@ -321,9 +305,8 @@ final class RowPresentationTests: XCTestCase {
 
     func testPeerTextInconsistentDataRendersHonestly() {
         // seedCount > peerCount can't come from the engine, but the
-        // formatter renders the inconsistency AS REPORTED rather than
-        // clamping — clamping would fabricate a fact the engine didn't
-        // report.
+        // formatter renders the inconsistency as reported — clamping would
+        // fabricate a fact the engine didn't report.
         XCTAssertEqual(RowPresentation.peerText(seedCount: 5, peerCount: 3),
                        "Peers 3 (5 seeds)")
     }
@@ -332,7 +315,7 @@ final class RowPresentationTests: XCTestCase {
 
     func testUnknownStateTextPinnedVerbatim() {
         // Em dash U+2014 — two ASCII hyphens would be a different string
-        // (same discipline as fetchingMetadataName's ellipsis pin).
+        // (same rule as fetchingMetadataName's ellipsis pin).
         XCTAssertEqual(RowPresentation.unknownStateText, "—")
         XCTAssertEqual(RowPresentation.unknownStateText.count, 1)
     }
@@ -360,8 +343,8 @@ final class RowPresentationTests: XCTestCase {
 
     func testRowFreshDefaultsAreHonestZeros() {
         // The row model doesn't distinguish "engine says 0" from "not
-        // polled yet" — documented decision; a fresh row renders honest
-        // zeros, not the unknown placeholder.
+        // polled yet" — a fresh row renders honest zeros, not the unknown
+        // placeholder.
         let fresh = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertEqual(fresh.downSpeedText, "↓ 0 B/s")
         XCTAssertEqual(fresh.upSpeedText, "↑ 0 B/s")

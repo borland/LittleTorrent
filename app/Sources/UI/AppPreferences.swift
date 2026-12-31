@@ -1,65 +1,37 @@
-// LittleTorrent — app layer: preferences model + persistence.
-//
-// Boundary discipline: this lives in app/Sources/UI/ and must never name
-// a bridge type — only EngineLibtorrent/ touches the bridge. Pure value
-// types plus a persistence facade: no engine, no views. The only
-// Engine/ dependency is the frozen value type `TorrentState` (the
-// status-filter bucket mapping), which the app layer may depend on.
+// LittleTorrent — app layer: preferences model + persistence. UI code
+// here must never name a bridge type.
 //
 // Design:
-//  - `SaveLocation`, `TorrentStatusFilter`, `RowSort`, and `AppPreferences`
-//    are Codable value types. `AppPreferences` carries every default
-//    inline, so `AppPreferences()` is the "missing keys" value the store
-//    falls back to, field by field. The default save location is the
-//    no-panel fallback: Downloads via
-//    `AppEnvironment.resolveDownloadsDirectory()` with a nil-safe
-//    home-dir fallback.
-//  - `PreferencesStore` persists PER KEY — one UserDefaults key per
-//    field, not one blob. A missing or corrupt key degrades exactly that
-//    one field to its default, and the round-trip tests can name the
-//    field that broke.
-//  - `flush()` is an EXPOSED CALLABLE CONTRACT that the shipped quit path
-//    deliberately does NOT call. The quit path persists via
-//    `AppSessionHolder.persistForTermination` (sleep-controller detach +
-//    `persistTorrentStates()` + `TorrentEngine.saveSessionState()`, from
-//    ScriptingRegistration.swift's applicationShouldTerminate) and never
-//    touches preferences. WHY not flush():
-//    `UserDefaults.synchronize()` is NOT a durability mechanism
-//    (cfprefsd's disk writes are phase-dependent; synchronize() does not
-//    accelerate them), while every prefs `set()` already completes
-//    in-process at mutation time. Full record: `PreferencesStore.flush()`'s
-//    doc comment below.
-//  - `TorrentStatusFilter.matches(_:)` is the bucket mapping, defined here
-//    so the visibleRows pipeline consumes one mapping, never two:
-//    `.active` rides on `TorrentState.isActive` (so `.allocating` and
-//    `.moving`, which have no bucket of their own, fall into `.active`),
-//    `.checking` covers `.checking` + `.checkingResumeData`, a NIL state —
-//    no status observed yet — matches ONLY `.all`, and `.stopped` matches
-//    ONLY `TorrentState.stopped` — stopped is deliberately NOT in
-//    `isActive`, so it never rides `.active`.
+//  - `AppPreferences()` carries every default inline — it is the
+//    "missing keys" value the store falls back to, field by field.
+//  - `PreferencesStore` persists PER KEY (one UserDefaults key per
+//    field, not one blob): a missing or corrupt key degrades exactly
+//    that one field, and round-trip tests can name the field that broke.
+//  - `flush()` is an exposed callable contract the shipped quit path
+//    deliberately does NOT call: `UserDefaults.synchronize()` is not a
+//    durability mechanism (cfprefsd's disk writes are phase-dependent),
+//    while every `set()` already completes in-process at mutation time.
+//    Full record in `PreferencesStore.flush()`'s doc.
+//  - `TorrentStatusFilter.matches(_:)` is the ONE bucket mapping the
+//    visibleRows pipeline consumes (`.active` rides `TorrentState.isActive`;
+//    a nil state matches only `.all`).
 
 import Combine
 import Foundation
 
 // MARK: - Save location
 
-/// Where newly added torrents' files go.
 enum SaveLocation: Codable, Equatable {
-    /// A fixed folder chosen by the user. The app is non-sandboxed, so
-    /// the chosen URL is directly usable — no security-scoped bookmarks.
+    /// The app is non-sandboxed, so the chosen URL is directly usable —
+    /// no security-scoped bookmarks.
     case folder(URL)
-    /// The GUI add path presents a folder chooser before each add.
     /// The AE/panel-less add path falls back to Downloads — a rule, not
     /// a gap: a synchronous AE handler must never present a modal panel.
     case askEachTime
 
-    /// The URL this save location resolves to on the NO-PANEL add path:
-    ///  - `.folder(url)` → that URL.
-    ///  - `.askEachTime` → the no-panel fallback: Downloads via
-    ///    `AppEnvironment.resolveDownloadsDirectory()`, else the home
-    ///    directory (a synchronous AE handler must never present a modal
-    ///    panel). The GUI's ask flow does NOT come through here — it goes
-    ///    through the panel + explicit per-add override (`guiSaveFolder`).
+    /// The NO-PANEL add path's resolution. The GUI's ask flow does NOT
+    /// come through here — it goes through the panel + explicit per-add
+    /// override (`guiSaveFolder`).
     func resolvedDefaultSavePath() -> URL {
         switch self {
         case .folder(let url):
@@ -74,13 +46,11 @@ enum SaveLocation: Codable, Equatable {
 // MARK: - Status filter
 
 /// Status filter buckets over `TorrentState`. `.stopped` is its own
-/// bucket — a stopped torrent is a distinct user-facing fact, not
-/// something to hide inside another bucket.
+/// bucket — a distinct user-facing fact, not something to hide inside
+/// another bucket.
 ///
-/// The raw values are the persisted form (UserDefaults), so they are
-/// stable strings — renaming one orphans the stored value (the field
-/// falls back to its default on the next load). `.stopped` is an ADDITIVE
-/// case: stored values from before it existed decode exactly as before.
+/// The raw values are the persisted form: renaming one orphans the
+/// stored value (the field falls back to its default on the next load).
 enum TorrentStatusFilter: String, Codable {
     case all = "all"
     case active = "active"
@@ -92,15 +62,8 @@ enum TorrentStatusFilter: String, Codable {
     case checking = "checking"
     case fetchingMetadata = "fetchingMetadata"
 
-    /// Whether a torrent in `state` belongs in this bucket.
-    ///
-    /// Mapping (see the file header): `.active` rides on
-    /// `TorrentState.isActive` (which does NOT include `.stopped`, so the
-    /// `.stopped` bucket is the only place stopped torrents surface
-    /// besides `.all`); `.checking` covers `.checking` AND
-    /// `.checkingResumeData`; a nil state matches ONLY `.all` — treating
-    /// nil as paused/queued/active/stopped would encode a guess (there is
-    /// no "unknown" case).
+    /// A nil state matches only `.all` — treating it as any other bucket
+    /// would encode a guess.
     func matches(_ state: TorrentState?) -> Bool {
         guard let state else {
             return self == .all
@@ -130,30 +93,19 @@ enum TorrentStatusFilter: String, Codable {
 
 // MARK: - Row sort
 
-/// Row ordering for the list.
+/// Row ordering for the list. Filtering/sorting are display-only: AE
+/// `list`/`count` keep reading the raw `rows`.
 ///
-/// `.none` preserves add order — the default. Filtering/sorting are
-/// display-only: AE `list`/`count` keep reading the raw `rows`,
-/// regardless of this setting.
-///
-/// The `.none` mode WORKS — `RowSorting.sorted(.none)` returns the rows
-/// unchanged, i.e. in insertion/add order — but its picker label is
-/// "Added Order" (via `menuLabel` below), which says what the resulting
-/// order IS ("Add order" read like a no-op). The enum case and its
-/// persisted rawValue are deliberately UNCHANGED (`.none` / `"none"`):
-/// the case name describes the sort KEY (no explicit key → insertion
-/// order), and keeping the rawValue means preferences saved before the
-/// rename round-trip with NO migration and no degrade-to-default churn
-/// (`PreferencesStore.load()` decodes "none" exactly as before).
+/// `.none`'s picker label is "Added Order" ("Add order" read like a
+/// no-op), but the case name and persisted rawValue are deliberately
+/// unchanged so preferences saved before the rename round-trip with no
+/// migration.
 enum RowSort: String, Codable {
     case none = "none"
     case name = "name"
     case progress = "progress"
     case state = "state"
 
-    /// The user-facing picker label for each mode (TorrentListView's Sort
-    /// picker renders these). `.none`'s label is "Added Order" — the
-    /// explanatory rename; the other three already said what they do.
     var menuLabel: String {
         switch self {
         case .none: return "Added Order"
@@ -166,29 +118,18 @@ enum RowSort: String, Codable {
 
 // MARK: - Sleep prevention
 
-/// When the computer should be kept awake while the app's torrents work.
-/// The setting's MECHANICS (the process-wide
-/// watcher, the NSProcessInfo activity assertion, the lifecycle) live in
+/// When the computer should be kept awake. The mechanics live in
 /// SleepPrevention.swift; this enum is the persisted choice and its
-/// per-torrent-state predicate.
-///
-/// The raw values are the persisted form (UserDefaults), so they are
-/// stable strings — renaming one orphans the stored value (the field falls
-/// back to its default on the next load), the same rule as
-/// `TorrentStatusFilter`.
+/// per-state predicate. Raw values are the persisted form — renaming one
+/// orphans the stored value.
 enum SleepPreventionMode: String, Codable, CaseIterable {
-    /// Never hold a sleep-prevention assertion. The DEFAULT — a power-
-    /// management behavior change is opt-in (an upgrade must never silently
-    /// alter when the user's computer sleeps).
+    /// The DEFAULT — a power-management behavior change is opt-in (an
+    /// upgrade must never silently alter when the computer sleeps).
     case never = "never"
-    /// Prevent sleep while at least one torrent matches the "downloading"
-    /// mapping below.
     case downloading = "downloading"
-    /// Prevent sleep while at least one torrent is downloading OR seeding.
     case downloadingOrSeeding = "downloadingOrSeeding"
 
-    /// The user-facing picker label for each mode — the settings combo
-    /// renders these strings verbatim (user-facing copy; do not reword).
+    /// User-facing copy rendered verbatim; do not reword.
     var menuLabel: String {
         switch self {
         case .never:
@@ -201,33 +142,14 @@ enum SleepPreventionMode: String, Codable, CaseIterable {
         }
     }
 
-    /// Whether a torrent in `state` keeps the computer awake under this mode.
-    ///
-    /// 🔴 STATE-MAPPING DECISION: "downloading"
-    /// means the app is ACTIVELY WORKING toward completed downloads —
-    /// `.downloading` PLUS the transitional states `.checking`,
-    /// `.checkingResumeData`, `.fetchingMetadata`, `.allocating`, and
-    /// `.moving` — i.e. `TorrentState.isActive` MINUS `.seeding`. Why not
-    /// the literal single case: system sleep pauses the disk I/O and
-    /// network work those states are doing (a re-check or a file move can
-    /// run for minutes), and the user's intent — keep the computer awake
-    /// while downloading — targets the app's active work, not one enum
-    /// case; a machine that slept mid-re-check is exactly the interruption
-    /// the setting exists to prevent. `.seeding` is excluded HERE because
-    /// the mode list explicitly separates downloading from
-    /// seeding (the third option covers it).
-    ///
-    /// `.paused`, `.queued`, and `.stopped` (not in `isActive`) do no work
-    /// — sleep interrupts
-    /// nothing — and a NIL state (no refresh pass has observed one yet) is
-    /// no fact: unknown is not a guess, the same rule
-    /// as the status filter and the footer's active count.
-    ///
-    /// `.downloadingOrSeeding` is EXACTLY `TorrentState.isActive` — the
-    /// established "touches the network or disk" predicate
-    /// (Engine/TorrentStatus.swift), the same one the footer's active count
-    /// and the toolbar's Active filter ride on, so the setting's two modes
-    /// cannot drift from the app's other state semantics.
+    /// STATE-MAPPING DECISION: "downloading" means actively working
+    /// toward completed downloads — `TorrentState.isActive` minus
+    /// `.seeding` — because system sleep pauses the disk I/O and network
+    /// work the transitional states do, and a machine that slept
+    /// mid-re-check is the interruption this setting exists to prevent.
+    /// `.seeding` is excluded here because the mode list separates the
+    /// two (the third option covers it). `.paused`/`.queued`/`.stopped`
+    /// do no work, and a nil state is no fact — unknown is not a guess.
     func preventsSleep(for state: TorrentState?) -> Bool {
         guard let state else {
             return false
@@ -245,43 +167,27 @@ enum SleepPreventionMode: String, Codable, CaseIterable {
 
 // MARK: - Queue-limit validation policy
 
-/// App-layer validation policy for the persisted/edited queue limits.
-///
-/// The ENGINE accepts any non-negative integer or a negative "unlimited"
-/// sentinel (settings_pack.hpp @ 87b77c0:1403) with no documented upper
-/// bound — the band below is the APP's own honest choice, not libtorrent's:
-///  - the persisted sentinel for "unlimited" is **-1**, mirroring the
-///    engine's own sentinel so a hand-edited plist value means the same
-///    thing at both layers;
-///  - 0 is NOT offerable (the UI's minimum is 1 — a 0 limit would mean
-///    "pause every auto-managed torrent of this kind", a foot-gun no
-///    control in the settings window produces);
-///  - the upper bound (1000) bounds the stepper's range and the persisted
-///    band; libtorrent itself has no such cap, so a stored value above it
-///    clamps DOWN into the band rather than degrading (the
-///    TorrentColumnWidths.sanitized precedent).
+/// App-layer validation policy for the queue limits. The engine accepts
+/// any non-negative integer or a negative "unlimited" sentinel with no
+/// documented upper bound — the band below is the app's own choice.
+/// The -1 sentinel mirrors the engine's so a hand-edited plist value
+/// means the same at both layers; 0 is not offerable (a 0 limit would
+/// mean "pause every auto-managed torrent of this kind").
 ///
 /// Sanitize rules (load path): -1 → unlimited (nil); 1...maximum → the
-/// value; anything above maximum → clamped to maximum; 0 or below -1 →
-/// CORRUPT → the field's default (per-field degrade, the house rule).
+/// value; above maximum → clamped; 0 or below -1 → corrupt → the field's
+/// default (per-field degrade).
 enum QueueLimitPolicy {
-    /// The persisted (and engine) sentinel for "unlimited".
     static let unlimitedSentinel = -1
-    /// The smallest limit a control can produce (1 = "one at a time").
     static let minimum = 1
-    /// The largest limit a control can produce (the app's own band —
-    /// libtorrent has no documented upper bound).
     static let maximum = 1000
 
-    /// The persisted form of a limit: `nil` (unlimited) → the sentinel;
-    /// any value → itself (write paths clamp via the UI's stepper range).
     static func persisted(_ limit: Int?) -> Int {
         limit ?? unlimitedSentinel
     }
 
-    /// The model form of a stored value (see the type's doc for the rules).
     /// `fallback` is the field's DEFAULT — a corrupt value degrades to it,
-    /// never to another field's value (the per-field rule).
+    /// never to another field's value.
     static func sanitized(_ stored: Int, fallback: Int?) -> Int? {
         if stored == unlimitedSentinel { return nil }
         if stored < unlimitedSentinel || stored == 0 { return fallback }
@@ -291,73 +197,32 @@ enum QueueLimitPolicy {
 
 // MARK: - Preferences
 
-/// The user's persisted preferences.
-///
-/// Every field carries its default inline, so `AppPreferences()` is the
-/// all-defaults value. The `Codable` conformance is synthesized for the
-/// value type's sake; `PreferencesStore` persists per key, never as one
-/// blob (see the file header).
 struct AppPreferences: Codable, Equatable {
-    /// Where new torrents save. Default: the user's Downloads folder,
-    /// resolved nil-safe with the home-dir fallback.
     var saveLocation: SaveLocation = AppPreferences.defaultSaveLocation
 
-    /// When to hold the sleep-prevention assertion. Default `.never` —
-    /// power-management behavior is opt-in.
-    /// Owned by the PREFERENCES WINDOW (via
-    /// `PreferencesModel.update(sleepPreventionMode:)`, the same
-    /// merge-on-write owned-field rule as `saveLocation` — the window owns
-    /// `saveLocation`, this field, and `queueLimits`; the toolbar owns the
-    /// three filter/sort fields and the
-    /// list view owns the column widths, all disjoint, all merge-on-write).
+    /// Default `.never` — power-management behavior is opt-in.
     var sleepPreventionMode: SleepPreventionMode = .never
 
-    /// 🔴 THE ONE PLACE the app's queue-limit defaults live — a later
-    /// correction of the defaults is a ONE-LINE change HERE: **3
-    /// simultaneous downloads**, **UNLIMITED seeding**. The unlimited
-    /// seeding default is a DELIBERATE change from libtorrent's own
-    /// `active_seeds` default of 5 (settings_pack.cpp @ 87b77c0:271); the
-    /// downloads default of 3 coincides with libtorrent's
-    /// `active_downloads` default (settings_pack.cpp @ 87b77c0:270) but is
-    /// now EXPLICIT (the app used to inherit it silently). Persisted as
-    /// TWO keys (one per limit —
-    /// per-field degrade; -1 = unlimited sentinel, see QueueLimitPolicy);
-    /// `PreferencesStore.load()` sanitizes each into the policy band.
-    /// Owned by the PREFERENCES WINDOW (via
-    /// `PreferencesModel.update(queueLimits:)` — the window already owns
-    /// `saveLocation` + `sleepPreventionMode`; the queue limits join the
-    /// same holder deliberately, same merge-on-write rule).
+    /// THE ONE PLACE the app's queue-limit defaults live: 3 downloads,
+    /// unlimited seeds — a deliberate change from libtorrent's own
+    /// `active_seeds` default of 5. Persisted as two keys (per-field
+    /// degrade; -1 = unlimited, see QueueLimitPolicy).
     var queueLimits: QueueLimits = QueueLimits(maxActiveDownloads: 3, maxActiveSeeds: nil)
 
-    /// Case-insensitive substring filter on the display name. Default:
-    /// empty (matches all).
+    /// Empty matches all.
     var nameFilter: String = ""
 
-    /// Status bucket filter. Default: `.all`.
     var statusFilter: TorrentStatusFilter = .all
 
-    /// Row ordering. Default: `.none` (add order; picker label
-    /// "Added Order" — see the RowSort rename note above).
     var rowSort: RowSort = .none
 
-    /// The torrent list's resizable column widths. Owned by the LIST
-    /// VIEW's drag dividers (the toolbar
-    /// owns the three filter/sort fields, the preferences window owns
-    /// `saveLocation`, `sleepPreventionMode` and `queueLimits` — a THIRD
-    /// disjoint holder
-    /// under the same merge-on-write rule: every writer loads the store's current state,
-    /// applies only its owned field, and saves the merged result, so a
-    /// width drag never clobbers a filter and vice versa). Persisted as
-    /// TWO keys (one per width — the per-field degrade rule applies: a
-    /// missing/corrupt/non-finite key degrades exactly that width, the
-    /// other survives); `PreferencesStore.load()` sanitizes them into
-    /// the model's absolute band (TorrentColumnWidths.sanitized).
+    /// Owned by the list view's drag dividers. Persisted as two keys;
+    /// `PreferencesStore.load()` sanitizes them into the model's absolute
+    /// band (TorrentColumnWidths.sanitized).
     var columnWidths: TorrentColumnWidths = TorrentColumnWidths()
 
-    /// The default save location: Downloads via
-    /// `AppEnvironment.resolveDownloadsDirectory()`, falling back to the
-    /// home directory when Downloads is unresolvable (nil-safe and
-    /// prompt-free — the bootstrap's pattern, TorrentListView).
+    /// Downloads via `AppEnvironment.resolveDownloadsDirectory()`, falling
+    /// back to the home directory — nil-safe and prompt-free.
     static var defaultSaveLocation: SaveLocation {
         .folder(AppEnvironment.resolveDownloadsDirectory()
             ?? FileManager.default.homeDirectoryForCurrentUser)
@@ -367,12 +232,7 @@ struct AppPreferences: Codable, Equatable {
 // MARK: - Persistence
 
 /// Persists `AppPreferences` into a `UserDefaults` suite, one key per
-/// field (see the file header for why per-key).
-///
-/// `flush()` is an exposed callable contract the shipped quit path
-/// deliberately does NOT call — see its method doc for the
-/// rationale (`synchronize()` is not a durability mechanism) and what the
-/// quit path actually does instead.
+/// field.
 struct PreferencesStore {
     private let defaults: UserDefaults
 
@@ -380,9 +240,9 @@ struct PreferencesStore {
         self.defaults = defaults
     }
 
-    /// One key per field. These names are part of the persisted format:
-    /// renaming one orphans the old value (the field falls back to its
-    /// default on the next load).
+    /// These names are part of the persisted format: renaming one orphans
+    /// the old value (the field falls back to its default on the next
+    /// load).
     private enum Key {
         static let saveLocation = "saveLocation" // Data: JSON of SaveLocation
         static let sleepPreventionMode = "sleepPreventionMode" // String: rawValue
@@ -395,31 +255,21 @@ struct PreferencesStore {
         static let columnProgressWidth = "columnProgressWidth" // Double: pt
     }
 
-    /// The persisted preferences, field by field.
-    ///
-    /// A missing key — or one present but undecodable (a corrupt value) —
-    /// degrades exactly that field to its `AppPreferences` default; the
-    /// other fields load normally. `load()` never throws: preferences
-    /// are convenience state, never a startup gate.
+    /// A missing or undecodable key degrades exactly that field to its
+    /// default. Never throws: preferences are convenience state, never a
+    /// startup gate.
     func load() -> AppPreferences {
         var preferences = AppPreferences()
         if let data = defaults.data(forKey: Key.saveLocation),
            let location = try? JSONDecoder().decode(SaveLocation.self, from: data) {
             preferences.saveLocation = location
         }
-        // A missing or corrupt key degrades exactly this field to `.never`
-        // (the opt-in default) — the per-key rule.
         if let raw = defaults.string(forKey: Key.sleepPreventionMode),
            let mode = SleepPreventionMode(rawValue: raw) {
             preferences.sleepPreventionMode = mode
         }
-        // The two queue-limit keys: each degrades independently — a
-        // missing key keeps the field's default (3 downloads / unlimited
-        // seeds, the single documented place above); a present-but-corrupt
-        // value (0, below the sentinel) degrades to the default; a stored
-        // value above the band clamps down (QueueLimitPolicy.sanitized's
-        // documented rules). An OLD preferences blob without these keys
-        // decodes to exactly the documented defaults — never a degrade.
+        // An old preferences blob without these keys decodes to exactly
+        // the documented defaults — never a degrade.
         if let stored = defaults.object(forKey: Key.queueMaxActiveDownloads) as? Int {
             preferences.queueLimits.maxActiveDownloads = QueueLimitPolicy.sanitized(
                 stored, fallback: AppPreferences().queueLimits.maxActiveDownloads)
@@ -439,11 +289,8 @@ struct PreferencesStore {
            let sort = RowSort(rawValue: raw) {
             preferences.rowSort = sort
         }
-        // The two column-width keys: each degrades
-        // independently (a missing/non-numeric key keeps that width's
-        // default); the sanitized() pass then clamps the PAIR into the
-        // model's absolute band and turns any non-finite survivor into its
-        // default (TorrentColumnWidths.sanitized's documented rule).
+        // The sanitized() pass clamps the pair into the model's absolute
+        // band and degrades any non-finite survivor.
         if let width = defaults.object(forKey: Key.columnStatusWidth) as? Double {
             preferences.columnWidths.statusWidth = CGFloat(width)
         }
@@ -454,19 +301,17 @@ struct PreferencesStore {
         return preferences
     }
 
-    /// Writes every field. Each key is written independently, so one
-    /// field's encoding failure can never orphan the others (the failed
-    /// field degrades to its default on the next load).
+    /// Each key is written independently, so one field's encoding failure
+    /// can never orphan the others.
     func save(_ preferences: AppPreferences) {
-        // SaveLocation's JSON encoding cannot fail for these types;
-        // `try?` + if-let keeps the write total anyway.
+        // `try?` + if-let keeps the write total, though this encoding
+        // cannot fail for these types.
         if let data = try? JSONEncoder().encode(preferences.saveLocation) {
             defaults.set(data, forKey: Key.saveLocation)
         }
         defaults.set(preferences.sleepPreventionMode.rawValue,
                      forKey: Key.sleepPreventionMode)
-        // The two queue limits — each written independently, same per-key
-        // rule; nil (unlimited) persists as the -1 sentinel.
+        // nil (unlimited) persists as the -1 sentinel.
         defaults.set(QueueLimitPolicy.persisted(preferences.queueLimits.maxActiveDownloads),
                      forKey: Key.queueMaxActiveDownloads)
         defaults.set(QueueLimitPolicy.persisted(preferences.queueLimits.maxActiveSeeds),
@@ -474,39 +319,24 @@ struct PreferencesStore {
         defaults.set(preferences.nameFilter, forKey: Key.nameFilter)
         defaults.set(preferences.statusFilter.rawValue, forKey: Key.statusFilter)
         defaults.set(preferences.rowSort.rawValue, forKey: Key.rowSort)
-        // The two column widths — each written
-        // independently, same per-key rule as everything above.
         defaults.set(Double(preferences.columnWidths.statusWidth),
                      forKey: Key.columnStatusWidth)
         defaults.set(Double(preferences.columnWidths.progressWidth),
                      forKey: Key.columnProgressWidth)
     }
 
-    /// The explicit flush contract — EXPOSED as a callable, deliberately
-    /// NOT wired into the quit path; the only caller anywhere is the
-    /// durability test, which pins the provable half (the cross-instance
-    /// read path over a saved suite).
+    /// Exposed as a callable, deliberately NOT wired into the quit path;
+    /// the only caller is the durability test.
     ///
-    /// WHAT THE QUIT PATH ACTUALLY DOES instead: the app delegate's
-    /// `applicationShouldTerminate` (ScriptingRegistration.swift) calls
-    /// `AppSessionHolder.persistForTermination` — sleep-controller
-    /// detach + `persistTorrentStates()` (library + resume blobs) + the
-    /// engine's `saveSessionState()` — and never touches preferences.
-    ///
-    /// WHY flush() is not wired — the empirical finding:
-    /// `UserDefaults.synchronize()` asks cfprefsd to push
-    /// pending writes to disk, but the daemon's disk writes for a suite
-    /// are phase-dependent — the identical write+flush sequence landed at
-    /// 1.83 s, 6.17 s, and never within 12 s across runs, and
-    /// synchronize() does not measurably accelerate them (Apple's docs:
-    /// "unnecessary and shouldn't be used"). It is therefore NOT a
-    /// durability mechanism. Meanwhile every prefs `set()` in `save()`
-    /// completes IN-PROCESS at mutation time — later reads in the process
-    /// see the value immediately, and the daemon writes it whenever its
-    /// phase allows. A quit-path flush would add no observable durability
-    /// over the write-through-every-mutation design, so the call stays as
-    /// an explicit, callable contract only (harmless when nothing is
-    /// pending); no durability claim anywhere may rest on it.
+    /// `UserDefaults.synchronize()` asks cfprefsd to push pending writes
+    /// to disk, but the daemon's disk writes are phase-dependent — the
+    /// identical write+flush sequence landed at 1.83 s, 6.17 s, and never
+    /// within 12 s across runs, and synchronize() does not measurably
+    /// accelerate them (Apple's docs: "unnecessary and shouldn't be
+    /// used"). It is NOT a durability mechanism, and every `set()` in
+    /// `save()` already completes in-process at mutation time — a
+    /// quit-path flush would add no observable durability. No durability
+    /// claim may rest on it.
     func flush() {
         defaults.synchronize()
     }
@@ -514,16 +344,12 @@ struct PreferencesStore {
 
 // MARK: - Observable model
 
-/// The single source of truth for preferences: the settings-window
-/// controls bind to `preferences`; the list view seeds its filter/sort
-/// state from it. `update(_:)` publishes AND persists immediately —
-/// there is no debounce or background writer by design (immediate
-/// write-through).
+/// Single source of truth for preferences. `update(_:)` publishes AND
+/// persists immediately — no debounce or background writer by design.
 @MainActor
 final class PreferencesModel: ObservableObject {
-    /// The current preferences. Published so SwiftUI re-renders on
-    /// `update`; `private(set)` — every mutation goes through
-    /// `update(_:)`, so publish and persist can never diverge.
+    /// `private(set)` — every mutation goes through `update(_:)`, so
+    /// publish and persist can never diverge.
     @Published private(set) var preferences: AppPreferences
 
     private let store: PreferencesStore
@@ -533,38 +359,21 @@ final class PreferencesModel: ObservableObject {
         self.store = store
     }
 
-    /// Publishes the new value AND persists it immediately.
-    ///
-    /// 🔴 WHOLE-STRUCT WRITE: every field is written from the
-    /// passed value, so a caller holding a STALE copy clobbers the fields
-    /// it did not mean to change. In the GUI the toolbar owns
-    /// `nameFilter`/`statusFilter`/`rowSort` and the preferences window
-    /// owns `saveLocation` + `sleepPreventionMode` + `queueLimits` — the production caller
-    /// (PreferencesView) uses the owned-field mutations below, and this
-    /// whole-struct form is exercised by tests (single holder, where a
-    /// clobber is impossible) only. Documented hazard.
+    /// HAZARD: whole-struct write — a caller holding a stale copy
+    /// clobbers fields it did not mean to change. Production uses the
+    /// owned-field mutations below; this form is exercised by tests only.
     func update(_ preferences: AppPreferences) {
         self.preferences = preferences
         store.save(preferences)
     }
 
-    /// The preferences window's OWNED-FIELD mutation: changes
-    /// `saveLocation` ONLY, merge-on-write — loads the store's CURRENT
-    /// state, applies the one owned field, saves the merged result, and
-    /// refreshes this model's copy from it. A filter/sort changed via the
-    /// toolbar (the OTHER holder) is therefore preserved, and the
-    /// model's copy never carries stale fields into a write.
-    ///
-    /// Single-source-of-truth resolution: the STORE is the
-    /// single source of truth. The two in-memory copies over it — this
-    /// model's `preferences` and the view model's seeded
-    /// `persistedPreferences` — are converged views, each refreshed from
-    /// the merged state on its own writes. Each holder owns disjoint
-    /// fields (window → `saveLocation` + `sleepPreventionMode` +
-    /// `queueLimits`; toolbar →
-    /// the three filter/sort fields; list view → the column widths) and
-    /// every write merges against the store's current state; all holders
-    /// are @MainActor, so there is no true concurrency.
+    /// Owned-field mutation, merge-on-write: loads the store's CURRENT
+    /// state, applies the one owned field, saves the merged result. The
+    /// STORE is the single source of truth; in-memory copies are
+    /// converged views refreshed from the merged state. Holders own
+    /// disjoint fields (window → saveLocation + sleepPreventionMode +
+    /// queueLimits; toolbar → the filter/sort fields; list view → column
+    /// widths); all are @MainActor, so there is no true concurrency.
     func update(saveLocation: SaveLocation) {
         var merged = store.load()
         merged.saveLocation = saveLocation
@@ -572,21 +381,10 @@ final class PreferencesModel: ObservableObject {
         store.save(merged)
     }
 
-    /// The preferences window's OWNED-FIELD mutation for the sleep-
-    /// prevention setting: IDENTICAL
-    /// merge-on-write contract to `update(saveLocation:)` — the window's
-    /// owned fields are `saveLocation`, this one, and `queueLimits`, so
-    /// this changes `sleepPreventionMode`
-    /// ONLY and preserves everything else (including the window's other
-    /// owned fields, and the toolbar's/list view's fields) from
-    /// the store's current state.
-    ///
-    /// The sleep-prevention watcher (SleepPrevention.swift) observes this
-    /// model's published `preferences` via a Combine subscription — a
-    /// picker change wakes the watcher IMMEDIATELY (the idle-CPU gate
-    /// cancels its poll timer under .never, so the wake is the
-    /// mechanism, not the ~5 s poll; the poll is the backstop), with no
-    /// window required.
+    /// Same merge-on-write contract as `update(saveLocation:)`. The
+    /// sleep-prevention watcher observes the published `preferences`, so
+    /// a picker change wakes it immediately — the wake is the mechanism,
+    /// the ~5 s poll is the backstop.
     func update(sleepPreventionMode: SleepPreventionMode) {
         var merged = store.load()
         merged.sleepPreventionMode = sleepPreventionMode
@@ -594,19 +392,10 @@ final class PreferencesModel: ObservableObject {
         store.save(merged)
     }
 
-    /// The preferences window's OWNED-FIELD mutation for the queue limits:
-    /// IDENTICAL
-    /// merge-on-write contract to `update(saveLocation:)` — the window
-    /// owns `saveLocation` + `sleepPreventionMode` + `queueLimits`
-    /// (deliberately the SAME holder, not a fourth one: one window, one
-    /// set of owned fields), so this changes `queueLimits` ONLY and
-    /// preserves everything else from the store's current state.
-    ///
-    /// The LIVE-APPLY side is the caller's (PreferencesView's queue section
-    /// forwards the new value to AppSessionHolder.applyQueueLimits — the
-    /// engine applies it to the running session immediately); the
-    /// construction side is the bootstrap, which passes the LOADED value
-    /// into SessionSettings at session start (AppSessionHolder.bootstrap).
+    /// Same merge-on-write contract as `update(saveLocation:)`. Live-apply
+    /// is the caller's job (PreferencesView forwards to
+    /// AppSessionHolder.applyQueueLimits); the construction side passes
+    /// the loaded value into SessionSettings at session start.
     func update(queueLimits: QueueLimits) {
         var merged = store.load()
         merged.queueLimits = queueLimits
@@ -615,8 +404,7 @@ final class PreferencesModel: ObservableObject {
     }
 
     /// Passes through to `PreferencesStore.flush()` — the same
-    /// exposed-not-wired contract (see there for the
-    /// rationale and what the quit path does instead).
+    /// exposed-not-wired contract.
     func flush() {
         store.flush()
     }
@@ -624,58 +412,30 @@ final class PreferencesModel: ObservableObject {
 
 // MARK: - Process-wide single instance
 
-/// The ONE `PreferencesModel`/`PreferencesStore` the whole GUI shares —
-/// the Settings scene (⌘,), the bootstrap's composition wiring, and the
-/// GUI add rule's save-location read (`guiSaveFolder`) all use THIS
-/// instance (the `ScriptingAEForwarder.shared` static-holder precedent:
-/// a static holder created on first use, retained for the process
-/// lifetime).
+/// The ONE `PreferencesModel`/`PreferencesStore` the whole GUI shares.
 ///
-/// 🔴 Test-path guard: the hosted XCTest run launches the REAL app,
-/// so the GUI bootstrap runs inside the test process — the holder
-/// must NEVER be built against `.standard` there, or a test run could
-/// read/write the real preferences domain `com.littorrent.LittleTorrent`.
-/// On ANY test path the holder is built over an EPHEMERAL suite instead
-/// (the three-signal detection in `isTestPath` below; the guard test
-/// asserts the holder reads the ephemeral suite — a marker written via a
-/// fresh instance over the suite name is visible through the holder's
-/// store, which a `.standard`-backed holder could not see).
-///
-/// `shared` is nil ONLY if the test path's ephemeral suite could not be
-/// created (the daemon rejected the name — effectively unreachable). The
-/// GUI path always has the instance over `.standard`. Consumers stay
-/// total with a documented default-save-location fallback that never
-/// fires in production.
+/// Test-path guard: the hosted XCTest run launches the real app, so the
+/// holder must NEVER be built against `.standard` there, or a test run
+/// could read/write the real preferences domain. On any test path it is
+/// built over an ephemeral suite instead. `shared` is nil only if that
+/// suite could not be created (effectively unreachable); consumers stay
+/// total with a documented fallback that never fires in production.
 @MainActor
 enum PreferencesHolder {
-    /// The single instance: the shared model (what the preferences window
-    /// and the save-path provider bind to) plus its store (what the view
-    /// model writes filter/sort changes through).
     static let shared: (model: PreferencesModel, store: PreferencesStore)? = makeShared()
 
-    /// The ephemeral suite the test path's holder uses — NEVER
-    /// `.standard` (the test-path guard). Nothing writes to it during
-    /// tests: the bootstrap
-    /// only loads, and the AppSessionHolder tests drive the bootstrapped
-    /// view model READ-ONLY against the ephemeral suite (adds, identity
-    /// checks — never a filter/sort setter that would write through).
+    /// Nothing writes to it during tests: the bootstrap only loads, and
+    /// the AppSessionHolder tests drive the view model read-only.
     static let testSuiteName = "com.littorrent.LittleTorrent.PreferencesHolder.XCTest"
 
-    /// True on any test path (see the type's doc). THREE independent
-    /// signals — ANY firing means tests are (or will be) in this process;
-    /// a production GUI launch has none of them:
-    ///  - `LT_SELFTEST` set — the headless harness (its dispatch exits
-    ///    during init, so this is defense in depth).
-    ///  - `XCTestBundleInjectPath` env var — xcodebuild's test-bundle
-    ///    injection marker, present from process start: the EARLIEST
-    ///    possible signal, so the GUI bootstrap (which runs after launch)
-    ///    cannot miss it regardless of injection ordering.
-    ///  - `XCTestCase` class registered — the XCTest runtime is loaded in
-    ///    this process (the injected test bundle links it).
+    /// Three independent signals — ANY firing means tests are (or will be)
+    /// in this process; a production GUI launch has none. `XCTestBundleInjectPath`
+    /// is present from process start, so the GUI bootstrap cannot miss it
+    /// regardless of injection ordering.
     ///
-    /// 🔴 Gotcha: the `NSClassFromString("XCTestBundleInject")` idiom is
-    /// DEAD in this hosted setup — the class is nil in the hosted run
-    /// while the signals above fire. Do not resurrect it.
+    /// Gotcha: `NSClassFromString("XCTestBundleInject")` is dead in the
+    /// hosted setup (nil while the signals above fire) — do not
+    /// resurrect it.
     static var isTestPath: Bool {
         if ProcessInfo.processInfo.environment["LT_SELFTEST"] != nil {
             return true

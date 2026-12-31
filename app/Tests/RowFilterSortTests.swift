@@ -1,18 +1,10 @@
 import XCTest
 @testable import LittleTorrent
 
-// The filter/sort pipeline is PURE logic — RowFilter/RowSorting are
-// engine-less, state-less functions; the view-model-level checks drive the
-// in-memory FakeEngine (no libtorrent, no bridge, no window).
-//
-// Test isolation: the ONE UserDefaults-touching test (the write-through
-// check) uses an ephemeral `UserDefaults(suiteName:)` suite — never
-// `.standard` (the hosted run launches the real app; `.standard` writes
-// would pollute the real preferences domain).
-//
-// Invariant: filtering/sorting derive `visibleRows` ONLY — `rows` itself
-// is never mutated, so AE list/count (which read `rows`) keep listing the
-// session's torrents unfiltered.
+// Filtering/sorting derive visibleRows only; rows is never mutated, so AE
+// list/count keep listing the session's torrents unfiltered.
+// The UserDefaults-touching test uses an ephemeral suite — the hosted run
+// launches the real app, and .standard writes would pollute its domain.
 
 final class RowFilterSortTests: XCTestCase {
 
@@ -25,7 +17,7 @@ final class RowFilterSortTests: XCTestCase {
         TorrentRow(id: id, name: name, progress: progress, state: state)
     }
 
-    // MARK: name filter (pure)
+    // MARK: name filter
 
     func testEmptyQueryMatchesAllRows() {
         XCTAssertTrue(RowFilter.matchesName(makeRow(name: "test1"), query: ""))
@@ -46,19 +38,17 @@ final class RowFilterSortTests: XCTestCase {
     }
 
     func testNameFilterMatchesFallbackDisplayName() {
-        // The filter matches the DISPLAYED name — the metadata fallback
-        // included.
         let row = makeRow(name: "")
         XCTAssertTrue(RowFilter.matchesName(row, query: "fetching"))
         XCTAssertTrue(RowFilter.matchesName(row, query: "METADATA"))
         XCTAssertFalse(RowFilter.matchesName(row, query: "test"))
     }
 
-    // MARK: status filter (pure — consumes the shared mapping, never duplicates it)
+    // MARK: status filter
 
     func testStatusFilterNilStateMatchesOnlyAll() {
-        // A nil state (no refresh has observed one yet) matches ONLY .all
-        // — treating nil as paused/queued/active would encode a guess.
+        // A nil state (no refresh has observed one yet) matches only .all;
+        // bucketing it would encode a guess.
         let nilRow = makeRow(name: "x", state: nil)
         XCTAssertTrue(RowFilter.matchesStatus(nilRow, filter: .all))
         for filter in [TorrentStatusFilter.active, .downloading, .seeding, .paused,
@@ -67,9 +57,8 @@ final class RowFilterSortTests: XCTestCase {
                            "\(filter) must not match a nil state")
         }
 
-        // TorrentStatusFilter.matches(_:) consumed, not duplicated:
-        // .checking covers .checkingResumeData; .active rides
-        // isActive; .stopped matches ONLY .stopped.
+        // Mapping consumed, not duplicated: .checking covers
+        // .checkingResumeData; .active rides isActive; .stopped is exact.
         XCTAssertTrue(RowFilter.matchesStatus(
             makeRow(name: "x", state: .checkingResumeData), filter: .checking))
         XCTAssertTrue(RowFilter.matchesStatus(
@@ -84,7 +73,7 @@ final class RowFilterSortTests: XCTestCase {
             makeRow(name: "x", state: .paused), filter: .stopped))
     }
 
-    // MARK: sort (pure)
+    // MARK: sort
 
     func testSortNonePreservesAddOrder() {
         let rows = [
@@ -124,16 +113,13 @@ final class RowFilterSortTests: XCTestCase {
             makeRow(id: "p", name: "p", state: .paused),
             makeRow(id: "st", name: "st", state: .stopped),
         ]
-        // Labels ascending, no special-casing of any state; a NIL state
-        // (no fact observed yet) sorts FIRST — the documented rule in
-        // RowSorting.sorted.
+        // Labels ascending; a nil state (no fact observed yet) sorts first.
         XCTAssertEqual(RowSorting.sorted(rows, by: .state).map { $0.id },
                        ["n", "d", "p", "s", "st"])
     }
 
     func testSortIsStableOnTies() {
-        // Equal keys keep add order — Swift's sorted(by:) is stable; the
-        // tie-breaking is therefore deterministic (pinned here).
+        // Equal keys keep add order (Swift's sorted(by:) is stable).
         let byName = [
             makeRow(id: "z", name: "same"),
             makeRow(id: "a", name: "SAME"),
@@ -149,7 +135,7 @@ final class RowFilterSortTests: XCTestCase {
                        "equal progress must keep add order")
     }
 
-    // MARK: visibleRows composition (view model)
+    // MARK: visibleRows
 
     @MainActor
     func testVisibleRowsAppliesFilterThenSort() async throws {
@@ -186,8 +172,6 @@ final class RowFilterSortTests: XCTestCase {
         vm.setRowSort(.state)
         XCTAssertEqual(vm.visibleRows.map { $0.name }, ["beta", "gamma", "Alpha"])
 
-        // COMPOSITION: .active keeps the isActive rows, drops the paused
-        // one; .progress then orders most-progressed first.
         vm.setNameFilter("")
         vm.setStatusFilter(.active)
         vm.setRowSort(.progress)
@@ -196,9 +180,7 @@ final class RowFilterSortTests: XCTestCase {
 
     @MainActor
     func testFilteringNeverMutatesRows() async throws {
-        // The invariant: filtering/sorting derive visibleRows ONLY. AE
-        // list/count read `rows` and must keep listing the session's
-        // torrents UNFILTERED, in add order.
+        // AE list/count read rows; filtering must not touch them.
         let engine = FakeEngine()
         let vm = TorrentListViewModel(engine: engine, savePath: savePath)
         let id1 = try await vm.addMagnet(link: "magnet:?xt=urn:btih:1&dn=one")
@@ -212,7 +194,6 @@ final class RowFilterSortTests: XCTestCase {
         let rowsBefore = vm.rows
         XCTAssertEqual(rowsBefore.count, 2)
 
-        // Drive every filter/sort knob, reading visibleRows between changes.
         vm.setNameFilter("two")
         vm.setStatusFilter(.seeding)
         vm.setRowSort(.progress)
@@ -231,15 +212,14 @@ final class RowFilterSortTests: XCTestCase {
 
     @MainActor
     func testJustAddedNilStateRowVanishesFromNonAllFiltersUntilRefresh() async throws {
-        // A just-added row (state nil — no refresh has observed one)
-        // matches ONLY .all, even when the engine's stored status would
-        // match another bucket. Vanishing from every non-All filter until
-        // the first refresh is correct behavior, not a bug.
+        // A just-added row has nil state and matches only .all, even when
+        // the engine's stored status would match another bucket — correct
+        // until the first refresh observes it.
         let engine = FakeEngine()
         let vm = TorrentListViewModel(engine: engine, savePath: savePath)
         let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:1&dn=one")
 
-        vm.setStatusFilter(.queued) // FakeEngine's stored status IS .queued ...
+        vm.setStatusFilter(.queued) // FakeEngine's stored status is .queued
         XCTAssertTrue(vm.visibleRows.isEmpty,
                       "a nil-state row matches ONLY .all (the row's state is nil, not the engine's)")
         XCTAssertEqual(vm.rows.count, 1, "the row itself must survive (resolution 7)")
@@ -247,20 +227,19 @@ final class RowFilterSortTests: XCTestCase {
         vm.setStatusFilter(.all)
         XCTAssertEqual(vm.visibleRows.count, 1)
 
-        await vm.refreshStatuses() // the row now observes .queued ...
+        await vm.refreshStatuses()
         vm.setStatusFilter(.queued)
         XCTAssertEqual(vm.visibleRows.map { $0.id }, [id],
                        "after a refresh observes the state, the bucket matches")
     }
 
-    // MARK: seed + write-through (ephemeral UserDefaults — never .standard)
+    // MARK: preferences seed and write-through
 
     @MainActor
     func testFilterSortStateSeedsFromPreferencesAndWritesThrough() async throws {
         let suiteName = "com.littorrent.tests.filter-write-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)
-        // A nil suite means the daemon rejected the name — fail loudly
-        // rather than skip silently.
+        // Fail loudly if the daemon rejected the suite name.
         XCTAssertNotNil(defaults, "ephemeral suite \(suiteName) could not be created")
         defer {
             defaults?.removePersistentDomain(forName: suiteName)
@@ -273,26 +252,19 @@ final class RowFilterSortTests: XCTestCase {
         let seeded = AppPreferences(
             saveLocation: .folder(URL(fileURLWithPath: "/tmp/seeded-folder")),
             nameFilter: "seeded", statusFilter: .seeding, rowSort: .name)
-        // Seed the STORE too: the bootstrap seeds the view model FROM the
-        // store's loaded state, and the merge-on-write setters load the
-        // store's CURRENT state on every write — the store, not the view
-        // model's copy, is the source of truth. The cross-holder clobber
-        // this prevents is pinned by PreferencesCompositionTests.
+        // Seed the store too: setters merge into the store's current state
+        // on every write, so the store is the source of truth (cross-holder
+        // clobber pinned by PreferencesCompositionTests).
         store.save(seeded)
         let engine = FakeEngine()
-        // The convenience init(engine:savePath:) takes no preferences; this
-        // test needs the seeded/store form.
         let vm = TorrentListViewModel(engine: engine, savePathProvider: { self.savePath },
                                       preferences: seeded, preferencesStore: store)
 
-        // Seeded from the injected AppPreferences...
         XCTAssertEqual(vm.nameFilter, "seeded")
         XCTAssertEqual(vm.statusFilter, .seeding)
         XCTAssertEqual(vm.rowSort, .name)
 
-        // ...and the setters write through (merge-on-write): each write
-        // loads the store's current state and applies only the one owned
-        // field. saveLocation is untouched — the view model never writes it.
+        // Each setter writes only its own field; saveLocation untouched.
         vm.setNameFilter("changed")
         vm.setStatusFilter(.paused)
         vm.setRowSort(.progress)

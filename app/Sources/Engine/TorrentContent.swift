@@ -5,15 +5,12 @@
 
 // MARK: - Files
 
-/// One file within a torrent.
 struct TorrentFile: Sendable, Hashable {
     /// File index within the torrent (stable for the torrent's lifetime).
     var index: Int
-    /// File name, including any relative path within the torrent. This is the
-    /// file's CURRENT name — while the engine's ".part" partial-file naming
-    /// holds an incomplete file, the name carries the ".part" suffix that's
-    /// actually on disk; it reverts to the .torrent's canonical name at
-    /// completion.
+    /// File name, including any relative path — the file's CURRENT name:
+    /// while incomplete it carries the on-disk ".part" suffix, reverting to
+    /// the .torrent's canonical name at completion.
     var name: String
     /// File size in bytes.
     var size: Int64
@@ -43,7 +40,6 @@ struct TorrentPieceStatus: Sendable, Hashable {
     /// otherwise. Length equals `pieceCount`; empty when metadata is absent.
     var havePieces: [Bool]
 
-    /// Number of pieces currently present.
     var piecesPresent: Int { havePieces.count(where: { $0 }) }
 }
 
@@ -70,7 +66,6 @@ struct TorrentPeer: Sendable, Hashable {
 
 /// One tracker announce entry for a torrent.
 struct TorrentTracker: Sendable, Hashable {
-    /// Tracker announce URL.
     var announceURL: String
     /// Tracker tier — lower tiers are announced first.
     var tier: Int

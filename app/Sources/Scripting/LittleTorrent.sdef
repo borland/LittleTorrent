@@ -3,27 +3,22 @@
 <!--
   LittleTorrent scripting definition.
 
-  Declares the custom Apple-event suite the app registers handlers for
-  (ScriptingRegistration.swift) and the command surface the executor
-  answers (ScriptingCommands.swift). Every FourCharCode below is mirrored by
-  a Swift constant in ScriptingEventHandler.swift (ScriptingAE) — the two
-  sides MUST match exactly: a mismatched code shows up only at runtime as
-  "command not understood", never at build time.
+  Every FourCharCode below is mirrored by a Swift constant in
+  ScriptingEventHandler.swift (ScriptingAE) — the two sides MUST match
+  exactly; a mismatch shows up only at runtime as "command not
+  understood", never at build time.
 
-  Command codes: each <command code=...> attribute is the 8-character
-  concatenation 'LTor' + the command's 4-character id — e.g. list torrents
-  is code="LTorlslt". The macOS AppleScript compiler REJECTS 4-character
-  command codes outright (error -2705 "corrupted dictionary"; the
-  /usr/bin/sdef CLI does NOT catch this, the osascript compile does), while
-  the suite's own 4-character code is legal. The Swift side deliberately
-  keeps the 4CC pair (event class + id): that's what NSAppleEventManager
-  registers, and the compiler splits the 8-character code back into exactly
-  that pair on the wire.
+  Command codes: each <command code=...> is 'LTor' + the command's
+  4-character id (e.g. list torrents is code="LTorlslt"). The macOS
+  AppleScript compiler REJECTS 4-character command codes (error -2705
+  "corrupted dictionary"; /usr/bin/sdef does NOT catch this — the
+  osascript compile does), while the suite's own 4-character code is
+  legal. The Swift side keeps the 4CC pair (class + id) — that's what
+  NSAppleEventManager registers.
 
   Reply shape: the platform SDK exposes no standard Apple-event error
   attributes, so the suite carries its own self-describing envelope
-  (ScriptingAECodec) — described in the suite and per-command result
-  descriptions below. The suite is deliberately minimal; `quit` is the
+  (ScriptingAECodec). The suite is deliberately minimal; `quit` is the
   standard suite, handled by NSApplication natively — not declared here.
 -->
 <dictionary title="LittleTorrent Scripting Dictionary">

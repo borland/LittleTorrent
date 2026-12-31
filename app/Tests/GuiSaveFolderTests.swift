@@ -1,11 +1,8 @@
 import XCTest
 @testable import LittleTorrent
 
-// The GUI add rule (GuiSaveFolder.swift) with the panel as an injected
-// step, so tests never present a real NSOpenPanel — that's what the seam
-// is for. Pinned: folder mode returns the configured URL without touching
-// the panel; ask-each-time returns the panel's choice; cancellation (nil)
-// propagates so the caller skips the add silently.
+// The GUI add rule with the panel as an injected step, so tests never
+// present a real NSOpenPanel.
 
 final class GuiSaveFolderTests: XCTestCase {
 

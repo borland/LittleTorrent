@@ -2,42 +2,25 @@
 //  ScriptingStandardAEHandlerTests.swift
 //  LittleTorrentTests
 //
-//  Unit tests for the standard-suite Apple-event handlers. Like the
-//  dispatch-heal tests, the live AE transport can only be exercised
-//  against a running app (live osascript runs cover that); what IS
-//  unit-testable:
-//
-//    1. the countable-window predicate's truth table and its mapping from
-//       live NSWindow state;
-//    2. the front-to-back ordering seam (pure cgPosition injection) and
-//       the live server-list path (set-equality shape);
-//    3. the specifier parse (form/class/shape rejection) and the
-//       index-selection range contract;
-//    4. the wire entry points end-to-end against SYNTHESIZED Apple events
-//       that mirror the probe-verified wire formats (see AEWire below);
-//    5. the install path ran in THIS process at app launch (the
-//       hosted-test-process pin, cf. the heal's identical pin).
+//  Unit tests for the standard-suite Apple-event handlers. The live AE
+//  transport is only exercised against a running app (live osascript
+//  runs); unit-tested here: the countable-window predicate, the
+//  front-to-back ordering seam, the specifier parse, the wire entry
+//  points against synthesized Apple events, and the launch-time install.
 //
 //  The tests never call install(): the target is HOSTED, so the real app
-//  launched in this process and applicationDidFinishLaunching already
-//  installed the handlers (a second install would double-chain the Carbon
-//  handlers anyway — the `installed` guard short-circuits it).
+//  already installed the handlers at launch (a second install would
+//  double-chain the Carbon handlers).
 //
-//  Wire-synthesis rules (verified empirically; the shipped reads match):
-//   - 'type' and enum descriptors store the 4CC as a native-endian OSType.
-//     A typeType read yields the OSType value ('cwin' == 0x6377696E); an
-//     enum's typeChar coercion yields the 4CC's ASCII byte order ('indx'
-//     reads back as 69 6E 64 78).
-//   - Coercing a parameter to typeNull succeeds ONLY for a null parameter
-//     (explicit null -> 0; list/'obj ' parameter -> -1700; absent ->
-//     -1701).
-//   - list-to-'obj ' coercion does not exist on this host (-1700), so
-//     the 'clos' wire tests synthesize the plain-list stand-in and assert
-//     the wire-level rejection; the real 'obj ' wire is pinned by the
-//     live osascript runs.
+//  Wire-synthesis rules (verified empirically):
+//   - 'type'/'enum' descriptors store the 4CC as a native-endian OSType;
+//     a typeChar coercion yields the 4CC's ASCII byte order.
+//   - Coercing a parameter to typeNull succeeds only for a null parameter.
+//   - list-to-'obj ' coercion does not exist on this host (-1700), so the
+//     'clos' tests synthesize the plain-list stand-in; the real 'obj '
+//     wire is pinned by the live osascript runs.
 //   - Replies are raw mutable event descriptors (AECreateAppleEvent with
-//     a typeNull target) — the handler writes with AEPutParamPtr, the
-//     test reads back with AEGetParamPtr.
+//     a typeNull target).
 //
 
 import XCTest
@@ -45,15 +28,14 @@ import AppKit
 import Foundation
 @testable import LittleTorrent
 
-/// noErr as OSErr — noErr imports as OSStatus (Int32) while AE handler
-/// results are OSErr (Int16), and XCTAssertEqual's generic parameter
-/// rejects the mix.
+/// noErr imports as OSStatus (Int32) while AE handler results are OSErr
+/// (Int16), and XCTAssertEqual's generic parameter rejects the mix.
 private let okErr: OSErr = 0
 
 // MARK: - Wire-synthesis helpers
 
-/// Every descriptor here is built the way the real sender builds it —
-/// byte order included (rules in the file header).
+/// Every descriptor is built the way the real sender builds it — byte
+/// order included (rules in the file header).
 private enum AEWire {
 
     /// Holds the 4CC as the native-endian OSType — an ASCII-byte store
@@ -84,9 +66,7 @@ private enum AEWire {
     }
 
     /// The 4-item object-specifier list osascript sends for `window N`:
-    /// [enum form, type class, long index, null comparison]. Built as a
-    /// plain list — the parse seam reads it identically to a real 'obj '
-    /// copy.
+    /// [enum form, type class, long index, null comparison].
     static func windowSpecifier(form: UInt32, cls: UInt32, index: Int32)
         -> NSAppleEventDescriptor {
         let spec = NSAppleEventDescriptor.list()
@@ -106,8 +86,7 @@ private enum AEWire {
         return spec
     }
 
-    /// A raw mutable event descriptor for reply plumbing —
-    /// AECreateAppleEvent with a typeNull target.
+    /// A raw mutable event descriptor for reply plumbing.
     static func rawEvent(_ id: UInt32) -> AEDesc {
         var target = AEDesc()
         precondition(AECreateDesc(typeNull, nil, 0, &target) == noErr)
@@ -128,12 +107,9 @@ private enum AEWire {
 
     /// .closable matters: performClose DECLINES on a window without it.
     ///
-    /// `isReleasedWhenClosed = false` is the ARC discipline for a window
-    /// the test retains locally: the property DEFAULTS to true, so
-    /// close() would release the window AND the scope-end ARC release
-    /// would release it again — an over-release the memory checker
-    /// catches. With the flag false, close() only takes the window off
-    /// screen and ARC owns the single release.
+    /// `isReleasedWhenClosed = false` prevents an over-release: the
+    /// property DEFAULTS to true, so close() plus the scope-end ARC
+    /// release would release the window twice.
     static func makeWindow() -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 90),
                               styleMask: [.titled, .closable], backing: .buffered,
@@ -224,7 +200,7 @@ final class ScriptingStandardAEHandlerTests: XCTestCase {
         a.orderFront(nil); b.orderFront(nil); c.orderFront(nil)
         AEWire.pump()
 
-        // Input order: [a, b, c]. Server positions: b frontmost (0), a
+        // Input order [a, b, c]; server positions: b frontmost (0), a
         // second (1); c absent from the on-screen list.
         let ordered = ScriptingStandardAEHandler.frontToBack(
             [a, b, c], cgPosition: [b.windowNumber: 0, a.windowNumber: 1])
@@ -247,9 +223,9 @@ final class ScriptingStandardAEHandlerTests: XCTestCase {
         a.orderFront(nil); b.orderFront(nil); c.orderFront(nil)
         AEWire.pump()
 
-        // Asserting the SET is deterministic; the exact order is pinned by
-        // the pure test above (asserting live order here would couple the
-        // test to window-server timing).
+        // Asserting the SET is deterministic; asserting live order would
+        // couple the test to window-server timing (pinned by the pure
+        // test above).
         let result = ScriptingStandardAEHandler.frontToBack([a, b, c])
         XCTAssertEqual(result.count, 3, "every candidate is returned")
         XCTAssertEqual(Set(result.map { $0.windowNumber }),
@@ -341,8 +317,7 @@ final class ScriptingStandardAEHandlerTests: XCTestCase {
         let event = AEWire.event(ScriptingStandardAE.idCountElements)
         event.setParam(AEWire.typeDescriptor(ScriptingStandardAE.classWindow),
                        forKeyword: ScriptingStandardAE.keywordKocl)
-        // The real wire always carries typeNull — this event omits it
-        // entirely.
+        // The real wire always carries typeNull — this event omits it.
         guard let eventPtr = event.aeDesc else { XCTFail("no aeDesc"); return }
         var reply = AEWire.rawEvent(ScriptingStandardAE.idCountElements)
         defer { AEDisposeDesc(&reply) }
@@ -357,8 +332,8 @@ final class ScriptingStandardAEHandlerTests: XCTestCase {
     func testCloseRejectsNonObjectSpecifier() {
         let event = AEWire.event(ScriptingStandardAE.idClose)
         // The real wire carries 'obj ', and list-to-'obj ' coercion does
-        // not exist on this host — anything that isn't an 'obj ' copy
-        // must be rejected.
+        // not exist on this host — anything that isn't an 'obj ' copy must
+        // be rejected.
         event.setParam(AEWire.windowSpecifier(form: 0x696E6478 /* 'indx' */,
                                               cls: ScriptingStandardAE.classWindow,
                                               index: 1),
@@ -440,14 +415,10 @@ final class ScriptingStandardAEHandlerTests: XCTestCase {
     // MARK: - Host-process install (positive control)
 
     func testHostProcessHasStandardAEHandlerInstalledAtLaunch() {
-        // The hosted app ran applicationDidFinishLaunching -> install()
-        // before any test, and installErrs is only ever assigned inside
-        // install(). This is the only test that exercises the install
-        // path — a misspelled AE constant would fail the production
-        // install while every seam test above still passes.
-        //
-        // Ordering-safe: no test mutates installErrs, so this sees the
-        // launch-time value whenever it runs.
+        // The hosted app ran install() before any test, and installErrs is
+        // only ever assigned inside install(). A misspelled AE constant
+        // would fail the production install while every seam test still
+        // passes. Ordering-safe: no test mutates installErrs.
         XCTAssertEqual(ScriptingStandardAEHandler.installErrs, [okErr, okErr],
                        "both standard-suite handlers must be installed at app launch "
                        + "(ScriptingAppDelegate.applicationDidFinishLaunching -> install)")

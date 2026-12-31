@@ -1,44 +1,27 @@
 import XCTest
 @testable import LittleTorrent
 
-// The pure-logic pieces plus two pins:
-//
-//  - `SaveLocation.resolvedDefaultSavePath()` — the no-panel add path's
-//    resolution (folder -> its URL; ask-each-time -> the Downloads-or-home
-//    fallback).
-//  - Single-source-of-truth: the preferences window and the list toolbar
-//    both write the SAME per-key store; a change through one holder must
-//    never clobber the other's change, in either order. The mutation that
-//    clobbers (a whole-seeded-copy write path) fails
-//    testWindowAndToolbarChangesNeverClobberEachOther by name.
-//  - Test-path guard: the hosted test run launches the real app, so the
-//    GUI bootstrap runs inside the test process — the single-instance
-//    holder must NEVER be built against `.standard` during tests.
-//
-// Test isolation: every UserDefaults touch is an ephemeral
-// `UserDefaults(suiteName:)` suite — never `.standard`. Cleanup: fresh
-// UUID name, domain removed, on-disk plist removed after a short settle
-// (the daemon may recreate an EMPTY plist after cleanup — inert,
-// UUID/test-named, never the app's real domain).
+// Pins the single-source-of-truth property: the preferences window and
+// toolbar write the SAME per-key store, and neither may clobber the other's
+// change. All UserDefaults touches use ephemeral suiteName suites — the
+// hosted run launches the real app and .standard would pollute it.
 
 final class PreferencesCompositionTests: XCTestCase {
 
     private let savePath = URL(fileURLWithPath: "/tmp/lt-xctest-preferences")
 
-    // MARK: resolvedDefaultSavePath (pure)
+    // MARK: resolvedDefaultSavePath
 
     func testResolvedDefaultSavePathFolderCase() {
-        // The fixture's spaces AND unicode must survive verbatim — no
-        // normalization.
+        // Spaces and unicode in the fixture must survive verbatim.
         let url = URL(fileURLWithPath: "/Users/tester/My Downloads/☃ torrents ★")
         XCTAssertEqual(SaveLocation.folder(url).resolvedDefaultSavePath(), url,
                        ".folder must resolve to its own URL")
     }
 
     func testResolvedDefaultSavePathAskEachTimeFallsBackToDownloadsOrHome() {
-        // The panel-less add path — the GUI's ask flow goes through the
-        // panel + explicit override instead. Same expression the
-        // AppPreferences default uses.
+        // The panel-less add path; the GUI's ask flow uses the panel plus
+        // an explicit override.
         let resolved = SaveLocation.askEachTime.resolvedDefaultSavePath()
         XCTAssertEqual(
             resolved,
@@ -54,12 +37,11 @@ final class PreferencesCompositionTests: XCTestCase {
 
     @MainActor
     func testWindowAndToolbarChangesNeverClobberEachOther() {
-        // Both holders seed from the SAME store load — the store is the
-        // source of truth, the two in-memory copies are converged views.
+        // Both holders seed from the same store load; the store is the
+        // source of truth.
         let suiteName = "com.littorrent.tests.ssot-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)
-        // A nil suite means the daemon rejected the name — fail loudly
-        // rather than skip silently.
+        // Fail loudly if the daemon rejected the suite name.
         XCTAssertNotNil(defaults, "ephemeral suite \(suiteName) could not be created")
         defer {
             defaults?.removePersistentDomain(forName: suiteName)
@@ -69,7 +51,7 @@ final class PreferencesCompositionTests: XCTestCase {
             try? FileManager.default.removeItem(at: plist)
         }
         let store = PreferencesStore(defaults: defaults!)
-        let loaded = store.load() // all defaults — a fresh install
+        let loaded = store.load() // fresh install defaults
         let model = PreferencesModel(preferences: loaded, store: store)
         let vm = TorrentListViewModel(
             engine: FakeEngine(),
@@ -83,9 +65,8 @@ final class PreferencesCompositionTests: XCTestCase {
         XCTAssertEqual(store.load().saveLocation, .folder(folderA),
                        "the window's update must persist saveLocation")
 
-        // 🔴 The clobber this pin targets: a write path that saved the
-        //    view model's whole SEEDED copy would let its stale
-        //    saveLocation clobber the window's change back.
+        // The clobber targeted here: saving the view model's whole seeded
+        // copy would let its stale saveLocation revert the window's change.
         vm.setNameFilter("mine")
         vm.setStatusFilter(.seeding)
         let afterToolbar = store.load()
@@ -96,8 +77,7 @@ final class PreferencesCompositionTests: XCTestCase {
         XCTAssertEqual(afterToolbar.saveLocation, .folder(folderA),
                        "the toolbar's write-through must NOT clobber the window's saveLocation change")
 
-        // The window's update merges against the store's CURRENT state,
-        // never its own possibly-stale copy.
+        // The window's update merges against the store's current state.
         model.update(saveLocation: .askEachTime)
         let afterWindow = store.load()
         XCTAssertEqual(afterWindow.saveLocation, .askEachTime,
@@ -109,8 +89,8 @@ final class PreferencesCompositionTests: XCTestCase {
         XCTAssertEqual(afterWindow.rowSort, .none,
                        "untouched fields keep their values")
 
-        // The window's published copy tracks the store — the save-path
-        // provider reads it at add time, so it must never go stale.
+        // The window's copy must track the store; the save-path provider
+        // reads it at add time.
         XCTAssertEqual(model.preferences.saveLocation, .askEachTime)
         XCTAssertEqual(model.preferences.nameFilter, "mine")
     }
@@ -119,13 +99,12 @@ final class PreferencesCompositionTests: XCTestCase {
 
     @MainActor
     func testPreferencesHolderIsGuardedForTheTestPath() {
-        // LT_SELFTEST isn't set here, so the XCTest-bundle-injection
-        // branch is what catches this hosted run.
+        // LT_SELFTEST isn't set, so the XCTest-bundle branch must catch it.
         XCTAssertTrue(PreferencesHolder.isTestPath,
                       "the test-path guard must detect the hosted XCTest run")
-        // A marker written via a fresh instance over the holder's suite
-        // name must be visible through the holder's store — a
-        // `.standard`-backed holder could not see it.
+        // A marker written over the holder's suite name must be visible
+        // through the holder's store; a .standard-backed holder could not
+        // see it.
         let marker = "holder-guard-marker-\(UUID().uuidString)"
         let suite = UserDefaults(suiteName: PreferencesHolder.testSuiteName)
         XCTAssertNotNil(suite,
@@ -133,8 +112,6 @@ final class PreferencesCompositionTests: XCTestCase {
         suite?.set(marker, forKey: "nameFilter")
         XCTAssertEqual(PreferencesHolder.shared?.store.load().nameFilter, marker,
                        "the holder must read the ephemeral suite — a .standard-backed holder would not see this marker")
-        // Cleanup: domain + on-disk plist. The holder's static stays
-        // materialized for the process lifetime — no later test uses it.
         suite?.removePersistentDomain(forName: PreferencesHolder.testSuiteName)
         Thread.sleep(forTimeInterval: 0.15)
         let plist = FileManager.default.homeDirectoryForCurrentUser

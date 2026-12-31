@@ -1,16 +1,12 @@
 import XCTest
 @testable import LittleTorrent
 
-// The ScriptingAECodec is pure descriptor plumbing — decode synthesizes
-// real NSAppleEventDescriptors (Foundation, headless) and asserts the
-// command mapping; encode asserts the 'rslt'/'rval'/'rerr' reply
-// envelope. The AE codes pinned here are the ones the sdef declares, so
-// a typo is caught headlessly instead of as "command not understood" in
-// the live app.
+// The AE codes pinned here are the ones the sdef declares, so a typo is
+// caught headlessly instead of as "command not understood" in the live app.
 
 final class ScriptingAECodecTests: XCTestCase {
 
-    // MARK: Synthesis helper
+    // MARK: helpers
 
     private func makeEvent(eventClass: UInt32 = ScriptingAE.eventClass,
                            eventID: UInt32,
@@ -33,7 +29,7 @@ final class ScriptingAECodecTests: XCTestCase {
             targetDescriptor: nil, returnID: -1, transactionID: 0)
     }
 
-    // MARK: Decode — command mapping
+    // MARK: decode
 
     func testDecodeVoidCommands() throws {
         XCTAssertEqual(try ScriptingAECodec.decode(makeEvent(eventID: ScriptingAE.list)), .list)
@@ -106,8 +102,8 @@ final class ScriptingAECodecTests: XCTestCase {
     }
 
     func testDecodeEmptyParameterThrows() {
-        // An EMPTY keyDirectObject counts as "missing" — the codec rejects
-        // it rather than running a command with an empty id/path/link.
+        // An empty keyDirectObject counts as missing rather than running a
+        // command with an empty id/path/link.
         XCTAssertThrowsError(
             try ScriptingAECodec.decode(makeEvent(eventID: ScriptingAE.start, param: ""))
         ) { error in
@@ -119,7 +115,7 @@ final class ScriptingAECodecTests: XCTestCase {
         }
     }
 
-    // MARK: Encode — the reply envelope
+    // MARK: encode
 
     func testEncodeListEnvelope() throws {
         let records = [
@@ -143,7 +139,7 @@ final class ScriptingAECodecTests: XCTestCase {
         XCTAssertEqual(value.descriptorType, typeAEList)
         XCTAssertEqual(value.numberOfItems, 2)
 
-        // AE lists are ONE-BASED; add order preserved.
+        // AE lists are one-based.
         let first = value.atIndex(1)
         XCTAssertEqual(first?.forKeyword(ScriptingAE.idKeyword)?.stringValue, "id1")
         XCTAssertEqual(first?.forKeyword(ScriptingAE.nameKeyword)?.stringValue, "test1")
@@ -155,7 +151,7 @@ final class ScriptingAECodecTests: XCTestCase {
         let second = value.atIndex(2)
         XCTAssertEqual(second?.forKeyword(ScriptingAE.idKeyword)?.stringValue, "id2")
         XCTAssertEqual(second?.forKeyword(ScriptingAE.nameKeyword)?.stringValue, "Fetching metadata…")
-        // nil stateLabel -> the 'stat' keyword is ABSENT, not an empty string.
+        // A nil stateLabel means 'stat' is absent, not empty.
         XCTAssertNil(second?.forKeyword(ScriptingAE.stateKeyword))
         XCTAssertEqual(second?.forKeyword(ScriptingAE.startEnabledKeyword)?.booleanValue, false)
         XCTAssertEqual(second?.forKeyword(ScriptingAE.stopEnabledKeyword)?.booleanValue, false)
@@ -172,7 +168,6 @@ final class ScriptingAECodecTests: XCTestCase {
         XCTAssertEqual(envelope.forKeyword(ScriptingAE.statusKeyword)?.stringValue, "ok")
         XCTAssertEqual(envelope.forKeyword(ScriptingAE.valueKeyword)?.int32Value, 3)
 
-        // Zero is a real count, not an absence.
         let zeroReply = makeReply(eventID: ScriptingAE.count)
         ScriptingAECodec.encode(.count(0), into: zeroReply)
         let zeroEnvelope = zeroReply.paramDescriptor(forKeyword: keyDirectObject)
@@ -194,8 +189,6 @@ final class ScriptingAECodecTests: XCTestCase {
     }
 
     func testEncodeVoidSuccessHasNoValue() {
-        // The void mutations answer status-only: the 'rval' keyword's
-        // ABSENCE is the void result.
         let reply = makeReply(eventID: ScriptingAE.remove)
         ScriptingAECodec.encode(.voidSuccess, into: reply)
         guard let envelope = reply.paramDescriptor(forKeyword: keyDirectObject) else {
@@ -219,7 +212,7 @@ final class ScriptingAECodecTests: XCTestCase {
         XCTAssertNil(envelope.forKeyword(ScriptingAE.valueKeyword))
     }
 
-    // MARK: The AE codes the sdef must match
+    // MARK: sdef four-char codes
 
     func testSuiteCodesMatchTheDeclaredFourCharCodes() {
         func fourcc(_ s: String) -> UInt32 {

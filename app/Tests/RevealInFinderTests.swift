@@ -2,23 +2,15 @@ import AppKit
 import XCTest
 @testable import LittleTorrent
 
-// "Reveal in Finder", pinned non-vacuously: the pure enablement derivation
-// (any-revealable-target), the revealable-row filter, the ordered
-// target resolution (the libtorrent on-disk item wins when it exists —
-// FILE for a completed single-file torrent, FOLDER for a multi-file
-// torrent; then the mid-download ".part" file; the save path is the
-// fallback; nil when nothing is on disk), the one-call/dedupe selection
-// seam, the action title and alert wording
-// (byte-pinned), the view's select-not-open wiring (source-pinned), and
-// the toolbar SF Symbol (pinned verbatim AND probed at runtime against
-// AppKit, StatusPill-style — a rename drift or a missing symbol fails
-// here, not as an empty box on screen).
+// "Reveal in Finder": the enablement derivation, the revealable-row
+// filter, the ordered target resolution (named item -> ".part" file ->
+// save path -> nil), the one-call/dedupe selection seam, byte-pinned
+// wording, the view's select-not-open wiring (source-pinned), and the
+// toolbar SF Symbol (pinned verbatim and probed at runtime).
 //
-// The disk check goes through the injected `fileExists` seam and the
-// platform action through the injected `select` seam — no test ever
-// touches the real filesystem OR the real Finder (a test calling the real
-// NSWorkspace would hijack the user's Finder windows). Where the branch
-// order or the call count is the assertion, the stub RECORDS.
+// No test touches the real filesystem or Finder — both go through
+// injected seams; where the branch order or call count is the assertion,
+// the stub records.
 
 final class RevealInFinderTests: XCTestCase {
 
@@ -36,8 +28,8 @@ final class RevealInFinderTests: XCTestCase {
     // MARK: Enablement
 
     func testEnablementIsAnyRevealableTarget() {
-        // Any-target — the house bulk rule, NOT Properties' exactly-one:
-        // one known path among nils enables.
+        // Any-target rule, NOT Properties' exactly-one: one known path
+        // among nils enables.
         XCTAssertFalse(RevealInFinder.isEnabled([]))
         XCTAssertFalse(RevealInFinder.isEnabled(
             [makeRow(name: "a", savePath: nil),
@@ -96,9 +88,8 @@ final class RevealInFinderTests: XCTestCase {
 
     func testTargetURLSelectsTheFileForACompletedSingleFile() {
         // The single-file case, COMPLETED: `save_path/<name>` exists as
-        // the FILE itself — selecting the FILE is the correct reveal.
-        // (Opening it would launch its app; the action selects, never
-        // opens — pinned by the seam and the view-source tests below.)
+        // the FILE itself — selecting the FILE is the correct reveal
+        // (opening it would launch its app).
         let file = base.appendingPathComponent("movie.mkv")
         let url = RevealInFinder.targetURL(
             for: makeRow(name: "movie.mkv"),
@@ -108,9 +99,8 @@ final class RevealInFinderTests: XCTestCase {
     }
 
     func testTargetURLFallsBackToSavePathWhenNamedItemAbsent() {
-        // Neither the named item NOR its ".part" name is on disk — the
-        // honest fallback for a multi-file subfolder libtorrent has not
-        // created yet. The save folder is inside-of-which the item lives.
+        // Neither the named item nor its ".part" name is on disk — the
+        // honest fallback for a subfolder libtorrent has not created yet.
         let url = RevealInFinder.targetURL(
             for: makeRow(name: "file.mkv"),
             fileExists: { $0 == self.base })
@@ -118,12 +108,10 @@ final class RevealInFinderTests: XCTestCase {
     }
 
     func testTargetURLSelectsThePartialFileMidDownload() {
-        // The mid-download single-file case: the canonical name is NOT
-        // on disk, but the ".part" file IS (PartFileNaming's suffix on
-        // the leaf) — SELECTING the partial file is the reveal; falling
-        // back to the folder would only open the folder, which is the
-        // bug this branch fixes. The stub records the query order: the
-        // partial check must come BEFORE the save-path fallback.
+        // Mid-download: the canonical name is NOT on disk but the ".part"
+        // file IS — selecting the partial file is the reveal. The stub
+        // records the order: the partial check must come BEFORE the
+        // save-path fallback.
         let partial = base.appendingPathComponent("movie.mkv.part")
         var queried: [URL] = []
         let url = RevealInFinder.targetURL(
@@ -175,10 +163,9 @@ final class RevealInFinderTests: XCTestCase {
     // MARK: The selection seam — one call, deduped, honest misses
 
     func testRevealSelectsAllResolvedItemsInExactlyOneCall() {
-        // Three rows, two distinct targets (a and b share a folder):
-        // the selection MUST be ONE call with the DEDUPED array —
-        // one Finder window with everything selected, the item(s) on
-        // disk. Order preserved.
+        // Three rows, two distinct targets (a and b share a folder): the
+        // selection MUST be ONE call with the DEDUPED array, order
+        // preserved.
         let dirA = base.appendingPathComponent("shared")
         let dirC = base.appendingPathComponent("other")
         var calls: [[URL]] = []
@@ -229,10 +216,9 @@ final class RevealInFinderTests: XCTestCase {
     }
 
     func testMissingItemsMessagePinned() {
-        // The alert copy, byte-pinned: names the FEATURE and Finder,
-        // states the cause (nothing on disk), and claims nothing about
-        // what the Finder call did (it returns void — no success signal
-        // exists to claim).
+        // Byte-pinned: names the FEATURE and Finder, states the cause,
+        // and claims nothing about what the Finder call did (it returns
+        // void — no success signal exists to claim).
         XCTAssertEqual(
             RevealInFinder.missingItemsMessage(["alpha", "beta"]),
             "Could not reveal in Finder — nothing on disk for: alpha, beta")
@@ -244,10 +230,8 @@ final class RevealInFinderTests: XCTestCase {
 
     // MARK: View wiring (source-pinned — the view never runs in tests)
 
-    /// TorrentListView.swift located relative to THIS test file's source
-    /// path — the tests run from the repo checkout, so the source tree
-    /// is the addressable truth (ThemeTests' catalog idiom). A missing
-    /// file THROWS: the pins below must never pass vacuously.
+    /// TorrentListView.swift located relative to this test file's source
+    /// path. A missing file THROWS — the pins must never pass vacuously.
     private func listViewSource(
         file: StaticString = #filePath, line: UInt = #line
     ) throws -> String {
@@ -262,10 +246,9 @@ final class RevealInFinderTests: XCTestCase {
     }
 
     func testViewRevealsWithSelectNotOpen() throws {
-        // The action-switch pin: the view must call
-        // `activateFileViewerSelecting` (select, never open) and must
-        // NOT call `NSWorkspace.open` anywhere (open would launch a
-        // single-file torrent's own app — the movie bug).
+        // The view must call `activateFileViewerSelecting` (select, never
+        // open) and must NOT call `NSWorkspace.open` — open would launch
+        // a single-file torrent's own app.
         let source = try listViewSource()
         XCTAssertTrue(source.contains("activateFileViewerSelecting"),
                       "the view must reveal via activateFileViewerSelecting")

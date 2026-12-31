@@ -1,16 +1,8 @@
-# XcodeGen spec for the macOS SwiftUI app target.
-#
-# Generate with scripts/generate-app-project.sh (or directly):
-#   xcodegen generate --spec app/project.yml --project app
-#
-# Spec-relative path resolution: xcodegen resolves source paths against the
-# *project root*, not against this spec file. generate-app-project.sh passes
-# --project-root <repo root>, so paths below are written relative to the repo
-# root (hence `app/Sources`, not `Sources`).
-#
-# The generated project lands in app/LittleTorrent.xcodeproj, which is listed
-# in the repo's committed .gitignore — it is a build artifact, not a source
-# file. Edit this spec, never the .xcodeproj.
+# xcodegen resolves source paths against the *project root* (--project-root
+# <repo root> is passed by generate-app-project.sh), not this spec file —
+# so paths below are repo-root-relative (hence `app/Sources`, not `Sources`).
+# The generated app/LittleTorrent.xcodeproj is a gitignored build artifact:
+# edit this spec, never the .xcodeproj.
 
 name: LittleTorrent
 
@@ -21,22 +13,18 @@ targets:
   LittleTorrent:
     type: application
     platform: macOS
-    # Minimum OS — must match -DCMAKE_OSX_DEPLOYMENT_TARGET in
-    # scripts/build-engine.sh; a mismatch makes the linker warn that
-    # libtorrent's objects were built for a newer macOS than the app links as.
+    # Must match -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh; a
+    # mismatch makes the linker warn that libtorrent's objects were built for
+    # a newer macOS than the app links as.
     deploymentTarget:
       macOS: "27.0"
     sources:
       - path: app/Sources
-      # App-icon asset catalog: deliberately ONE image. The 512x512 source PNG
-      # is copied byte-identical as appicon_256x256@2x.png into
-      # AppIcon.appiconset, declared as the single mac 256x256@2x slot in its
-      # Contents.json — 512 px is exactly 256 pt @ 2x. No resized variants:
-      # macOS scales the one image for every icon size it needs. XcodeGen
-      # routes .xcassets into the target's Resources build phase (actool
-      # compiles it to Assets.car); ASSETCATALOG_COMPILER_APPICON_NAME in
-      # settings below names the set, and CFBundleIconName in the info: block
-      # is the runtime lookup key.
+      # App icon: deliberately ONE image. The 512x512 source PNG is copied
+      # byte-identical as appicon_256x256@2x.png into AppIcon.appiconset —
+      # 512 px is exactly 256 pt @ 2x; macOS scales the one image for every
+      # icon size it needs. XcodeGen routes .xcassets into the Resources phase
+      # (actool compiles it to Assets.car).
       - path: app/Assets.xcassets
       # Bundled non-code resource: the settings "Licenses" dialog's content —
       # our MIT license plus the licenses of the components that ship inside
@@ -67,42 +55,37 @@ targets:
       # vendored license texts (verbatim copies, never retyped); regenerate by
       # hand only when a vendored component's version changes.
       - path: app/Resources/licenses-full.txt
-    # Info.plist with the scripting-definition keys: the /usr/bin/sdef CLI
-    # (OSACopyScriptingDefinition) won't discover a bundled .sdef unless the
-    # app's Info.plist says it's scriptable and names the definition file.
-    # Both keys below are needed together — NSAppleScriptEnabled alone makes
-    # the CLI hang when querying a running app. Xcode's INFOPLIST_KEY_*
-    # mechanism can't carry these (it merges only Xcode's known key set), so
-    # xcodegen's `info:` block is the route: XcodeGen writes the plist at
-    # generation time, merging its default bundle keys with the properties
-    # below. Like the .xcodeproj it's a build artifact — gitignored, never
-    # hand-edited.
+    # The /usr/bin/sdef CLI won't discover a bundled .sdef unless the app's
+    # Info.plist says it's scriptable and names the definition file; both keys
+    # below are needed together — NSAppleScriptEnabled alone makes the CLI hang
+    # when querying a running app. Xcode's INFOPLIST_KEY_* mechanism can't carry
+    # these (it merges only Xcode's known key set), so xcodegen's `info:` block
+    # is the route. Like the .xcodeproj the plist is a gitignored build
+    # artifact — never hand-edited.
     #
-    # PATH CONVENTION (subtle — both halves must agree on app/Info.plist):
-    # XcodeGen WRITES the file at <repo root> + info.path, hence
-    # `path: app/Info.plist`; Xcode READS INFOPLIST_FILE relative to the
-    # project's SRCROOT (app/), hence the explicit INFOPLIST_FILE:
-    # "Info.plist" in settings below — without it XcodeGen echoes info.path
-    # verbatim and Xcode looks for app/app/Info.plist.
+    # PATH CONVENTION (both halves must agree on app/Info.plist): XcodeGen
+    # WRITES the file at <repo root> + info.path, hence `path: app/Info.plist`;
+    # Xcode READS INFOPLIST_FILE relative to the project's SRCROOT (app/),
+    # hence the explicit INFOPLIST_FILE: "Info.plist" in settings below —
+    # without it XcodeGen echoes info.path verbatim and Xcode looks for
+    # app/app/Info.plist.
     info:
       path: app/Info.plist
       properties:
-        # The two keys the sdef CLI's discovery requires (see above).
         NSAppleScriptEnabled: true
         OSAScriptingDefinition: LittleTorrent.sdef
         # Default-handler declarations: the app opens magnet: links and
-        # .torrent files, which makes it a LaunchServices candidate for both.
+        # .torrent files, making it a LaunchServices candidate for both.
         # There's no silent-registration API — the macOS 12+ NSWorkspace
-        # setDefaultApplication APIs are the sanctioned ask-the-system route
-        # (see DefaultHandlerRegistration.swift for what the settings button
-        # can honestly do). LSHandlerRank Owner is the documented ranking hint
-        # on the CFBundleDocumentTypes entry; URL schemes have no documented
-        # rank key, so the magnet: default follows the user's choice. The old
-        # LSSetDefaultHandler* C APIs are deprecated and point at these
-        # NSWorkspace APIs; nothing private is used.
+        # setDefaultApplication APIs are the sanctioned route (see
+        # DefaultHandlerRegistration.swift). LSHandlerRank Owner is the
+        # documented ranking hint on the CFBundleDocumentTypes entry; URL
+        # schemes have no documented rank key, so the magnet: default follows
+        # the user's choice. The old LSSetDefaultHandler* C APIs are
+        # deprecated and point at these NSWorkspace APIs; nothing private.
         #
-        # The magnet: URL scheme declaration. One entry; the scheme string
-        # MUST match TorrentOpenRouter.magnetScheme (unit-pinned by
+        # magnet: URL scheme. The scheme string MUST match
+        # TorrentOpenRouter.magnetScheme (unit-pinned by
         # testHostAppBundleDeclaresMagnetSchemeAndTorrentDocumentType).
         CFBundleURLTypes:
           - CFBundleURLName: BitTorrent magnet link
@@ -110,10 +93,9 @@ targets:
             LSHandlerRank: Owner
             CFBundleURLSchemes:
               - magnet
-        # The .torrent document declaration. macOS has no system-declared UTI
-        # for .torrent, so the app declares and exports its own type for the
-        # extension — the documented route for an app-owned document type.
-        # The identifier MUST match
+        # .torrent document declaration. macOS has no system-declared UTI for
+        # .torrent, so the app declares and exports its own type for the
+        # extension. The identifier MUST match
         # DefaultHandlerRegistration.torrentContentTypeIdentifier
         # (unit-pinned by the same test as the scheme above).
         UTExportedTypeDeclarations:
@@ -130,45 +112,30 @@ targets:
             LSHandlerRank: Owner
             LSItemContentTypes:
               - com.littorrent.torrent
-        # The app's version, declared here because app/Info.plist is
-        # GENERATED from this block (and gitignored) — editing the plist
-        # directly is futile, XcodeGen overwrites it on every generation.
-        # CFBundleShortVersionString is what the user sees (About, Get Info);
-        # CFBundleVersion is the integer build number. Keep the short version
-        # in step with the git tag / GitHub release.
+        # app/Info.plist is GENERATED from this block (gitignored) — editing
+        # the plist directly is futile, XcodeGen overwrites it on every
+        # generation. Keep CFBundleShortVersionString (the user-visible
+        # version) in step with the git tag / GitHub release.
         CFBundleShortVersionString: "0.9.1"
         CFBundleVersion: "1"
-        # Minimum-OS declaration — must match deploymentTarget above and
-        # -DCMAKE_OSX_DEPLOYMENT_TARGET in scripts/build-engine.sh — plus the
-        # platform declaration.
+        # Must match deploymentTarget above and -DCMAKE_OSX_DEPLOYMENT_TARGET
+        # in scripts/build-engine.sh.
         LSMinimumSystemVersion: "27.0"
         CFBundleSupportedPlatforms:
           - MacOSX
-        # App icon: the runtime key macOS uses to find the icon inside the
-        # compiled asset catalog (Assets.car). Must match the appiconset
-        # directory name and ASSETCATALOG_COMPILER_APPICON_NAME in the app
-        # target's settings below.
         CFBundleIconName: AppIcon
     settings:
       base:
         PRODUCT_NAME: LittleTorrent
         PRODUCT_BUNDLE_IDENTIFIER: com.littorrent.LittleTorrent
-        # Ad-hoc signing: no developer certificate required to build locally.
         CODE_SIGN_IDENTITY: "-"
-        # The app target's Info.plist: the XcodeGen-generated file from the
-        # `info:` block above (see the path-convention note there). Explicit
-        # so Xcode resolves it relative to SRCROOT (app/) instead of XcodeGen
-        # echoing the repo-root-relative info.path verbatim. Replaces
+        # Explicit so Xcode resolves Info.plist relative to SRCROOT (app/)
+        # instead of XcodeGen echoing the repo-root-relative info.path
+        # verbatim (see the path-convention note above). Replaces
         # GENERATE_INFOPLIST_FILE for THIS target (the test target keeps
         # synthesis — it needs no scripting keys).
         INFOPLIST_FILE: "Info.plist"
-        # Names the appiconset actool embeds as the app icon into Assets.car;
-        # pairs with CFBundleIconName: AppIcon in the info: block above (the
-        # runtime lookup key).
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        # Expose the ObjC bridge to Swift, and wire the statically built
-        # libtorrent into the app target. Paths are relative to app/
-        # ($(SRCROOT) for this target).
         SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/Sources/Bridge/Bridging-Header.h"
         HEADER_SEARCH_PATHS:
           - $(SRCROOT)/../vendor/libtorrent/include
@@ -185,11 +152,10 @@ targets:
           - -framework CoreFoundation
           - -framework SystemConfiguration
           - -framework Security
-        # libtorrent 2.x requires C++17; XcodeGen's generated default is
-        # gnu++14 (as is AppleClang's), and the app TUs then fail on
-        # std::variant/optional and inline variables in libtorrent's headers.
-        # gnu++17 matches the library build (CMake gnu extensions are ON by
-        # default).
+        # libtorrent 2.x requires C++17; XcodeGen's generated default (and
+        # AppleClang's) is gnu++14, which fails on std::variant/optional and
+        # inline variables in libtorrent's headers. gnu++17 matches the
+        # library build.
         CLANG_CXX_LANGUAGE_STANDARD: gnu++17
         # Mirror the library build's defines that shape how app TUs see the
         # shared headers — ODR consistency with the prebuilt archive:
@@ -218,34 +184,26 @@ targets:
           - BOOST_ASIO_NO_DEPRECATED
           - BOOST_SYSTEM_USE_UTF8
 
-  # Unit Testing Bundle: pure-logic unit tests live here (app/Tests/); the
-  # LT_SELFTEST harness in the app target keeps the integration-style
-  # scenarios. The app target stays single — this bundle sits beside it.
+  # Pure-logic unit tests (app/Tests/); integration-style scenarios live in
+  # the LT_SELFTEST harness in the app target.
   LittleTorrentTests:
     type: bundle.unit-test
     platform: macOS
-    # Same minimum OS as the app target.
     deploymentTarget:
       macOS: "27.0"
     sources:
       - path: app/Tests
     dependencies:
-      # Hosted on the app target: the bundle is injected into the running
-      # app process, so `@testable import LittleTorrent` resolves against
-      # the app's loaded image and its Info.plist/signing context.
+      # Hosted on the app target so `@testable import LittleTorrent` resolves
+      # against the app's loaded image and its Info.plist/signing context.
       - target: LittleTorrent
     settings:
       base:
-        # Ad-hoc signing, mirroring the app target — no certificate needed.
         CODE_SIGN_IDENTITY: "-"
-        # Synthesize the test bundle's Info.plist — it needs no scripting keys.
         GENERATE_INFOPLIST_FILE: "YES"
 
-# Explicit shared schemes so the build/test runs are reproducible from the
-# command line (`xcodebuild -scheme LittleTorrent`,
-# `xcodebuild test -scheme LittleTorrentTests`). XcodeGen writes schemes into
-# the project's xcshareddata/xcschemes/ directory — the committed/shared
-# location — and never into xcuserdata/, which is user-specific and gitignored.
+# Explicit shared schemes (xcshareddata/, never user-specific xcuserdata/) so
+# build/test runs are reproducible from the command line.
 schemes:
   LittleTorrent:
     build:

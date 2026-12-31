@@ -1,23 +1,18 @@
 import XCTest
 @testable import LittleTorrent
 
-// The preferences model + persistence are PURE logic — ephemeral
-// UserDefaults suites only (the hosted test run launches the real
-// app; `.standard` writes would pollute the real preferences domain and
-// make tests order-dependent). Every suite is a fresh UUID name, created
-// in setUp and fully removed in tearDown — domain AND the on-disk plist
-// (removePersistentDomain alone leaves the file behind).
+// The preferences model + persistence are pure logic, tested with
+// ephemeral UserDefaults suites only — the hosted test run launches the
+// real app, so `.standard` writes would pollute the real preferences
+// domain. Every suite is a fresh UUID name, removed in tearDown (domain
+// AND on-disk plist).
 //
 // Durability verdict, measured: a second store instance seeing the saved
-// value is NOT mutation-sensitive — instances share the daemon's state,
-// so it passes even with flush() dropped. An on-disk-plist check was
-// tried and REJECTED: cfprefsd's disk writes are phase-dependent and
-// non-deterministic (the identical write+flush landed at 1.83 s, 6.17 s,
-// and never within 12 s across runs), and synchronize() does not
-// accelerate them. No honest in-process check can distinguish "flush()
-// called" from "flush() dropped" here, so that mutation is reported as
-// NOT caught rather than papered over. `testFlushDurability` pins what
-// IS provable: the cross-instance read path over a saved suite.
+// value is NOT mutation-sensitive (instances share the daemon's state).
+// An on-disk-plist check was tried and REJECTED: cfprefsd's disk writes
+// are non-deterministic, so no honest in-process check can distinguish
+// "flush() called" from "flush() dropped". testFlushDurability pins what
+// IS provable: the cross-instance read path.
 
 final class AppPreferencesTests: XCTestCase {
 
@@ -35,11 +30,10 @@ final class AppPreferencesTests: XCTestCase {
     }
 
     override func tearDown() {
-        // Remove the domain, give any in-flight daemon write a moment,
-        // then remove the on-disk plist (removePersistentDomain alone
-        // leaves it). Known residue: the daemon may recreate an EMPTY
-        // plist after cleanup — inert, UUID-named, never the app's real
-        // domain (test isolation holds).
+        // Remove the domain, give in-flight daemon writes a moment, then
+        // remove the on-disk plist (removePersistentDomain alone leaves
+        // it). Known residue: the daemon may recreate an EMPTY plist
+        // after cleanup — inert, UUID-named.
         defaults?.removePersistentDomain(forName: suiteName)
         Thread.sleep(forTimeInterval: 0.15)
         let plist = FileManager.default.homeDirectoryForCurrentUser
@@ -103,9 +97,8 @@ final class AppPreferencesTests: XCTestCase {
     }
 
     func testFullPreferencesRoundTripNamesEveryField() {
-        // Distinctive non-default value per field — a corrupted or mis-keyed
-        // write fails here, and per-key storage makes the failure
-        // attributable to one field.
+        // A distinctive non-default value per field — a corrupted or
+        // mis-keyed write fails here, attributable to one field.
         let store = PreferencesStore(defaults: defaults)
         var original = AppPreferences(
             saveLocation: .folder(URL(fileURLWithPath: "/Users/tester/☃ my downloads")),
@@ -118,8 +111,7 @@ final class AppPreferencesTests: XCTestCase {
         original.columnWidths = TorrentColumnWidths(
             statusWidth: 137, progressWidth: 158)
         // BOTH queue-limit shapes — numeric downloads AND unlimited seeds —
-        // so a write that dropped the sentinel or numericized "unlimited"
-        // fails here.
+        // so a write that dropped the sentinel fails here.
         original.queueLimits = QueueLimits(maxActiveDownloads: 7, maxActiveSeeds: nil)
         store.save(original)
 
@@ -145,9 +137,8 @@ final class AppPreferencesTests: XCTestCase {
         defaults.set("not-a-valid-raw-value", forKey: "statusFilter")
         defaults.set(Data("garbage-not-json".utf8), forKey: "saveLocation")
         defaults.set("sleep-when-you-feel-like-it", forKey: "sleepPreventionMode")
-        // A VALID downloads key (9, must survive) beside a CORRUPT seeds
-        // key — 0 is below the sentinel and unreachable from the UI, so it
-        // degrades; the two keys degrade independently.
+        // A VALID downloads key beside a CORRUPT seeds key — 0 is below
+        // the sentinel and unreachable from the UI, so it degrades.
         defaults.set(9, forKey: "queueMaxActiveDownloads")
         defaults.set(0, forKey: "queueMaxActiveSeeds")
 
@@ -178,8 +169,7 @@ final class AppPreferencesTests: XCTestCase {
         store.save(AppPreferences(queueLimits: QueueLimits(maxActiveDownloads: 3,
                                                            maxActiveSeeds: nil)))
         // The persisted FORM is pinned: -1 is the sentinel, not 0 or an
-        // absent key (absent means "first run", which save() never
-        // produces).
+        // absent key.
         XCTAssertEqual(defaults.object(forKey: "queueMaxActiveSeeds") as? Int, -1,
                        "unlimited seeds must persist as the -1 sentinel")
         XCTAssertEqual(defaults.object(forKey: "queueMaxActiveDownloads") as? Int, 3,
@@ -227,9 +217,8 @@ final class AppPreferencesTests: XCTestCase {
 
     @MainActor
     func testQueueLimitsModelMutationPreservesOtherHolders() {
-        // Merge-on-write: this mutation changes ITS field only and
-        // preserves the toolbar's and list view's fields from the store's
-        // current state.
+        // Merge-on-write: this mutation changes its field only and
+        // preserves the other holders' fields.
         let store = PreferencesStore(defaults: defaults)
         var merged = store.load()
         merged.nameFilter = "toolbar-mine"
@@ -267,9 +256,7 @@ final class AppPreferencesTests: XCTestCase {
     func testRowSortRawValueIsStableAcrossTheLabelRename() {
         // The label-only rename must leave the persisted format untouched:
         // a pre-rename install's stored "none" decodes to .none with no
-        // migration. (If the rawValue ever changed, the LOAD-side assert
-        // would still pass via the default — the WRITE-side assert is the
-        // load-bearing half.)
+        // migration.
         let store = PreferencesStore(defaults: defaults)
 
         defaults.set("none", forKey: "rowSort")
@@ -318,9 +305,8 @@ final class AppPreferencesTests: XCTestCase {
         model.update(updated)
 
         XCTAssertEqual(model.preferences, updated, "update(_:) did not publish")
-        // ... AND persisted immediately — a fresh store over the same suite
-        // sees it (the daemon holds the value; no flush needed
-        // in-process).
+        // ... AND persisted immediately — a fresh store over the same
+        // suite sees it (the daemon holds the value; no flush needed).
         let reader = PreferencesStore(defaults: UserDefaults(suiteName: suiteName)!)
         XCTAssertEqual(reader.load(), updated, "update(_:) did not persist")
     }
@@ -342,9 +328,8 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertTrue(TorrentStatusFilter.all.matches(nil),
                       ".all must match a nil state")
 
-        // .active rides on isActive: allocating/moving included (no bucket
-        // of their own); paused/queued/stopped/nil excluded — stopped is
-        // deliberately NOT in isActive.
+        // .active rides on isActive: allocating/moving included;
+        // paused/queued/stopped/nil excluded.
         for state in [TorrentState.checking, .checkingResumeData, .fetchingMetadata,
                       .downloading, .seeding, .allocating, .moving] {
             XCTAssertTrue(TorrentStatusFilter.active.matches(state),

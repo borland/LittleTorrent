@@ -2,19 +2,18 @@ import Foundation
 
 // scriptingeA: the AE plumbing — descriptor codec, handler entry point, and
 // the GUI bootstrap sequence — driven headlessly with synthesized
-// NSAppleEventDescriptors through the SAME entry point NSAppleEventManager
+// NSAppleEventDescriptors through the same entry point NSAppleEventManager
 // invokes (the handler is the test seam; there is no test-only path).
 //
-// Deliberate gap: the fresh-record stateLabel is NOT asserted on the real
-// engine — a fresh torrent's state depends on the default-flags window (it
-// may read checking/queued/downloading), so pinning an exact fresh state
-// there is flake-prone. The pure mapping is pinned by RowPresentationTests.
+// Deliberate gap: the fresh-record stateLabel is NOT asserted — a fresh
+// torrent's state depends on the default-flags window and is flake-prone.
+// The pure mapping is pinned by RowPresentationTests.
 
 extension SelfTest {
 
-    /// The scenario's view of one `list` reply record. Its own value type
-    /// because ScriptingTorrentRecord's only initializer takes a TorrentRow,
-    /// while the reply carries already-encoded presentation values.
+    /// A separate value type because ScriptingTorrentRecord's only
+    /// initializer takes a TorrentRow, while the reply carries
+    /// already-encoded presentation values.
     private struct AEListRecord {
         let id: String
         let displayName: String
@@ -24,13 +23,10 @@ extension SelfTest {
         let stopEnabled: Bool?
     }
 
-    /// Synthesizes a real AE for the given command (with an optional
-    /// keyDirectObject string parameter) and drives it through the handler —
-    /// the same entry point the event manager invokes (the handler is the
-    /// test seam, there is no test-only path). The handler bridges
-    /// synchronously by pumping the current run loop; this scenario's main
-    /// thread sits in waitForMainActorFlag pumping RunLoop.main, so the
-    /// @MainActor view-model work the handler awaits keeps running.
+    /// The handler bridges synchronously by pumping the current run loop;
+    /// this scenario's main thread pumps RunLoop.main in
+    /// waitForMainActorFlag, so the @MainActor view-model work the handler
+    /// awaits keeps running.
     private static func sendAE(_ handler: ScriptingEventHandler,
                                eventID: UInt32,
                                param: String? = nil) -> NSAppleEventDescriptor {
@@ -49,8 +45,6 @@ extension SelfTest {
         return reply
     }
 
-    /// Decodes the handler's reply envelope: status string, value
-    /// descriptor, error message (the 'rslt'/'rval'/'rerr' keywords).
     private static func decodeReply(_ reply: NSAppleEventDescriptor)
         -> (status: String?, value: NSAppleEventDescriptor?, error: String?) {
         guard let envelope = reply.paramDescriptor(forKeyword: keyDirectObject) else {
@@ -61,10 +55,8 @@ extension SelfTest {
                 envelope.forKeyword(ScriptingAE.errorKeyword)?.stringValue)
     }
 
-    /// Decodes a `list` reply's value (an AE list of keyword records) into
-    /// the scenario's record view. Any non-list value decodes to empty —
-    /// which makes a mis-typed reply fail the record assertions, not pass
-    /// them vacuously.
+    /// Any non-list value decodes to empty — a mis-typed reply then fails
+    /// the record assertions instead of passing them vacuously.
     private static func decodeRecords(_ value: NSAppleEventDescriptor?) -> [AEListRecord] {
         guard let value = value, value.descriptorType == typeAEList else { return [] }
         let itemCount = value.numberOfItems
@@ -87,74 +79,11 @@ extension SelfTest {
         return records
     }
 
-    /// `scriptingeA`: the AE plumbing end to end, headlessly — synthesized
-    /// descriptors in, decoded replies out, through the handler entry point
-    /// the event manager invokes, over the REAL engine and the GUI bootstrap
-    /// sequence.
-    ///
-    /// Checks:
-    ///  1. `bootstrap-list-empty` — the GUI bootstrap sequence
-    ///     (AppEnvironment(resumeDirectory:) -> startSession -> view model
-    ///     -> attach() AFTER start -> startPolling(), the exact sequence
-    ///     AppSessionHolder.bootstrap performs) with temp dirs only; then AE
-    ///     `list` decodes to the empty list and AE `count` to 0.
-    ///  2. `magnet-dn-via-ae` — the alpine magnet added THROUGH THE AE PATH;
-    ///     bounded-poll `list` until the `dn` name arrives (network-
-    ///     independent). The poll loop never calls refreshStatuses() itself:
-    ///     the refresh chain (attach()'s event wake-up + startPolling()'s
-    ///     timer) must do the work — the wake-up + refresh chain proven at
-    ///     AE level.
-    ///  3. `stop-stopped-via-ae` — AE `stop` -> bounded poll -> stateLabel
-    ///     "Stopped", startEnabled true / stopEnabled false. The executor's
-    ///     stop routes through vm.stop's app-level Stop (saveResumeData THEN
-    ///     removeTorrent); "Stopped" can only be produced by that path, and
-    ///     the printed pre-stop baseline proves the row was NOT already
-    ///     stopped. The view model carries a real TorrentLibraryStore (the
-    ///     GUI bootstrap's wiring) — check 4's re-add needs the persisted
-    ///     record + blob.
-    ///  4. `start-readd-via-ae` — AE `start` on the STOPPED row -> the view
-    ///     model's re-add path -> bounded poll -> stopEnabled true AND
-    ///     stateLabel != "Stopped" (the row is engine-held again;
-    ///     stopEnabled is false exactly for .stopped and nil-state rows, so
-    ///     true proves the re-add landed and a refresh observed it). The
-    ///     SPECIFIC state is NOT asserted — a re-added torrent may read
-    ///     checking/queued/downloading (the default-flags window);
-    ///     stateLabel/startEnabled print as evidence.
-    ///  5. `remove-gone-via-ae` — the record exists before the remove
-    ///     (check 4 pinned it); AE `remove` -> AE `list` is empty,
-    ///     bounded-polled (a refresh pass racing the remove can transiently
-    ///     re-add the row — a later pass drops it once the torrent is gone
-    ///     from the session).
-    ///  6. `delete-files-via-ae` — the test1 fixture layout pre-created on
-    ///     disk (anti-vacuity: all four files exist at their fixture sizes
-    ///     BEFORE the remove); AE `add torrent file` -> bounded-poll AE
-    ///     `list` until the record shows the fixture's exact displayName
-    ///     "test1" (the real engine's metadata through the record mapping)
-    ///     -> AE `remove and delete files` -> bounded poll for the on-disk
-    ///     effect (deletion is ASYNC on the disk thread and unconditional
-    ///     over the layout paths, which carry the torrent-name prefix)
-    ///     TOGETHER WITH the row gone (same race as check 5).
-    ///  7. `unknown-id-error` — POSITIVE CONTROL: AE `start` with a bogus id
-    ///     returns an ERROR result (status "error", message carrying the id)
-    ///     — proves the handler dispatches through the executor and the view
-    ///     model's guard, rather than answering everything.
-    ///
-    /// Threading: the handler's sync bridge pumps the current run loop —
-    /// never DispatchSemaphore. The driving Task runs on the cooperative
-    /// pool while the main thread pumps RunLoop.main in waitForMainActorFlag,
-    /// so @MainActor work and engine event delivery both run; each AE call's
-    /// internal pump resolves in milliseconds.
-    ///
-    /// Timing budget: SIX bounded polls (magnet-dn 2.5 s, stop-stopped
-    /// 2.0 s, start-readd 2.0 s, remove-gone 2.0 s, add-file-record 2.5 s,
-    /// delete-files 2.5 s) = 13.5 s worst-case CEILING, plus engine
-    /// start/adds/teardown (~1-2 s). An all-ceiling path could brush the
-    /// 15 s scenario timeout — accepted as evidence of FAILURE, never a
-    /// pass risk: real runs resolve every poll at waitedS 0.0-0.4. The
-    /// 2.0 s ceilings cover the worst observed refresh path (timer-only
-    /// refreshes, resolved at 0.9-1.0 s: one 1 s timer tick plus settle
-    /// time) with margin. Every ceiling is a fallback only: each poll
-    /// breaks as soon as its predicate holds.
+    /// `scriptingeA`: the AE plumbing end to end over the real engine and
+    /// the GUI bootstrap sequence — synthesized descriptors in, decoded
+    /// replies out. Check 7 is a positive control: a bogus id must return
+    /// an error rather than an empty success. Poll ceilings are failure
+    /// evidence only, never a pass risk.
     static func scriptingeAScenario(_ scenario: String) -> Bool {
         let alpineMagnet = "magnet:?xt=urn:btih:F6A86EEE64D65F3F970F22F64E584DFBF3A76D84&dn=alpine-standard-3.24.1-x86_64.iso"
         let expectedDnName = "alpine-standard-3.24.1-x86_64.iso"
@@ -171,8 +100,7 @@ extension SelfTest {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lt-selftest-scriptingeA-\(UUID().uuidString)", isDirectory: true)
 
-        // The test1 fixture-layout files for the delete-files check — the
-        // REAL layout paths, torrent-name prefix included. Contents
+        // Real layout paths, torrent-name prefix included. Contents
         // irrelevant; the sizes are the evidence.
         let test1Files: [(String, Int)] = [
             ("test1/a", 51200), ("test1/b", 18), ("test1/c", 19), ("test1/d", 53248),
@@ -188,22 +116,16 @@ extension SelfTest {
                 try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
                 // ---- (1) GUI bootstrap sequence, headlessly -----------------
-                // The exact sequence AppSessionHolder.bootstrap performs.
-                // Temp dirs only — the real Application Support directory is
-                // never touched.
+                // The exact sequence AppSessionHolder.bootstrap performs,
+                // temp dirs only — the real Application Support directory
+                // is never touched.
                 let environment = try AppEnvironment(resumeDirectory: tempDir)
-                // The queue limits mirror the GUI bootstrap's wiring (it
-                // passes the LOADED preferences' limits); the documented
-                // defaults are the single-source value here — this scenario
-                // tests the AE surface, not the limits (the session scenario
-                // pins those).
+                // Queue limits mirror the GUI bootstrap's wiring; this
+                // scenario tests the AE surface, not the limits.
                 try await environment.startSession(savePath: tempDir,
                                                    queueLimits: AppPreferences().queueLimits)
-                // The GUI bootstrap's wiring (AppSessionHolder.bootstrap):
-                // the library store lives in the engine's resume directory.
-                // Check 3's stop and check 4's re-add need it — the record +
-                // blob are the re-add's durable source (the
-                // start-on-stopped path).
+                // The library store lives in the engine's resume directory;
+                // check 4's re-add needs the persisted record + blob.
                 let viewModel = await TorrentListViewModel(
                     engine: environment.engine,
                     savePathProvider: { tempDir },
@@ -213,8 +135,6 @@ extension SelfTest {
                 let handler = ScriptingEventHandler(
                     commands: ScriptingCommands(viewModel: viewModel))
 
-                // Pre-create the delete-files fixture layout BEFORE the adds
-                // (the torrents never check — the sizes are the evidence).
                 for (rel, size) in test1Files {
                     let url = tempDir.appendingPathComponent(rel)
                     try FileManager.default.createDirectory(
@@ -241,13 +161,9 @@ extension SelfTest {
                 ok = ok && emptyOK
 
                 // ---- check 2: magnet-dn-via-ae ------------------------------
-                // The magnet added THROUGH THE AE PATH; the poll loop drives
-                // `list` through the AE path only — no refreshStatuses() here.
-                // The dn name can only arrive if the bootstrap's refresh chain
-                // (attach()'s event wake-up + startPolling()'s timer) runs:
-                // the wake-up + refresh chain proven at AE level. The dn name
-                // is network-independent; NOTHING is asserted about peers,
-                // metadata arrival, or progress.
+                // The poll loop never calls refreshStatuses() itself: the dn
+                // name can only arrive if the bootstrap's refresh chain
+                // (attach()'s wake-up + startPolling()'s timer) runs.
                 let addDecoded = decodeReply(
                     sendAE(handler, eventID: ScriptingAE.addMagnet, param: alpineMagnet))
                 let magnetID = addDecoded.value?.stringValue ?? ""
@@ -275,11 +191,10 @@ extension SelfTest {
                 ok = ok && magnetOK
 
                 // ---- check 3: stop-stopped-via-ae ----------------------------
-                // AE stop routes through the app-level Stop (saveResumeData
-                // + removeTorrent), so the row reads "Stopped" — a label only
-                // that path mints. Anti-vacuity: the pre-stop baseline is
-                // read and printed — the row must NOT already be "Stopped" (a
-                // fresh magnet never reads Stopped).
+                // AE stop routes through the app-level Stop
+                // (saveResumeData + removeTorrent) — "Stopped" is a label
+                // only that path mints. Anti-vacuity: the pre-stop baseline
+                // must NOT already be "Stopped".
                 let baselineRecords = decodeRecords(
                     decodeReply(sendAE(handler, eventID: ScriptingAE.list)).value)
                 let baselineLabel = baselineRecords
@@ -314,15 +229,10 @@ extension SelfTest {
                 ok = ok && stopOK
 
                 // ---- check 4: start-readd-via-ae -----------------------------
-                // AE start on the STOPPED row = the view model's re-add path
-                // (record + resume blob from the library store). Assertions:
-                // stopEnabled true (false ONLY for .stopped and nil-state
-                // rows — true proves the row is engine-held again and a
-                // refresh observed it) AND stateLabel != "Stopped" (the row
-                // left the stopped state). The specific state is NOT asserted
-                // — a re-added torrent may read checkingResumeData/queued/
-                // downloading (the default-flags window);
-                // stateLabel/startEnabled are evidence only.
+                // stopEnabled is false ONLY for .stopped and nil-state rows,
+                // so true proves the row is engine-held again. The specific
+                // state is NOT asserted — a re-added torrent may read
+                // checkingResumeData/queued/downloading.
                 let startDecoded = decodeReply(
                     sendAE(handler, eventID: ScriptingAE.start, param: magnetID))
                 var activeOK = false
@@ -351,13 +261,9 @@ extension SelfTest {
                 ok = ok && startOK
 
                 // ---- check 5: remove-gone-via-ae ------------------------------
-                // The record must exist BEFORE the remove (check 4 pinned it
-                // at this very id), or "empty" proves nothing. The remove
-                // drops the row synchronously, BUT a refresh pass that
-                // started before the remove can transiently re-add it — a
-                // later pass drops it once the torrent is gone from the
-                // session. The row's absence is therefore bounded-polled, not
-                // checked once.
+                // A refresh pass that started before the remove can
+                // transiently re-add the row — a later pass drops it — so
+                // the row's absence is bounded-polled, not checked once.
                 let removeDecoded = decodeReply(
                     sendAE(handler, eventID: ScriptingAE.remove, param: magnetID))
                 var rowGone = false
@@ -383,11 +289,9 @@ extension SelfTest {
                 ok = ok && removeOK
 
                 // ---- check 6: delete-files-via-ae -----------------------------
-                // The layout files were pre-created (anti-vacuity below);
-                // the AE remove-and-delete returns before the async
+                // The AE remove-and-delete returns before the async
                 // disk-thread deletion finishes, so the on-disk effect is
-                // bounded-polled — with existence evidence printed, not
-                // assumed.
+                // bounded-polled.
                 var presentProblems: [String] = []
                 var presentLabels: [String] = []
                 for (rel, size) in test1Files {
@@ -404,11 +308,8 @@ extension SelfTest {
                     handler, eventID: ScriptingAE.addTorrentFile, param: fileFixtureURL.path))
                 let fileID = fileAddDecoded.value?.stringValue ?? ""
 
-                // The added file must be VISIBLE through the AE `list` path
-                // with the fixture's exact displayName BEFORE the delete —
-                // the name arrives from the REAL engine's metadata through
-                // the record mapping, and the bounded poll (check 2's
-                // discipline) tolerates the refresh-chain latency.
+                // The displayName arrives from the real engine's metadata
+                // through the record mapping.
                 var fileRecordOK = false
                 var fileRecordSeen = "<none>"
                 var waitedFile = 0.0
@@ -426,9 +327,6 @@ extension SelfTest {
 
                 let fileDeleteDecoded = decodeReply(sendAE(
                     handler, eventID: ScriptingAE.removeAndDeleteFiles, param: fileID))
-                // The deletion is ASYNC on the disk thread, and the row drop
-                // shares check 5's removal-racing-a-refresh exposure — both
-                // effects are bounded-polled TOGETHER, never checked once.
                 var filesGone = false
                 var rowGoneAfterDelete = false
                 var waited4 = 0.0
@@ -469,9 +367,9 @@ extension SelfTest {
                 ok = ok && deleteOK
 
                 // ---- check 7: unknown-id-error (POSITIVE CONTROL) -------------
-                // The handler must dispatch, not answer everything: a bogus id
-                // returns an ERROR result — the view model's unknownTorrent
-                // guard surfacing through the executor into the AE envelope.
+                // The view model's unknownTorrent guard must surface through
+                // the executor as an error result, proving the handler
+                // dispatches rather than answering everything.
                 let unknownDecoded = decodeReply(
                     sendAE(handler, eventID: ScriptingAE.start, param: bogusID))
                 let unknownIDMentioned =
@@ -485,9 +383,6 @@ extension SelfTest {
                              + "mentionsID=\(boolText(unknownIDMentioned)) expected=true")
                 ok = ok && unknownOK
 
-                // Tear down: stop the refresh timer, stop the session, remove
-                // the temp dirs — nothing test-generated may outlive the
-                // scenario.
                 await viewModel.stopPolling()
                 await environment.stopSession()
                 try? FileManager.default.removeItem(at: tempDir)
@@ -498,9 +393,6 @@ extension SelfTest {
             outcome.value = ok
         }
 
-        // Main thread: pump the run loop so @MainActor work (the view model,
-        // the engine's event delivery, the AE handler's bridged awaits) can
-        // run, until the driving Task finishes.
         if !waitForMainActorFlag(scenarioFinished, timeout: 15) {
             report(scenario, "execution", passed: false,
                    detail: "scenario did not finish within 15s")

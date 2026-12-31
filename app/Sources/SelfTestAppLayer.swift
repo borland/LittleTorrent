@@ -1,42 +1,14 @@
 import Foundation
 
 // libraryScenario — new scenarios of this functionality go here, and get
-// registered in SelfTest.swift's registry. The pure app-layer legs retired
-// from this file are pinned by XCTest (app/Tests/); what remains here is
-// the one scenario that needs the REAL engine across a teardown/rebuild.
+// registered in SelfTest.swift's registry.
 
 extension SelfTest {
     /// `library`: the persisted torrent library survives a full engine
-    /// teardown/rebuild — the quit-path snapshot, the cross-instance read,
-    /// and the restore side — against the REAL LibTorrentEngine over temp
-    /// dirs. The GUI quit path (applicationShouldTerminate) and the process
-    /// boundary are proven interactively (osascript); what this scenario
-    /// pins is the machinery underneath: persist → stop → fresh engine
-    /// instance → restore, across THREE sessions, because Stop is the
-    /// app-level removal and its persistence story spans a restart too.
-    ///
-    /// Checks:
-    ///  1. `pause-canary` — after Pause the row must read `.paused`, NEVER
-    ///     `.queued`.
-    ///  2. `persist-paused` — record count/id/paused/autoManaged/name/
-    ///     source/savePath, read through a SECOND store instance, plus the
-    ///     resume blob on disk with size > 0.
-    ///  3. `restore-paused` — a fresh engine over the same resume dir
-    ///     restores exactly one row, settling on `.paused` with
-    ///     autoManaged false. No network dependence: a paused torrent with
-    ///     resume data settles deterministically.
-    ///  4. `stop-stopped` — Stop reads `.stopped` ACROSS a refresh pass
-    ///     (the stopped-row guards), the record (third store instance)
-    ///     carries stopped=true + paused=true, and the files stay on disk.
-    ///  5. `restore-stopped` — the stopped record restores WITHOUT an
-    ///     engine add and survives a refresh pass.
-    ///
-    /// Timing: three engine start/stops (~1 s each) + bounded polls (2.0 s
-    /// ceilings, typically resolving < 0.5 s) + the persist budget (2 s
-    /// cap) — worst case ~12 s, under the 15 s pump bound and the 20 s
-    /// watchdog; the ceilings are failure evidence only, never a pass
-    /// risk. Threading: the `waitForMainActorFlag` pattern, never
-    /// DispatchSemaphore.
+    /// teardown/rebuild across three sessions (pause, persist, restore,
+    /// stop, restore-stays-stopped), against the real engine over temp
+    /// dirs. Bounded-poll ceilings are failure evidence only, never a
+    /// pass risk.
     static func libraryScenario(_ scenario: String) -> Bool {
         guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
             report(scenario, "fixture-dir", passed: false,
@@ -74,8 +46,8 @@ extension SelfTest {
 
                 let id = try await vm.add(torrentData: fixtureData)
 
-                // Baseline first: the state before Pause must NOT already
-                // be .paused, or the canary would prove nothing.
+                // The state before Pause must NOT already be .paused, or
+                // the canary proves nothing.
                 var baselineOK = false
                 var baselineState = "nil"
                 var waited = 0.0
@@ -94,11 +66,9 @@ extension SelfTest {
                 }
                 try await vm.pause(id: id)
 
-                // Check 1: pause-canary — after Pause the row must read
-                // .paused, never .queued: Pause clears the auto-managed
-                // flag first (setAutoManage(false)), so libtorrent's state
-                // mapping can never read .queued here. This is the canary
-                // that pins pause semantics against the REAL engine.
+                // After Pause the row must read .paused, never .queued:
+                // Pause clears auto-manage first (setAutoManage(false)),
+                // so libtorrent's state mapping can never read .queued here.
                 var pauseOK = false
                 var pausedState = "nil"
                 waited = 0
@@ -118,15 +88,13 @@ extension SelfTest {
                              + "afterPauseState=[\(pausedState)] want paused waitedS=\(seconds(waited))")
                 ok = ok && canaryOK
 
-                // The quit-path snapshot (2 s budget cap — the blob is
-                // already on disk from the engine's auto-persist; the cap
-                // only bounds a non-responsive engine's alert).
+                // The 2 s cap only bounds a non-responsive engine's alert —
+                // the blob is already on disk from the engine's auto-persist.
                 let persisted = await vm.persistTorrentStates(resumeSaveBudget: 2)
 
                 // ---- Check 2: persist-paused (CROSS-INSTANCE read) ---------------
-                // A SECOND store instance over the same directory — the
-                // honest durability check: what instance 1 wrote is what
-                // instance 2 must read, with the exact asserted values.
+                // A second store instance: what instance 1 wrote is what
+                // instance 2 must read.
                 let store2 = TorrentLibraryStore(directory: resumeDir)
                 let loaded = store2.load()
                 let record = loaded.first
@@ -168,9 +136,8 @@ extension SelfTest {
                 let rowsAtRestore = await vm2.rows
                 let rowBack = rowsAtRestore.contains { $0.id == id }
 
-                // Check 3: restore-paused — the restored torrent must settle
-                // on .paused (its persisted state) — no peers required,
-                // deterministic.
+                // The restored torrent must settle on .paused (its
+                // persisted state) — deterministic, no peers required.
                 var restorePausedOK = false
                 var restoreAutoManaged: Bool?
                 var restoreState = "nil"
@@ -202,26 +169,13 @@ extension SelfTest {
                              + "waitedS=\(seconds(waited))")
                 ok = ok && restoreOK
 
-                // Check 4: stop-stopped — Stop on the restored torrent:
-                // saveResumeData + removeTorrent. The row must read
-                // .stopped ACROSS a refresh pass (the stopped-row guards —
-                // the torrent is gone from the engine; a generic pass would
-                // drop the row), and the record (read through a THIRD store
-                // instance) must carry stopped=true + paused=true.
-                //
-                // File-keeping proof: a snapshot of saveDir's RECURSIVE
-                // contents is taken BEFORE the stop, and the after-set must
-                // be a SUPERSET of it — Stop deletes nothing that was there.
-                // NON-VACUITY fixture: a real file is pre-written into
-                // saveDir BEFORE the snapshot, so the subset check has a
-                // guaranteed member even when the torrent's own files were
-                // never allocated (a torrent paused before its first check
-                // may hold none — a bare subset check over an empty dir
-                // would pass without proving anything). An engine that
-                // deleted the save dir's contents on a deleteFiles:false
-                // removal drops the fixture and fails this check. The
-                // deleteFiles:false pass-through itself is unit-pinned
-                // (FakeEngine records the flag).
+                // Stop reads .stopped ACROSS a refresh pass (the stopped-row
+                // guards: the torrent is gone from the engine, so a generic
+                // pass would drop the row). File-keeping proof: the after-set
+                // of saveDir contents must be a superset of the pre-stop
+                // snapshot. The pre-written fixture file guarantees the
+                // subset check a member even when the torrent allocated no
+                // files — over an empty dir the check would be vacuous.
                 let saveDirContents = {
                     guard let enumerator = FileManager.default.enumerator(
                         at: saveDir, includingPropertiesForKeys: nil)
@@ -254,17 +208,11 @@ extension SelfTest {
                 let stoppedRecord = store3.load().first
                 let filesAfterStop = saveDirContents()
                 let nothingDeleted = filesBeforeStop.isSubset(of: filesAfterStop)
-                // The fixture's own survival, named explicitly (the subset
-                // rule already covers it — this makes the evidence read it).
-                // fileExists, NOT a set-membership check: the enumerator
-                // hands back symlink-RESOLVED paths (/private/var/... under
-                // TMPDIR's /var symlink) while keepFile.path is the raw
-                // form — neither resolvingSymlinksInPath nor
-                // standardizingPath resolves the LEADING symlink on this
-                // host (probed), so membership would compare
-                // two different spellings of the same path. fileExists
-                // is format-independent; the subset rule (both sides from
-                // the enumerator, one spelling) stays the broader proof.
+                // fileExists, NOT set membership: the enumerator hands back
+                // symlink-resolved paths (/private/var/...) while
+                // keepFile.path is the raw form, and no path API resolves
+                // the leading symlink here — membership would compare two
+                // spellings of the same path.
                 let fixtureSurvived = FileManager.default.fileExists(
                     atPath: keepFile.path)
                 let stopOK = stopStoppedOK
@@ -286,9 +234,6 @@ extension SelfTest {
                 await engine2.stop()
 
                 // ---- Session 3: FRESH engine, restore-stays-stopped ----------------
-                // The stopped record must restore as a .stopped ROW WITHOUT
-                // an engine add (restart-stays-stopped), and a refresh pass
-                // must not drop or overwrite it (the guards again).
                 let engine3 = LibTorrentEngine()
                 try await engine3.start(settings: SessionSettings(
                     savePath: saveDir, resumeDirectory: resumeDir))
@@ -320,12 +265,9 @@ extension SelfTest {
                              + "survivedRefresh=[\(boolText(survivedRefresh))] want true")
                 ok = ok && stoppedRestoreOK
 
-                // Cleanup (NOT a reported check — the remove-drops-record-
-                // and-blob leg is pinned by XCTest): drop the stopped row
-                // through the view model so the session ends clean before
-                // teardown. On a stopped row this exercises the
-                // remove-on-stopped path (the engine call is skipped — a
-                // throw there fails the scenario via the catch).
+                // Not a reported check (pinned by XCTest). On a stopped row
+                // the engine call is skipped — a throw there fails the
+                // scenario via the catch.
                 try await vm3.remove(id: id, deleteFiles: false)
 
                 await engine3.stop()
@@ -337,9 +279,6 @@ extension SelfTest {
             outcome.value = ok
         }
 
-        // Main thread: pump the run loop so @MainActor work (the view model
-        // and the engine's event delivery) can run, until the driving Task
-        // finishes.
         if !waitForMainActorFlag(scenarioFinished, timeout: 15) {
             report(scenario, "execution", passed: false,
                    detail: "scenario did not finish within 15s")

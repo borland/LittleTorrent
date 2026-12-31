@@ -1,68 +1,43 @@
-// LittleTorrent — app layer: status-pill mapping.
+// LittleTorrent — app layer: status-pill mapping (pure Foundation; the
+// SwiftUI resolution lives in Theme.swift's `PillTint.color`).
 //
-// Boundary discipline: app/Sources/UI/ — pure Foundation only (the SwiftUI
-// color resolution lives in Theme.swift's `PillTint.color` extension); no
-// bridge, no engine, no views.
-//
-// The mapping table lives in `StatusPill.forState` below (exhaustive over
-// the frozen `TorrentState` enum). Rationale for the non-obvious choices:
-//  - downloading gets the brand accent: it marks the PRIMARY activity
-//    state. Seeding gets system green — the universal torrent-client
-//    convention for "complete, uploading".
+// Rationale for the non-obvious choices:
 //  - `.stopped` uses stop.circle, deliberately NOT pause.circle — that
-//    glyph now means "held IN the engine". Held states (paused/stopped/
-//    queued) stay .secondary: quiet chrome; color is reserved for real
-//    network transfer.
+//    glyph means "held IN the engine". Color is reserved for real network
+//    transfer; held states stay .secondary.
 //  - `.checking`/`.checkingResumeData` map alike, mirroring
-//    `TorrentStatusFilter.checking`, which already treats the two as one
-//    bucket (AppPreferences.swift).
-//  - `.fetchingMetadata` uses a down-arrow onto a doc — distinguishes it
-//    from piece downloading without borrowing the accent.
-//  - `.moving` uses the horizontal transfer glyph over the busier
-//    four-direction "move" glyph — visual lightness in the status column.
-//  - A `nil` row state (no refresh has observed one) has NO pill: the row
-//    keeps the em-dash placeholder text (`RowPresentation.unknownStateText`)
-//    — "unknown is not a guess".
-// There is NO error-ish state to map: the frozen `TorrentState` enum has
-// no error case (Engine/TorrentStatus.swift) — the absence is deliberate,
-// not an omission.
+//    `TorrentStatusFilter.checking` (AppPreferences.swift), which treats
+//    the two as one bucket.
+//  - A `nil` row state (unobserved) has no pill — unknown is not a guess.
 //
-// Symbol availability: every SF Symbol name was probed against this host's
-// AppKit (NSImage(systemSymbolName:) non-nil) before being pinned — a
-// missing symbol renders as an empty box, so the probe is the positive
-// control.
+// Every SF Symbol name was probed against this host's AppKit before being
+// pinned — a missing symbol renders as an empty box.
 
 import Foundation
 
 // MARK: - Tint vocabulary
 
-/// The pure tint vocabulary for status pills. Kept as an ENUM (not a
-/// `Color`) so the mapping stays unit-testable without a window; the
-/// SwiftUI resolution lives in Theme.swift's `PillTint.color`.
+/// Kept as an enum (not a `Color`) so the mapping is unit-testable
+/// without a window.
 enum PillTint: Hashable {
-    /// The brand accent (asset catalog `AccentColor` — light #0E8F7B,
-    /// dark #25C7A8): the primary activity state (downloading).
+    /// Brand accent: the primary activity state (downloading).
     case accent
     /// System green: seeding (the torrent-client convention).
     case green
-    /// System secondary label color: held and transitional states —
-    /// quiet chrome, the symbol carries the distinction.
+    /// Quiet chrome for held/transitional states; the symbol carries the
+    /// distinction.
     case secondary
 }
 
 // MARK: - The pill
 
-/// One status pill: the SF Symbol name + the tint vocabulary entry.
 /// Equatable/Hashable so tests can pin the mapping as values.
 struct StatusPill: Equatable, Hashable {
-    /// The SF Symbol name (probed available on this host).
     let systemImage: String
-    /// The pill's tint (see `PillTint` for the per-state rationale).
     let tint: PillTint
 
-    /// The pill for a torrent state. The switch over `TorrentState` is
-    /// exhaustive BY CONSTRUCTION: a new state added to the frozen Engine
-    /// enum fails the build here, forcing a deliberate mapping decision.
+    /// The switch over `TorrentState` is exhaustive by construction: a
+    /// new state fails the build here, forcing a deliberate mapping.
     static func forState(_ state: TorrentState) -> StatusPill {
         switch state {
         case .downloading:
@@ -99,8 +74,7 @@ struct StatusPill: Equatable, Hashable {
 // MARK: - Row wiring
 
 extension TorrentRow {
-    /// The row's status pill, or `nil` while no refresh has observed a
-    /// state — the view then keeps the em-dash placeholder text; an
-    /// unknown is not a guess.
+    /// nil while no state has been observed; the view keeps the em-dash
+    /// placeholder text.
     var statusPill: StatusPill? { state.map(StatusPill.forState) }
 }

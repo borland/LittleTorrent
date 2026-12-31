@@ -2,29 +2,18 @@ import AppKit
 import XCTest
 @testable import LittleTorrent
 
-// Dock badge: three layers at the right seam — the PURE text derivation
-// (`DockBadgeText`: both-zero -> nil, one-sided -> that side's line, both
-// -> two lines; every segment reuses `RowPresentation.speedText` so the
-// badge can never diverge from row/footer text), the controller over a
-// RECORDING fake tile (dedupe, hide-on-zero, show-on-nonzero,
-// filter-independence, synchronous first evaluation, detach
-// no-resurrection), the wiring proof that badge updates ride the
-// view model's EXISTING rows publisher with NO direct refresh() call and
-// NO timer, and the GEOMETRY pins (font size >= 150% of the original
-// derivation, band stays a strip not a tile takeover, longest realistic
-// strings fit the tile width under mild condensing).
+// Dock badge: the pure text derivation (DockBadgeText), the controller
+// over a RECORDING fake tile (dedupe, hide-on-zero, filter-independence,
+// synchronous first evaluation, detach no-resurrection), and the geometry
+// pins. Badge updates ride the view model's EXISTING rows publisher — no
+// direct refresh() call, no timer.
 //
-// 🔴 Test isolation: NO test touches the real dock. The controller tests
-// inject the recording fake; the production wiring is guarded off the
-// test path (PreferencesHolder.isTestPath — a hosted XCTest run launches
-// the REAL app, so a test-driven torrent must never mutate the real dock
-// icon). The real tile is never probed: unlike the sleep runner's light
-// probe, a dock probe would VISIBLY mutate the user's real dock icon from
-// inside the test process. Structural proof + the user's eyeball is the
-// documented ceiling (TCC blocks screenshots/UI scripting here).
-//
-// Every UserDefaults touch is an ephemeral `UserDefaults(suiteName:)`
-// suite — never `.standard`.
+// Test isolation: NO test touches the real dock — the controller tests
+// inject the recording fake, and the production wiring is guarded off the
+// test path. The real tile is never probed: a dock probe would VISIBLY
+// mutate the user's real dock icon from inside the test process. Every
+// UserDefaults touch is an ephemeral `UserDefaults(suiteName:)` suite —
+// never `.standard`.
 
 // MARK: - Recording fake tile
 
@@ -75,7 +64,7 @@ final class DockBadgeTests: XCTestCase {
 
     private let savePath = URL(fileURLWithPath: "/tmp/lt-xctest-dock-badge")
 
-    // MARK: 1. The pure text derivation
+    // MARK: The pure text derivation
 
     func testBadgeTextHiddenWhenBothRatesZero() {
         // Negative inputs are defensive (the engine never reports them) —
@@ -130,7 +119,7 @@ final class DockBadgeTests: XCTestCase {
                        "↓ 1 B/s")
     }
 
-    // MARK: 2/3. The controller over a real view model + fake tile
+    // MARK: The controller over a real view model + fake tile
 
     /// A REAL view model (FakeEngine) + recording tile — the production
     /// wiring's shape, minus the process-wide holder.
@@ -168,8 +157,7 @@ final class DockBadgeTests: XCTestCase {
     @MainActor
     func testIdleLibrarySetsNoBadgeAtAll() async throws {
         // An idle library's first evaluation dedupes against the initial
-        // hidden state: ZERO tile calls — the tile isn't even asked to
-        // clear what was never shown.
+        // hidden state: ZERO tile calls.
         let wired = try makeWiredController()
         wired.controller.start()
         // Let any scheduled sink Task land — it must stay a no-op.
@@ -181,10 +169,9 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testBadgeUpdatesRideTheRowsPublisherWithNoTimer() async throws {
-        // 🔴 The no-new-timer proof: updates ride the EXISTING refresh
-        // path only — no direct controller.refresh(), no timer (the
-        // controller owns none — structural). A mutation that drops the
-        // rows subscription fails here, by name.
+        // Updates ride the EXISTING refresh path only — no direct
+        // refresh(), no timer. A mutation that drops the rows
+        // subscription fails here, by name.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -228,10 +215,9 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testSameRatesTwiceIsOneCall() async throws {
-        // 🔴 The dedupe pin: a row change that does NOT change the rates
-        // (a rename) still fires the publisher, but the identical string
-        // must not re-call the tile. A mutation that drops the dedupe
-        // fails here, by name.
+        // A row change that does NOT change the rates (a rename) still
+        // fires the publisher, but the identical string must not re-call
+        // the tile.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -264,9 +250,7 @@ final class DockBadgeTests: XCTestCase {
     @MainActor
     func testHideOnZeroClearsExactlyOnce() async throws {
         // Rates fall to zero -> EXACTLY ONE clear; further zero-rate
-        // evaluations add none (the dedupe again). A mutation that drops
-        // the nil branch of DockBadgeText.text (showing "↓ 0 B/s") fails
-        // here.
+        // evaluations add none (the dedupe again).
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -300,9 +284,9 @@ final class DockBadgeTests: XCTestCase {
 
     @MainActor
     func testFilterChangesNeverTouchTheBadge() async throws {
-        // 🔴 The GLOBAL-STATE seam: the controller reads `globalTotals`
-        // (rows), NEVER visibleRows — a filter that hides every torrent
-        // must NOT touch the badge (the transfers are still running).
+        // The controller reads globalTotals (rows), NEVER visibleRows —
+        // a filter that hides every torrent must NOT touch the badge (the
+        // transfers are still running).
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -331,8 +315,7 @@ final class DockBadgeTests: XCTestCase {
     @MainActor
     func testDetachTearsDownAndPreventsResurrection() async throws {
         // Detach tears the tile down ONCE (idempotent), and a later
-        // evaluation — direct OR through a publisher Task scheduled before
-        // the cancel — must NOT resurrect the badge.
+        // evaluation must NOT resurrect the badge.
         let wired = try makeWiredController()
         wired.controller.start()
         let id = try await wired.viewModel.add(
@@ -355,8 +338,7 @@ final class DockBadgeTests: XCTestCase {
 
         // The rate moves AFTER teardown so the derived string DIFFERS —
         // only the no-resurrection GUARD (not the dedupe) can keep the
-        // tile quiet; a same-string re-evaluation would be deduped even
-        // with the guard removed.
+        // tile quiet.
         torrent?.setStatus(makeFakeStatus(
             name: "downloader", state: .downloading,
             downloadRate: 524_288, uploadRate: 0))
@@ -400,17 +382,14 @@ final class DockBadgeTests: XCTestCase {
         wired.controller.detach()
     }
 
-    // MARK: 4. The badge geometry — size, band proportion, width fit
+    // MARK: The badge geometry — size, band proportion, width fit
 
     func testBadgeFontSizeIsAtLeast150PercentOfTheOriginalDerivation() {
-        // The size pin, written against the ORIGINAL inline derivation
-        // (max(8, H*0.15) * 0.85) as literals: reverting any factor of
-        // DockBadgeGeometry toward the old trio fails here, by name.
-        // Heights start at 56: the >= 150% guarantee only holds above
-        // ~53.4 pt (8 / 0.15), where the ORIGINAL derivation still scales
-        // with the factor — below that it clamps at its 8 pt floor while
-        // the new one keeps scaling, so the ratio dips under 1.5 there.
-        // Real dock tiles (~64-128 pt, system-set) are all above the line.
+        // Written against the ORIGINAL inline derivation
+        // (max(8, H*0.15) * 0.85) as literals: reverting any factor fails
+        // here. Heights start at 56: the >= 150% guarantee only holds
+        // above ~53.4 pt, where the original still scales with the factor;
+        // real dock tiles (~64-128 pt) are all above the line.
         for height: CGFloat in [56, 64, 96, 128, 192, 256] {
             let original = max(8.0, height * 0.15) * 0.85
             XCTAssertGreaterThanOrEqual(
@@ -422,10 +401,9 @@ final class DockBadgeTests: XCTestCase {
     }
 
     func testBadgeBandStaysABandNotATileTakeover() {
-        // The look contract: the band stays a strip at the bottom of the
-        // tile (~54% of it for two lines at the current factors). A factor
-        // of 0.30 (2x the old 0.15) would push it to ~72% — a full
-        // takeover — and anything past 55% fails here, by name.
+        // The band stays a strip at the bottom of the tile (~54% for two
+        // lines at the current factors); a factor of 0.30 would push it to
+        // ~72% — a full takeover.
         for height: CGFloat in [36, 48, 56, 64, 96, 128, 256] {
             let twoLines = DockBadgeGeometry.bandHeight(
                 tileHeight: height, lineCount: 2)
@@ -441,11 +419,9 @@ final class DockBadgeTests: XCTestCase {
     }
 
     func testLongestRealisticStringsFitTheTileWidthWithMildCondensing() {
-        // The fit pin: the longest realistic badge line (12 chars —
-        // "↓ 999.9 MB/s" and friends, the formatter's widest outputs) at
-        // the NEW font size must land inside the tile width once
-        // condensed, and the condensing must stay mild (>= 0.7x) so the
-        // glyphs remain readable — a squashed string is unreadable chrome.
+        // The longest realistic badge line (12 chars) at the NEW font size
+        // must fit the tile width once condensed, and the condensing must
+        // stay mild (>= 0.7x) — a squashed string is unreadable chrome.
         let longest = ["↓ 999.9 MB/s", "↑ 999.9 MB/s",
                        "↓ 1023 B/s", "↑ 340.0 KB/s"]
         for height: CGFloat in [48, 64, 96, 128, 256] {
@@ -467,9 +443,8 @@ final class DockBadgeTests: XCTestCase {
     }
 
     func testTextScaleFitCondensesOnlyWhenTheLineExceedsTheTile() {
-        // The condense valve's semantics: at-or-under the tile width the
-        // scale is exactly 1.0 (no gratuitous squashing); over it, the
-        // exact fit fraction.
+        // At-or-under the tile width the scale is exactly 1.0 (no
+        // gratuitous squashing); over it, the exact fit fraction.
         XCTAssertEqual(DockBadgeGeometry.textScaleFit(textWidth: 40,
                                                       tileWidth: 128), 1.0)
         XCTAssertEqual(DockBadgeGeometry.textScaleFit(textWidth: 128,

@@ -2,28 +2,13 @@ import AppKit
 import XCTest
 @testable import LittleTorrent
 
-// The brand accent color — light #0E8F7B, dark #25C7A8 — pinned EXACTLY
-// against the asset catalog source: sRGB components round-tripped through
-// byte values (round(component * 255) == the exact hex byte), so a
-// hand-edited or "close enough" component fails here.
-//
-// The runtime-resolution test is the positive control for string-based
-// catalog lookup: hosted XCTest runs inside the app process, so
-// `NSColor(named:)` non-nil proves the compiled catalog carries the set
-// under `Theme.accentColorName` — a rename drift fails here instead of
-// silently falling back at runtime.
-//
-// Limitation: which appearance the system picks at draw time is
-// environment-dependent, so the per-appearance components are pinned
-// against the catalog source rather than through NSColor; the NSColor
-// check proves resolution, not appearance selection.
+// The accent color is pinned against the asset catalog source: components
+// round-tripped through round(component * 255) catch any drift. Which
+// appearance the system picks at draw time is environment-dependent, so the
+// NSColor check proves resolution, not appearance selection.
 
 final class ThemeTests: XCTestCase {
 
-    // MARK: Catalog location + parsing helpers
-
-    /// Located relative to THIS test file's source path — the tests run
-    /// from the repo checkout, so the source tree is the addressable truth.
     private var catalogURL: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -61,8 +46,7 @@ final class ThemeTests: XCTestCase {
                 try component("blue"), try component("alpha"), colorSpace)
     }
 
-    /// Light = the entry with no appearances key; dark = the
-    /// luminosity/dark appearance entry.
+    /// Light = the entry with no appearances key.
     private func splitAppearances(
         _ colors: [[String: Any]]
     ) throws -> (light: [String: Any], dark: [String: Any]) {
@@ -80,14 +64,13 @@ final class ThemeTests: XCTestCase {
         return (light, dark)
     }
 
-    // MARK: The exact hex pin
+    // MARK: exact hex pin
 
     func testAccentCatalogPinsExactHex() throws {
         let colors = try loadCatalog()
         let (light, dark) = try splitAppearances(colors)
 
-        // The byte round-trip is the exactness pin: a component drifted by
-        // even 1/510 changes the rounded byte.
+        // A component drifted by 1/510 changes the rounded byte.
         let lightCS = try components(of: light)
         XCTAssertEqual(lightCS.colorSpace, "srgb")
         XCTAssertEqual(Int((lightCS.red * 255).rounded()), 0x0E,
@@ -108,20 +91,15 @@ final class ThemeTests: XCTestCase {
                        "dark blue must be #A8")
         XCTAssertEqual(darkCS.alpha, 1.0, "dark alpha must be 1")
 
-        // The appearances must DIFFER — a catalog that duplicated light
-        // into dark would pass the per-entry checks above. Per-component
-        // because tuples aren't Equatable.
+        // A catalog duplicating light into dark would pass the per-entry
+        // checks above. Per-component because tuples aren't Equatable.
         XCTAssertFalse(
             lightCS.red == darkCS.red && lightCS.green == darkCS.green
                 && lightCS.blue == darkCS.blue,
             "light and dark appearances must not be identical")
     }
 
-    // MARK: The name contract + runtime resolution
-
     func testAccentColorNameMatchesTheCatalogSet() throws {
-        // The single string the scene tint and the downloading pill resolve
-        // through; the colorset directory must carry it.
         XCTAssertEqual(Theme.accentColorName, "AccentColor")
         let setDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

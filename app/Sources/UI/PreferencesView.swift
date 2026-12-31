@@ -1,61 +1,24 @@
-// LittleTorrent — app layer: the preferences window.
+// LittleTorrent — app layer: the preferences window. UI code here must
+// never name a bridge type.
 //
-// Boundary discipline: this lives in app/Sources/UI/ and must
-// never name a bridge type — only EngineLibtorrent/ touches the bridge.
-// It names only the preferences model/store, AppKit/SwiftUI platform
-// APIs, and AppEnvironment's nil-safe Downloads resolution.
+// Sections: Save location / Prevent sleep / Torrent queue / Default
+// handler / Licenses. Changes persist immediately through the shared
+// PreferencesModel's owned-field mutations (merge-on-write). Queue
+// changes apply to the running session immediately (libtorrent re-runs
+// its queue manager on the settings change) — no restart.
 //
-// The section order is Save location / Prevent sleep / Torrent queue /
-// Default handler / Licenses. The save-location section is a control
-// choosing "Ask each time" vs "Save to folder" (the current path shown +
-// a Choose… button opening a folder NSOpenPanel). Changes persist
-// immediately through the shared PreferencesModel's owned-field mutation
-// (`update(saveLocation:)` — merge-on-write, the single-source-of-truth
-// resolution). Kept minimal: preferences, not a settings framework.
-//
-// The Licenses section:
-// a "Licenses" button opening a sub-dialog (a .sheet — the house pattern
-// the default-handler result sheet established; "sub-dialog" reads
-// naturally as a sheet on the settings window) with the bundled
-// licenses-full.txt in a big scrollable READONLY text view (Licenses.swift
-// for the loading seam; the sheet never claims licenses it could not
-// load).
-//
-// The Default handler section:
-// the controls — a button asking LaunchServices to
-// make LittleTorrent the default for magnet: links and .torrent files,
-// with a result sheet reporting what the system ACTUALLY did
-// (DefaultHandlerRegistration — ask + read back + honest report; see
-// that file's header for the platform research behind the design).
-//
-// The Torrent queue section: TWO independent controls (downloads /
-// seeds), each an "Unlimited" toggle beside a stepper. The engine truth
-// the UI states: changes apply IMMEDIATELY to the running session
-// (libtorrent re-runs its queue manager on the settings change — the
-// TorrentEngine.setQueueLimits doc carries the source citations), so the
-// section says so rather than promising a restart. No AE exposure.
-//
-// The window binds to the process-wide SINGLE instance
-// (PreferencesHolder.shared) — the same one the bootstrap and the GUI add
-// rule (guiSaveFolder) use. Non-sandboxed: the panel's
-// chosen URL is directly usable — NO security-scoped bookmarks.
+// The window binds to the process-wide single instance
+// (PreferencesHolder.shared). Non-sandboxed: the panel's chosen URL is
+// directly usable — no security-scoped bookmarks.
 
 import AppKit
 import SwiftUI
 
 // MARK: - Preferences window content
 
-/// The Settings scene's content (standard ⌘,): the save-location section
-/// bound to the shared preferences instance, the sleep-prevention section,
-/// the torrent-queue section, the default-handler section, and the
-/// licenses section (a sub-dialog sheet, no
-/// persisted field: the licenses are static bundle content).
 struct PreferencesView: View {
     var body: some View {
-        // The shared instance. The Settings scene never opens on a test
-        // path (the holder exists there too — over the ephemeral suite —
-        // but nothing opens the window); the nil branch keeps the view
-        // total for the holder-nil case (PreferencesHolder's doc).
+        // The nil branch keeps the view total for the holder-nil case.
         Group {
             if let holder = PreferencesHolder.shared {
                 VStack(alignment: .leading, spacing: 24) {
@@ -80,17 +43,11 @@ struct PreferencesView: View {
 
 // MARK: - Save-location section
 
-/// The save-location controls: the mode picker ("Ask each time" vs "Save
-/// to folder") and, in folder mode, the current path + a Choose… button.
-/// Every change goes through `PreferencesModel.update(saveLocation:)` —
-/// publish + persist immediately (the model's owned field; the toolbar's
-/// filter/sort fields are never touched by this window).
 private struct SaveLocationSection: View {
     @ObservedObject var model: PreferencesModel
 
-    /// Radio-control proxy for the mode. `SaveLocation` carries a URL
-    /// payload, so it cannot serve directly as a Picker tag — the picker
-    /// binds to the mode and the binding translates to/from the payload.
+    /// `SaveLocation` carries a URL payload, so it cannot serve directly
+    /// as a Picker tag — this proxy translates to/from it.
     private enum Mode: Hashable {
         case ask
         case folder
@@ -105,10 +62,7 @@ private struct SaveLocationSection: View {
                 Text("Save to folder").tag(Mode.folder)
             }
             .pickerStyle(.radioGroup)
-            // The current path is shown (and re-choosable) only in folder
-            // mode — under ask-each-time the GUI add path presents the
-            // chooser per add (`guiSaveFolder`), so there is no fixed
-            // folder to display.
+            // No fixed folder to display under ask-each-time.
             if case let .folder(url) = model.preferences.saveLocation {
                 HStack {
                     Text(url.path)
@@ -122,10 +76,8 @@ private struct SaveLocationSection: View {
         }
     }
 
-    /// Mode ↔ save-location translation. Selecting "Ask each time"
-    /// persists `.askEachTime`; selecting "Save to folder" keeps the
-    /// current folder, or lands on the default (Downloads) when the
-    /// user was on ask-each-time — refined with Choose….
+    /// Selecting "Save to folder" keeps the current folder, or lands on
+    /// the default (Downloads) when the user was on ask-each-time.
     private var modeBinding: Binding<Mode> {
         Binding(
             get: {
@@ -146,12 +98,9 @@ private struct SaveLocationSection: View {
             })
     }
 
-    /// The folder chooser (non-sandboxed — the chosen URL is
-    /// directly usable, no security-scoped bookmarks). Non-modal `begin`
-    /// (a modal panel stacked on the Settings window would
-    /// fight the window's own modal session); the completion handler hops
-    /// back to the main actor for the model update. Cancelling is a silent
-    /// no-op (the user changed their mind).
+    /// Non-modal `begin` — a modal panel stacked on the Settings window
+    /// would fight the window's own modal session. Cancelling is a silent
+    /// no-op.
     @MainActor
     private func chooseFolder() {
         let panel = NSOpenPanel()
@@ -177,20 +126,9 @@ private struct SaveLocationSection: View {
 
 // MARK: - Sleep-prevention section
 
-/// The "Prevent sleep" combo (`SleepPreventionMode.menuLabel`), a
-/// MENU-style picker. Every change goes through
-/// `PreferencesModel.update(sleepPreventionMode:)` — the window's owned
-/// field, merge-on-write (the toolbar's filter/sort fields and the list
-/// view's column widths are never touched by this window).
-///
-/// What the setting DOES (SleepPrevention.swift): a process-wide watcher
-/// holds an NSProcessInfo activity assertion — `[.background,
-/// .idleSystemSleepDisabled]`, the minimum combination that keeps the
-/// SYSTEM awake — while the selected condition holds over the FULL library
-/// (display filters never affect it), with the main window closed included.
-/// The DISPLAY may still sleep: the setting keeps the COMPUTER
-/// awake, not the screen (the SDK's separate idle-DISPLAY bit is
-/// deliberately not set — see SystemSleepAssertionRunner's citation).
+/// The setting keeps the COMPUTER awake, not the screen — the SDK's
+/// separate idle-display bit is deliberately not set (see
+/// SystemSleepAssertionRunner).
 private struct SleepPreventionSection: View {
     @ObservedObject var model: PreferencesModel
 
@@ -217,33 +155,12 @@ private struct SleepPreventionSection: View {
 
 // MARK: - Torrent-queue section
 
-/// The "Torrent queue" controls: TWO INDEPENDENT limits (mixing them —
-/// e.g. 10 downloads and 1 seed — only makes sense if the controls are
-/// independent), one row each:
-///  - an "Unlimited" toggle — the engine's true semantics (libtorrent's
-///    documented -1 sentinel, settings_pack.hpp @ 87b77c0:1403), not a
-///    clamped stand-in; unlimited is checked by DEFAULT for seeds and
-///    unchecked (3) for downloads — the documented defaults in
-///    AppPreferences.queueLimits (the one place they live);
-///  - a stepper (1...QueueLimitPolicy.maximum), shown only when Unlimited
-///    is OFF.
-///
-/// Every change goes through BOTH halves of the apply path:
-///  1. `PreferencesModel.update(queueLimits:)` — the window's owned field,
-///     merge-on-write (persisted immediately, other holders untouched);
-///  2. `AppSessionHolder.applyQueueLimits(_:)` — the LIVE session applies
-///     the new limits at once (libtorrent re-runs its queue manager on the
-///     settings change — the engine's `setQueueLimits` doc carries the
-///     source citations). The caption states this truth; no restart is
-///     involved. If the session is not up (bootstrap failed), the apply is
-///     a no-op and the persisted value applies at the next launch
-///     (AppSessionHolder.applyQueueLimits' doc).
-///
-/// Turning Unlimited OFF lands the stepper on the field's documented
-/// default when one exists (downloads: 3, via `AppPreferences()` — the
-/// single-source default) and otherwise on the policy minimum (seeds'
-/// documented default IS unlimited, so there is no numeric default to
-/// land on).
+/// Two independent limits, each an "Unlimited" toggle beside a stepper
+/// (shown only when Unlimited is off). Every change goes through BOTH
+/// halves of the apply path: `PreferencesModel.update(queueLimits:)`
+/// (persist) and `AppSessionHolder.applyQueueLimits(_:)` (live session —
+/// no restart). If the session is not up, the apply is a no-op and the
+/// persisted value applies at the next launch.
 private struct QueueLimitsSection: View {
     @ObservedObject var model: PreferencesModel
 
@@ -268,8 +185,6 @@ private struct QueueLimitsSection: View {
         }
     }
 
-    /// One limit's row: label, Unlimited toggle, and (only when the limit
-    /// is numeric) the stepper.
     private func limitRow(title: String, limits: QueueLimits, isDownloads: Bool) -> some View {
         let unlimited = isDownloads ? limits.maxActiveDownloads == nil
                                     : limits.maxActiveSeeds == nil
@@ -292,9 +207,8 @@ private struct QueueLimitsSection: View {
         }
     }
 
-    /// The stepper's displayed value for a limit: the persisted numeric
-    /// value, else the documented default when one exists (downloads),
-    /// else the policy minimum (seeds — its default IS unlimited).
+    /// The persisted numeric value, else the documented default when one
+    /// exists, else the policy minimum (seeds' default IS unlimited).
     private func numericValue(isDownloads: Bool, limits: QueueLimits) -> Int {
         let current = isDownloads ? limits.maxActiveDownloads : limits.maxActiveSeeds
         if let current { return current }
@@ -319,9 +233,8 @@ private struct QueueLimitsSection: View {
     }
 
     private func setNumeric(isDownloads: Bool, _ value: Int) {
-        // Clamp on write — the stepper's range already bounds it; this is
-        // the belt-and-braces for any other producer (the load path
-        // sanitizes independently, QueueLimitPolicy).
+        // Belt-and-braces for any producer other than the stepper (the
+        // load path sanitizes independently).
         let clamped = min(max(value, QueueLimitPolicy.minimum), QueueLimitPolicy.maximum)
         var newLimits = model.preferences.queueLimits
         if isDownloads {
@@ -332,8 +245,6 @@ private struct QueueLimitsSection: View {
         apply(newLimits)
     }
 
-    /// The section's single apply point: persist through the owned-field
-    /// mutation, then hand the SAME value to the live session.
     private func apply(_ newLimits: QueueLimits) {
         model.update(queueLimits: newLimits)
         Task { @MainActor in
@@ -344,23 +255,15 @@ private struct QueueLimitsSection: View {
 
 // MARK: - Default-handler section
 
-/// The "Default handler" controls: one button asking LaunchServices to
-/// make LittleTorrent the default for magnet: links and .torrent files,
-/// and a result sheet reporting what the system ACTUALLY did per kind
-/// (DefaultHandlerRegistration's ask + read-back report — the button
-/// never claims a registration the read-back does not confirm).
-///
-/// Why a button and not an automatic thing: the app's Info.plist
-/// declarations (project.yml) already make it a CANDIDATE for both
-/// kinds at every launch; the button is the sanctioned ask-the-system
-/// step (the macOS 12+ NSWorkspace setters — see
-/// DefaultHandlerRegistration.swift's header for the platform research).
+/// A button asking LaunchServices to make LittleTorrent the default; the
+/// Info.plist declarations already make the app a candidate at every
+/// launch — the button is the sanctioned ask-the-system step (see
+/// DefaultHandlerRegistration.swift's header).
 private struct DefaultHandlerSection: View {
-    /// The latest report, or nil (nothing invoked yet). Drives the sheet.
+    /// Drives the sheet.
     @State private var report: DefaultHandlerReport?
-    /// Guards against double invocation while a report is in flight (the
-    /// set-calls may defer until an asynchronous user-consent prompt —
-    /// the SDK's documented behavior).
+    /// Guards double invocation while a report is in flight — the
+    /// set-calls may defer until an asynchronous user-consent prompt.
     @State private var isRegistering = false
 
     var body: some View {
@@ -382,17 +285,14 @@ private struct DefaultHandlerSection: View {
             }
             .disabled(isRegistering)
         }
-        // The result sheet: the honest per-kind report plus the manual
-        // route when the system kept its own choice.
         .sheet(item: $report) { report in
             DefaultHandlerReportSheet(report: report)
         }
     }
 }
 
-/// The registration result sheet: one line per item kind (magnet links /
-/// .torrent files), then — when LittleTorrent is not (yet) the default
-/// for a kind — the manual fallback route, stated honestly.
+/// The registration result sheet: one line per item kind, then the
+/// manual fallback route when LittleTorrent is not (yet) the default.
 private struct DefaultHandlerReportSheet: View {
     let report: DefaultHandlerReport
 
@@ -411,12 +311,10 @@ private struct DefaultHandlerReportSheet: View {
                 title: ".torrent files",
                 outcome: report.torrentFile)
             if !report.isFullyDefault {
-                // The honest guidance for the kinds that did NOT land:
-                // macOS leaves the final choice to the user, and Finder's
                 // Get Info → Open with → Change All is the supported
-                // route for document types. (URL schemes have no
-                // per-scheme Get Info UI — the system picks among
-                // declared candidates; the app declares Owner rank.)
+                // route for document types; URL schemes have no
+                // per-scheme Get Info UI (the system picks among
+                // declared candidates; the app declares Owner rank).
                 Text("macOS leaves the default choice to you. To set it "
                     + "manually: find LittleTorrent in Finder, choose "
                     + "File → Get Info, then pick LittleTorrent under "
@@ -437,8 +335,6 @@ private struct DefaultHandlerReportSheet: View {
         .frame(width: 460)
     }
 
-    /// One kind's outcome line: the kind's name, then what the system
-    /// says (the read-back — never the set-call's silence).
     private func outcomeLine(
         title: String,
         outcome: DefaultHandlerOutcome
@@ -452,10 +348,8 @@ private struct DefaultHandlerReportSheet: View {
         }
     }
 
-    /// The outcome's rendered text. The OUTCOME itself is produced by
-    /// the unit-tested classification (DefaultHandlerRegistration
-    /// .classify); this
-    /// rendering is presentation and is deliberately not unit-tested.
+    /// Presentation only — deliberately not unit-tested (the outcome is
+    /// produced by the unit-tested classification).
     private func text(for outcome: DefaultHandlerOutcome) -> String {
         switch outcome {
         case .isDefault:
@@ -472,14 +366,9 @@ private struct DefaultHandlerReportSheet: View {
 
 // MARK: - Licenses section
 
-/// The "Licenses" controls: one button opening the licenses sub-dialog
-/// (a .sheet — the house pattern the default-handler result sheet
-/// established; a separate Window scene would be the Properties-style
-/// vehicle, which "sub-dialog" does not read as). NO new persisted field:
-/// the licenses are static bundle content (Licenses.swift), so this
-/// section adds nothing to the merge-on-write preferences discipline.
+/// No persisted field: the licenses are static bundle content
+/// (Licenses.swift).
 private struct LicensesSection: View {
-    /// Drives the sub-dialog sheet.
     @State private var showsLicenses = false
 
     var body: some View {
@@ -494,26 +383,17 @@ private struct LicensesSection: View {
                 showsLicenses = true
             }
         }
-        // The sub-dialog: big scrollable READONLY text of the bundled
-        // licenses-full.txt (or an honest "unavailable" message — never
-        // an empty view claiming to be the licenses).
         .sheet(isPresented: $showsLicenses) {
             LicensesSheet()
         }
     }
 }
 
-/// The licenses sub-dialog content. READONLY rendering: ScrollView + Text
-/// — NOT TextEditor (an editor; making it readonly needs NSTextView
-/// introspection). `.textSelection(.enabled)` makes the text selectable
-/// (a plus, trivial on macOS 27) while keeping it uneditable. The text is
-/// loaded ONCE at appear through the tested seam (LicensesText.bundledText);
-/// a nil load (missing/unreadable bundle resource) renders the honest
-/// failure message instead of an empty license view.
+/// READONLY rendering: ScrollView + Text — NOT TextEditor (an editor;
+/// making it readonly needs NSTextView introspection).
+/// `.textSelection(.enabled)` keeps the text selectable but uneditable.
 private struct LicensesSheet: View {
-    /// The loaded text, or nil (load failed / resource missing). Loaded
-    /// in `.task` (once, off the render path); the sheet shows a neutral
-    /// "Loading…" state only until the load resolves — it never shows an
+    /// The sheet shows "Loading…" only until the load resolves — never an
     /// empty view AS the licenses.
     @State private var text: String?
     @State private var hasLoaded = false
@@ -534,7 +414,6 @@ private struct LicensesSheet: View {
                     .frame(minWidth: 560, idealWidth: 640,
                            minHeight: 420, idealHeight: 520)
                 } else if hasLoaded {
-                    // HONEST FAILURE: the resource is missing or unreadable.
                     Text("The license text could not be loaded "
                         + "(licenses-full.txt is missing from the app "
                         + "bundle).")
@@ -552,7 +431,6 @@ private struct LicensesSheet: View {
         }
         .padding(20)
         .task {
-            // Load exactly once, through the tested seam.
             text = LicensesText.bundledText()
             hasLoaded = true
         }

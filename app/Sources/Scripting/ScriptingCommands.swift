@@ -1,35 +1,27 @@
 // LittleTorrent — app layer: scripting command executor.
 //
 // Boundary rule: this directory never names a bridge type — only
-// EngineLibtorrent touches the bridge. The executor talks to
-// TorrentListViewModel exclusively (which depends only on the
-// TorrentEngine protocol), so every command inherits the view model's
-// guarantees:
-//  - stop(id) is the view model's app-level Stop (save resume data,
-//    then remove the torrent). The executor calls vm.stop(id) and must
-//    never reimplement or "simplify" that ordering — the blob-before-
-//    removal order is what keeps progress, and the refuse-on-save-
-//    failure rule is what keeps a failed stop from losing data.
-//  - start/stop with an unknown id throw TorrentListError.unknownTorrent
-//    from the view model's guard, before any engine op — deterministic,
-//    no network involved.
+// EngineLibtorrent touches the bridge. Every command goes through
+// TorrentListViewModel (which depends only on the TorrentEngine
+// protocol); state mutation never touches the engine directly.
 //
-// `ScriptingCommands` is a thin async executor over a constructor-injected
-// view model, split out so the AE handlers can call it headlessly in
-// tests. It adds nothing beyond file reading and presentation mapping;
-// every state mutation goes through the view model, never the engine.
+// stop(id) is the view model's app-level Stop (save resume data, then
+// remove): the blob-before-removal order keeps progress, and the
+// refuse-on-save-failure rule keeps a failed stop from losing data.
+// Never reimplement or "simplify" that ordering here. Unknown ids throw
+// TorrentListError.unknownTorrent from the view model's guard, before
+// any engine op.
 //
-// `list` returns value-type records carrying the same presentation values
-// the UI shows (display name, progress text, state label, enabled flags),
-// so Apple-event output is human-readable and matches the UI.
+// `list` returns value-type records carrying the same presentation
+// values the UI shows, so Apple-event output is human-readable and
+// matches the UI.
 
 import Foundation
 
 // MARK: - Command surface
 
 /// The scripting commands LittleTorrent answers. `quit` is deliberately
-/// absent: it's the standard suite, handled by NSApplication itself — no
-/// custom handler, no teardown logic here.
+/// absent: it's the standard suite, handled by NSApplication itself.
 enum ScriptingCommand: Equatable {
     case list
     case count
@@ -39,22 +31,17 @@ enum ScriptingCommand: Equatable {
     /// `stop <id>` — the view model's app-level Stop (save resume data,
     /// then remove). Pause has no AE command of its own.
     case stop(id: TorrentID)
-    /// `remove <id>` — remove, files stay in place.
     case remove(id: TorrentID)
-    /// `remove and delete files <id>` — deletion semantics (unconditional
-    /// over the layout paths, async on the disk thread) live in the
-    /// engine; this only passes the flag.
+    /// Deletion semantics live in the engine; this only passes the flag.
     case removeAndDeleteFiles(id: TorrentID)
 }
 
 // MARK: - List record
 
-/// One entry of the `list` result: the row's presentation values, never
-/// raw facts. Value type so the AE handler can encode a reply afterwards
-/// without touching main-actor state.
-///
-/// `stateLabel` is nil until a refresh has observed a state — a fresh
-/// row has no status facts yet.
+/// One entry of the `list` result: presentation values, never raw facts.
+/// Value type so the AE handler can encode a reply without touching
+/// main-actor state. `stateLabel` is nil until a refresh has observed a
+/// state.
 struct ScriptingTorrentRecord: Equatable {
     /// Engine-owned torrent id (the info-hash as lowercase hex).
     let id: TorrentID
@@ -82,19 +69,15 @@ struct ScriptingTorrentRecord: Equatable {
 /// Errors from the scripting layer itself. Never names an engine-impl
 /// type; anything the view model or engine throws propagates untouched.
 enum ScriptingError: Error {
-    /// Path missing, a directory, or otherwise not a readable file.
     case fileNotFound(path: String)
-    /// Path exists but the contents couldn't be read (permissions, I/O).
     case fileReadFailed(path: String)
 }
 
 // MARK: - Executor
 
 /// Executes the scripting commands against a constructor-injected
-/// torrent-list view model: reads map rows into presentation records,
-/// mutations call the matching view-model method and nothing else (the
-/// view model owns the stop ordering, the unknown-id guards, and the row
-/// bookkeeping).
+/// view model: mutations call the matching view-model method and nothing
+/// else (it owns the stop ordering, unknown-id guards, row bookkeeping).
 ///
 /// Not main-actor isolated: callers on any context await across the
 /// boundary. The AE handler bridges by pumping the main run loop — never
@@ -120,12 +103,9 @@ struct ScriptingCommands {
 
     // MARK: Add commands
 
-    /// Reads the file and adds it through the view model.
-    ///
-    /// - Throws: `ScriptingError.fileNotFound` / `ScriptingError.
-    ///   fileReadFailed` for a bad path; otherwise whatever the view
-    ///   model throws for invalid torrent content — in which case no row
-    ///   is created (the row is appended only after the engine accepts).
+    /// - Throws: ScriptingError.fileNotFound/fileReadFailed for a bad
+    /// path; otherwise whatever the view model throws for invalid
+    /// content — no row is created unless the engine accepts.
     @discardableResult
     func add(torrentFileAtPath path: String) async throws -> TorrentID {
         let url = URL(fileURLWithPath: path)
@@ -144,8 +124,8 @@ struct ScriptingCommands {
         return try await viewModel.add(torrentData: data)
     }
 
-    /// Adds through the view model. The row exists immediately — the
-    /// magnet's `dn=` supplies the display name without any network.
+    /// The row exists immediately — the magnet's `dn=` supplies the
+    /// display name without any network.
     @discardableResult
     func addMagnet(link: String) async throws -> TorrentID {
         try await viewModel.addMagnet(link: link)
@@ -153,18 +133,14 @@ struct ScriptingCommands {
 
     // MARK: Mutation commands
 
-    /// `start <id>` — resume, via the view model (its guard throws
-    /// unknownTorrent before any engine op). On a stopped row this is the
-    /// re-add path: the view model re-adds from the library record with
-    /// the saved resume blob.
+    /// On a stopped row this is the re-add path: the view model re-adds
+    /// from the library record with the saved resume blob.
     func start(id: TorrentID) async throws {
         try await viewModel.start(id: id)
     }
 
-    /// `stop <id>` — the view model's app-level Stop (save resume data,
-    /// then remove). Do not reimplement: the blob-before-removal ordering
-    /// is what keeps progress, and the refuse-on-save-failure rule keeps
-    /// a failed stop from losing data.
+    /// The view model's app-level Stop — do not reimplement its ordering
+    /// (see file header).
     func stop(id: TorrentID) async throws {
         try await viewModel.stop(id: id)
     }

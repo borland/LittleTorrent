@@ -1,38 +1,22 @@
 import XCTest
 @testable import LittleTorrent
 
-// Sleep-prevention XCTest surface: the three layers, tested at the right
-// seam (the house pattern: pure derivations + thin platform wrappers):
-//  1. `SleepPreventionMode` — the three verbatim menu labels, stable raw
-//     values, the per-state predicate over EVERY `TorrentState` case plus
-//     nil, and the store round-trip / ownership non-clobber.
-//  2. `SleepAssertionKeeper` — the transition table (false→true begins;
-//     true→true NEVER stacks; true→false ends; release is idempotent)
-//     against a RECORDING fake runner: no system power state is touched.
-//  3. `SleepPreventionController` — the wiring over a REAL
-//     `TorrentListViewModel` (FakeEngine): the global-vs-visibleRows seam
-//     (a hiding filter must NOT release the assertion), the synchronous
-//     first evaluation at start(), the detach-after-quit no-resurrection
-//     guard, and the light real-NSProcessInfo probe (documented below).
+// Sleep-prevention test surface: SleepPreventionMode (menu labels, raw
+// values, per-state predicate, store round-trip), SleepAssertionKeeper
+// (the transition table, against a recording fake runner), and
+// SleepPreventionController (wiring over a real TorrentListViewModel +
+// FakeEngine). Every UserDefaults touch is an ephemeral suite, never
+// .standard; no test drives the real runner through the bootstrap.
 //
-// Test isolation: every UserDefaults touch is an ephemeral
-// `UserDefaults(suiteName:)` suite — never `.standard`. The production
-// wiring is guarded off the test path in AppSessionHolder.bootstrap, so
-// no test ever drives the REAL runner through the bootstrap.
-//
-// 🔴 The real-runner probe proves EXACTLY: the macOS 27 SDK accepts the
-// `[.background, .idleSystemSleepDisabled]` option combination (no
-// trap), `beginActivity` returns a token object, and `endActivity` pairs
-// with it repeatably. It does NOT prove that system sleep is actually
-// prevented — unobservable headlessly (TCC blocks UI automation); that
-// is user-eyeball. The probe's assertion lives in the TEST process only
-// until the test returns.
+// The real-runner probe proves only that the SDK accepts the option
+// combination and that tokens pair repeatably — not that system sleep is
+// actually prevented (unobservable headlessly).
 
 // MARK: - Recording fake runner
 
-/// The keeper's injected seam: records every begin (with its reason) and
-/// every ended token. Each begin returns a DISTINCT token instance, so
-/// "end releases the HELD token" is testable by identity.
+/// Records every begin (with its reason) and every ended token; each
+/// begin returns a DISTINCT token so "end releases the held token" is
+/// testable by identity.
 private final class RecordingAssertionRunner: SleepAssertionRunning {
     private(set) var beganReasons: [String] = []
     private(set) var endedTokens: [SleepAssertionToken] = []
@@ -79,9 +63,8 @@ final class SleepPreventionTests: XCTestCase {
     // MARK: 1. The mode enum
 
     func testMenuLabelsAreTheUsersVerbatimSet() {
-        // The three menu labels VERBATIM — the settings combo renders
-        // `menuLabel` for every entry, so pinning the strings here pins
-        // what the dropdown says.
+        // The settings combo renders menuLabel for every entry, so these
+        // pins are what the dropdown says.
         XCTAssertEqual(SleepPreventionMode.never.menuLabel, "Don't prevent sleep")
         XCTAssertEqual(
             SleepPreventionMode.downloading.menuLabel,
@@ -89,16 +72,14 @@ final class SleepPreventionTests: XCTestCase {
                 + "the downloading state")
         XCTAssertEqual(SleepPreventionMode.downloadingOrSeeding.menuLabel,
                        "Downloading or Seeding")
-        // The option SET is exactly these three — a fourth mode would
-        // silently join the combo's ForEach.
+        // A fourth mode would silently join the combo's ForEach.
         XCTAssertEqual(SleepPreventionMode.allCases,
                        [.never, .downloading, .downloadingOrSeeding])
     }
 
     func testRawValuesAreStableStrings() {
         // The persisted form: stable strings — renaming one orphans the
-        // stored value (the field degrades to its default on the next
-        // load), the same rule as TorrentStatusFilter/RowSort.
+        // stored value (it degrades to the default on the next load).
         XCTAssertEqual(SleepPreventionMode.never.rawValue, "never")
         XCTAssertEqual(SleepPreventionMode.downloading.rawValue, "downloading")
         XCTAssertEqual(SleepPreventionMode.downloadingOrSeeding.rawValue,
@@ -124,10 +105,8 @@ final class SleepPreventionTests: XCTestCase {
     }
 
     func testPredicateDownloadingModeMapping() {
-        // The mapping: isActive MINUS seeding — the downloading state plus
-        // the transitional states that are active work toward download
-        // completion (a re-check or move interrupted by sleep is exactly
-        // what the setting exists to prevent).
+        // isActive minus seeding: the downloading state plus transitional
+        // states that are active work toward download completion.
         let expected: [(TorrentState?, Bool)] = [
             (.downloading, true),
             (.checking, true),
@@ -150,9 +129,7 @@ final class SleepPreventionTests: XCTestCase {
     }
 
     func testPredicateDownloadingOrSeedingModeMapping() {
-        // The mapping is EXACTLY TorrentState.isActive — the established
-        // "touches the network or disk" predicate (the footer's active
-        // count and the Active filter ride on the same one).
+        // The mapping is exactly TorrentState.isActive.
         let expected: [(TorrentState?, Bool)] = [
             (.downloading, true),
             (.checking, true),
@@ -172,8 +149,7 @@ final class SleepPreventionTests: XCTestCase {
                 expectedValue,
                 ".downloadingOrSeeding mapping drifted for \(String(describing: state))")
         }
-        // Positive control: for every non-nil state the mode's answer IS
-        // isActive — the two cannot drift.
+        // Positive control: the mode's answer must equal isActive.
         for state in [TorrentState.paused, .stopped, .checking,
                       .checkingResumeData, .fetchingMetadata, .queued,
                       .downloading, .seeding, .allocating, .moving] {
@@ -188,8 +164,7 @@ final class SleepPreventionTests: XCTestCase {
 
     func testConditionHoldsAggregatesGloballyOverRows() {
         // ANY row in the FULL library matching the mode holds the
-        // condition — order-independent, nil states inert, empty library
-        // false.
+        // condition — order-independent, nil states inert.
         let downloading = TorrentRow(id: "a", name: "a", progress: 0.5,
                                      state: .downloading)
         let seeding = TorrentRow(id: "b", name: "b", progress: 1.0,
@@ -232,11 +207,8 @@ final class SleepPreventionTests: XCTestCase {
 
     @MainActor
     func testSleepModeChangeNeverClobbersOtherHolders() {
-        // The SSOT pin extended to the new field (same shape as
-        // PreferencesCompositionTests.testWindowAndToolbarChangesNeverClobberEachOther):
-        // the preferences window owns `sleepPreventionMode` +
-        // `saveLocation`; the toolbar owns the three filter/sort fields.
-        // A write through ANY holder must preserve the others'.
+        // A write through any holder must preserve the other holders'
+        // fields (same shape as PreferencesCompositionTests' clobber pin).
         let store = PreferencesStore(defaults: defaults)
         let loaded = store.load()
         let model = PreferencesModel(preferences: loaded, store: store)
@@ -257,8 +229,6 @@ final class SleepPreventionTests: XCTestCase {
                        "the toolbar's write-through must NOT clobber the window's sleep-mode change")
         XCTAssertEqual(afterToolbar.nameFilter, "mine")
 
-        // The window's two owned fields never clobber each other, and
-        // both mutations merge against the store.
         let folder = URL(fileURLWithPath: "/tmp/ssot-sleep-folder")
         model.update(saveLocation: .folder(folder))
         let afterWindow = store.load()
@@ -268,7 +238,7 @@ final class SleepPreventionTests: XCTestCase {
         XCTAssertEqual(afterWindow.nameFilter, "mine",
                        "the window's update must NOT clobber the toolbar's filter change")
         // The model's published copy converged from the store — the
-        // watcher reads it, so it must never serve a stale mode.
+        // watcher must never serve a stale mode.
         XCTAssertEqual(model.preferences.sleepPreventionMode, .downloadingOrSeeding)
         XCTAssertEqual(model.preferences.saveLocation, .folder(folder))
     }
@@ -296,10 +266,8 @@ final class SleepPreventionTests: XCTestCase {
     }
 
     func testKeeperTrueToTrueDoesNotStack() {
-        // 🔴 The lifecycle contract's heart: a polling watcher evaluates
-        // every tick; true→true must keep the ONE held assertion. A
-        // stacking mutation leaks one assertion per tick and FAILS this
-        // test by name.
+        // The polling watcher evaluates every tick; true→true must keep
+        // the ONE held assertion — a stacking mutation leaks one per tick.
         let runner = RecordingAssertionRunner()
         let keeper = SleepAssertionKeeper(runner: runner)
         for _ in 0..<5 {
@@ -325,9 +293,8 @@ final class SleepPreventionTests: XCTestCase {
     }
 
     func testKeeperReleaseEndsHeldAssertionAndIsIdempotent() {
-        // The quit-side rule: release ends whatever is held; a second
-        // release is a no-op — detach may run after a true→false already
-        // ended it.
+        // release ends whatever is held; a second release is a no-op —
+        // detach may run after a true→false already ended it.
         let runner = RecordingAssertionRunner()
         let keeper = SleepAssertionKeeper(runner: runner)
         keeper.release() // nothing held — no-op
@@ -338,8 +305,7 @@ final class SleepPreventionTests: XCTestCase {
         XCTAssertEqual(runner.endedTokens.count, 1)
         keeper.release() // idempotent
         XCTAssertEqual(runner.endedTokens.count, 1)
-        // The quit→restart cycle: a begin AFTER a release works again
-        // (the machine is reusable, not one-shot).
+        // A begin after a release works again — the machine is reusable.
         keeper.update(condition: true, reason: "downloading")
         XCTAssertTrue(keeper.isHolding)
         XCTAssertEqual(runner.beganReasons.count, 2)
@@ -348,9 +314,7 @@ final class SleepPreventionTests: XCTestCase {
     // MARK: 3. The controller wiring (real view model, FakeEngine)
 
     /// Builds a controller over a real `TorrentListViewModel` (FakeEngine)
-    /// and a PreferencesModel over the ephemeral suite — the production
-    /// wiring's shape, minus the process-wide holder (which is guarded off
-    /// the test path in production).
+    /// and a PreferencesModel over the ephemeral suite.
     @MainActor
     private func makeWiredController(
         runner: RecordingAssertionRunner,
@@ -393,10 +357,9 @@ final class SleepPreventionTests: XCTestCase {
         XCTAssertEqual(runner.beganReasons,
                        [SleepPreventionController.reasonText(for: .downloading)])
 
-        // 🔴 FILTER INDEPENDENCE (the global-state seam): a name filter
-        // that hides EVERY row empties visibleRows — the assertion must
-        // NOT end (the download is still running). Rewiring refresh() to
-        // visibleRows fails the next two assertions.
+        // A hiding filter empties visibleRows — the assertion must NOT end
+        // (the download is still running); the seam reads rows, not
+        // visibleRows.
         vm.setNameFilter("no-such-name-matches-this")
         XCTAssertTrue(vm.visibleRows.isEmpty,
                       "pre-condition sanity: the filter hides every row")
@@ -413,8 +376,7 @@ final class SleepPreventionTests: XCTestCase {
                        "true→false through the wiring must end the assertion")
 
         // Switching the mode makes seeding match — the next evaluation
-        // begins AGAIN: the mode is re-read live from the published
-        // preferences.
+        // begins again (the mode is re-read live).
         wired.preferences.update(sleepPreventionMode: .downloadingOrSeeding)
         controller.refresh()
         XCTAssertEqual(runner.beganReasons.count, 2,
@@ -424,10 +386,8 @@ final class SleepPreventionTests: XCTestCase {
 
     @MainActor
     func testControllerStartEvaluatesSynchronouslyAndDetachStopsResurrection() async throws {
-        // start()'s synchronous first evaluation: a relaunch with
-        // downloading torrents holds IMMEDIATELY (no timer gap) — the
-        // bootstrap wires the controller after the library restore for
-        // exactly this.
+        // start()'s first evaluation is synchronous — a relaunch with
+        // matching torrents holds immediately, no timer gap.
         let runner = RecordingAssertionRunner()
         let wired = try makeWiredController(
             runner: runner, mode: .downloadingOrSeeding)
@@ -443,9 +403,8 @@ final class SleepPreventionTests: XCTestCase {
         XCTAssertEqual(runner.beganReasons.count, 1,
                        "start() must evaluate synchronously — a seeding torrent holds .downloadingOrSeeding immediately")
 
-        // detach() is the quit path: the assertion is released, the timer
-        // stopped, and a late in-flight evaluation must NOT resurrect it
-        // (the isDetached guard).
+        // detach() is the quit path: a late in-flight evaluation must NOT
+        // resurrect the assertion (the isDetached guard).
         controller.detach()
         XCTAssertEqual(runner.endedTokens.count, 1,
                        "detach must release the held assertion")
@@ -458,13 +417,11 @@ final class SleepPreventionTests: XCTestCase {
 
     // MARK: - Idle-CPU gating
     //
-    // The setting-gated poll: the 5 s timer runs ONLY while the SETTING is
-    // one of the two enabling values — or while an assertion is still held
-    // and needs releasing. .never (the default) runs NO timer; a
-    // Settings-window mode change wakes the gate IMMEDIATELY via the
-    // preferences subscription (the 5 s poll is the backstop, not the
-    // mechanism). These pins assert the gate's DECISION (isPolling), never
-    // timer timing.
+    // The 5 s timer runs only while the setting is one of the two enabling
+    // values — or while an assertion is held and needs releasing. .never
+    // runs no timer; a mode change wakes the gate immediately via the
+    // preferences subscription. Only the gate's decision (isPolling) is
+    // asserted, never timer timing.
 
     @MainActor
     func testSleepPollIntervalIs5Seconds() {
@@ -475,7 +432,6 @@ final class SleepPreventionTests: XCTestCase {
 
     @MainActor
     func testPollGateTruthTableOverSettings() async throws {
-        // .never: start() evaluates but arms NO timer — the idle win.
         let neverWired = try makeWiredController(
             runner: RecordingAssertionRunner(), mode: .never)
         neverWired.controller.start()
@@ -483,10 +439,9 @@ final class SleepPreventionTests: XCTestCase {
                        ".never runs NO poll timer — the setting gate")
         neverWired.controller.detach()
 
-        // The two enabling values arm the timer EVEN with an empty library:
+        // The enabling values arm the timer even with an empty library:
         // the poll IS the detection mechanism for the transition INTO the
-        // enabled states — polling only while the condition already held
-        // could never detect its own start.
+        // enabled states.
         for mode in [SleepPreventionMode.downloading,
                      .downloadingOrSeeding] {
             let wired = try makeWiredController(
@@ -500,11 +455,9 @@ final class SleepPreventionTests: XCTestCase {
 
     @MainActor
     func testModeChangeFromNeverWakesThePollGate() async throws {
-        // The wake subscription: a .never library runs no timer, so WITHOUT
-        // the wake a flip to .downloading could never re-arm — the gate
-        // would starve. The subscription makes the flip effective
-        // IMMEDIATELY (the bounded poll below gives the Task hop margin; a
-        // mutation that drops the subscription fails HERE, by name).
+        // Without the wake subscription a flip to .downloading could never
+        // re-arm — the gate would starve. The subscription makes the flip
+        // effective immediately.
         let wired = try makeWiredController(
             runner: RecordingAssertionRunner(), mode: .never)
         wired.controller.start()
@@ -524,10 +477,9 @@ final class SleepPreventionTests: XCTestCase {
 
     @MainActor
     func testNeverModeWithHeldAssertionReleasesThenStopsPolling() async throws {
-        // The release side of the gate: an assertion held under
-        // .downloading keeps the poll armed EVEN AFTER the setting flips
-        // to .never, until the next evaluation releases it — then the gate
-        // cancels the timer in the same pass.
+        // An assertion held under .downloading keeps the poll armed even
+        // after the setting flips to .never, until the next evaluation
+        // releases it.
         let runner = RecordingAssertionRunner()
         let wired = try makeWiredController(runner: runner, mode: .downloading)
         let id = try await wired.viewModel.add(
@@ -561,8 +513,8 @@ final class SleepPreventionTests: XCTestCase {
             XCTAssertTrue(reason.contains("LittleTorrent"),
                           "the reason for \(mode) must name the app: \(reason)")
         }
-        // The two active modes' reasons are distinct (an assertion's reason
-        // is the debugging record of WHY it was begun).
+        // The reason is the debugging record of why the assertion was
+        // begun, so the two active modes' reasons must be distinct.
         XCTAssertNotEqual(
             SleepPreventionController.reasonText(for: .downloading),
             SleepPreventionController.reasonText(for: .downloadingOrSeeding))

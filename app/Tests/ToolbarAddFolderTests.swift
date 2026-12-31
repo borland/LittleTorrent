@@ -1,17 +1,12 @@
 import XCTest
 @testable import LittleTorrent
 
-// The toolbar "+"-add save-folder rule (GuiSaveFolderRule's
-// `resolveForToolbarAdd` / `toolbarAddSeedFolder`, GuiSaveFolder.swift)
-// with the panel as an injected step, so tests never present a real
-// NSOpenPanel — that's the seam's whole purpose. Pinned: the rule ALWAYS
-// asks (folder mode included — the requirement: the user can pick a
-// non-standard destination in the add flow); the seed is the configured
-// fixed folder under `.folder` and nil under `.askEachTime` (the chooser
-// opens on its own Downloads default); cancellation propagates nil so the
-// caller adds nothing. Plus the boundary: the passive paths (drop,
-// LaunchServices router) keep the shared unseeded rule, and the view's
-// wiring is source-pinned (the view never runs in tests).
+// The toolbar "+"-add save-folder rule, with the panel injected so no real
+// NSOpenPanel is ever presented. Pinned: the rule always asks (folder mode
+// included), the seed is the configured folder under .folder and nil under
+// .askEachTime, and cancellation propagates nil. Passive paths (drop,
+// LaunchServices router) keep the shared unseeded rule; the view's wiring
+// is source-pinned because the view never runs in tests.
 
 final class ToolbarAddFolderTests: XCTestCase {
 
@@ -50,10 +45,8 @@ final class ToolbarAddFolderTests: XCTestCase {
     }
 
     func testToolbarAddUnderFolderModeStillPresentsThePanel() async {
-        // The requirement's core pin: a fixed-folder preference must NOT
-        // silence the choice — the "+" paths always ask. A regression to
-        // the shared rule's mode switch (folder mode returning the URL
-        // without a panel) fails here.
+        // A fixed-folder preference must not silence the choice — folder
+        // mode must not return the URL without a panel.
         var panelPresented = false
         let result = await GuiSaveFolderRule.resolveForToolbarAdd(
             saveLocation: .folder(
@@ -83,12 +76,10 @@ final class ToolbarAddFolderTests: XCTestCase {
                      + "is added (the requirement's cancel semantics)")
     }
 
-    // MARK: View wiring (source-pinned — the view never runs in tests)
+    // MARK: View wiring (source-pinned)
 
-    /// TorrentListView.swift located relative to THIS test file's source
-    /// path — the tests run from the repo checkout, so the source tree
-    /// is the addressable truth (StartStopToggleTests' idiom). A missing
-    /// file THROWS: the pins below must never pass vacuously.
+    /// Source located relative to this test file so pins never pass
+    /// vacuously — a missing file throws.
     private func listViewSource(
         file: StaticString = #filePath, line: UInt = #line
     ) throws -> String {
@@ -102,9 +93,8 @@ final class ToolbarAddFolderTests: XCTestCase {
         return source
     }
 
-    /// One member's text: from its declaration to the next member's doc
-    /// comment (or end of source) — scoped so another function's call
-    /// sites cannot satisfy (or break) a pin meant for this one.
+    /// Scoped to one member (its declaration up to the next doc comment)
+    /// so another function's call sites cannot satisfy a pin meant for this one.
     private func memberText(
         _ source: String,
         named declaration: String,
@@ -121,9 +111,8 @@ final class ToolbarAddFolderTests: XCTestCase {
     }
 
     func testToolbarFileAddResolvesOneFolderBeforeTheBatchLoop() throws {
-        // The chooser resolves ONCE for the whole batch, BEFORE the
-        // per-file loop — a cancel therefore adds nothing, and N files
-        // never present N choosers.
+        // The chooser resolves once, before the per-file loop: a cancel
+        // adds nothing and N files never present N choosers.
         let source = try listViewSource()
         let body = try memberText(source, named: "private func addTorrentFiles")
         XCTAssertTrue(
@@ -162,9 +151,6 @@ final class ToolbarAddFolderTests: XCTestCase {
     }
 
     func testDropPathKeepsThePassiveSharedRule() throws {
-        // The boundary: drops are a passive path — they keep the shared
-        // rule (fixed folder under `.folder`, panel under ask-each-time),
-        // exactly as before this feature.
         let source = try listViewSource()
         let body = try memberText(source, named: "private func handleDroppedTorrents")
         XCTAssertTrue(body.contains("await guiSaveFolder()"),
@@ -174,8 +160,7 @@ final class ToolbarAddFolderTests: XCTestCase {
     }
 
     func testSharedRuleHelperStillReadsTheUnseededResolve() throws {
-        // The passive helper's body must be the UNSEEDED `resolve()` —
-        // the router and the drop path ride it, so seeding it here would
+        // The router and drop path ride this helper; seeding it would
         // silently change their behavior.
         let source = try listViewSource()
         let body = try memberText(source, named: "private func guiSaveFolder")
@@ -186,11 +171,7 @@ final class ToolbarAddFolderTests: XCTestCase {
     }
 
     func testScriptingAddPathNeverPresentsAPanel() throws {
-        // The boundary, pinned at the scripting path's own source: the AE
-        // add calls go straight to the view model with NO save-path
-        // argument (the provider's no-panel default — a synchronous AE
-        // handler must never present a modal panel), and never learn
-        // about either save-folder rule.
+        // A synchronous AE handler must never present a modal panel.
         let url = URL(fileURLWithPath: "\( #filePath )")
             .deletingLastPathComponent()
             .appendingPathComponent("../Sources/Scripting/ScriptingCommands.swift")
@@ -207,9 +188,6 @@ final class ToolbarAddFolderTests: XCTestCase {
     }
 
     func testOpenRouterBoundaryIsUnchanged() throws {
-        // The boundary, pinned at the router's own source: LaunchServices
-        // opens keep the passive shared rule and never learn about the
-        // toolbar rule.
         let url = URL(fileURLWithPath: "\( #filePath )")
             .deletingLastPathComponent()
             .appendingPathComponent("../Sources/UI/TorrentOpenRouter.swift")

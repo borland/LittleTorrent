@@ -1,9 +1,8 @@
 import XCTest
 @testable import LittleTorrent
 
-// The row -> scripting record mapping is pure logic — the single point
-// where a view-model row's derived presentation fields become the AE list
-// record, so the AE output can never drift from what the UI shows.
+// The single point where a row's derived presentation fields become the AE
+// record, so AE output cannot drift from what the UI shows.
 
 final class ScriptingTorrentRecordTests: XCTestCase {
 
@@ -21,9 +20,8 @@ final class ScriptingTorrentRecordTests: XCTestCase {
     }
 
     func testMappingFromFreshRow() {
-        // A just-added row has no status facts until a refresh fills them
-        // in; the record must carry the presentation values of that raw
-        // state, not "" / nil leaks.
+        // A just-added row carries the presentation values of its raw state,
+        // not "" / nil leaks.
         let row = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertEqual(record.id, "abc")
@@ -35,8 +33,7 @@ final class ScriptingTorrentRecordTests: XCTestCase {
     }
 
     func testMappingFromQueuedRow() {
-        // Queued: Start available, and Stop too — the engine still holds
-        // the torrent.
+        // Queued: Stop is available too — the engine still holds the torrent.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertEqual(record.stateLabel, "Queued")
@@ -55,8 +52,6 @@ final class ScriptingTorrentRecordTests: XCTestCase {
     }
 
     func testMappingUsesRowDisplayNameNotRawName() {
-        // Built from row.name directly, a fresh row's record would carry
-        // ""; the mapping goes through the derived displayName instead.
         let row = TorrentRow(id: "abc", name: "", progress: 0.5, state: nil)
         let record = ScriptingTorrentRecord(row: row)
         XCTAssertNotEqual(record.displayName, "")

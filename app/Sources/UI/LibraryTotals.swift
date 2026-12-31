@@ -1,75 +1,48 @@
 // LittleTorrent — app layer: library-wide footer aggregates + empty-list
-// classification.
+// classification. Pure Foundation; display strings reuse the
+// `RowPresentation` formatters (no second speed formatter).
 //
-// Boundary discipline: app/Sources/UI/ — pure Foundation only; no bridge,
-// no engine, no views. The display strings reuse the house `RowPresentation`
-// formatters (the footer's speeds are NOT a second speed formatter).
-//
-// 🔴 THE GLOBAL-STATE SEAM: the status bar must always show the GLOBAL
-// state, irrespective of any filters applied to the table.
-// `LibraryAggregates.totals(for:)` takes the FULL row list, and the view
-// model's `globalTotals` (TorrentListViewModel.swift) feeds it from `rows`
-// — NEVER from `visibleRows`. Two production consumers ride the seam: the
-// status-bar footer and the DOCK-badge overlay (DockBadge.swift — a filter
-// hiding every torrent must not hide the transfers). No parallel totals
-// computation exists for either consumer.
+// GLOBAL-STATE SEAM: the status bar must always show the GLOBAL state,
+// irrespective of any table filters. `LibraryAggregates.totals(for:)`
+// takes the FULL row list; the view model's `globalTotals` feeds it from
+// `rows`, never `visibleRows`. The footer and the dock-badge overlay
+// (DockBadge.swift) both ride this seam — no parallel totals computation.
 
 import Foundation
 
 // MARK: - Aggregates
 
-/// The footer's readouts: whole-library totals, computed over EVERY row
-/// regardless of the display filters (see the file header's global-state
-/// seam note).
+/// Whole-library totals, computed over every row regardless of display
+/// filters.
 struct LibraryTotals: Equatable {
-    /// Sum of `downloadRate` (bytes/second) over all rows. The engine
-    /// reports 0 for torrents with no traffic (paused included), so the
-    /// sum is the honest global rate — no per-state filtering here.
+    /// The engine reports 0 for torrents with no traffic (paused
+    /// included), so the plain sum is the honest global rate.
     var totalDownloadRate: Int
-    /// Sum of `uploadRate` (bytes/second) over all rows.
     var totalUploadRate: Int
-    /// Number of rows whose state is ACTIVE — the established predicate
-    /// `TorrentState.isActive` (Engine/TorrentStatus.swift): checking,
-    /// checkingResumeData, fetchingMetadata, downloading, seeding,
-    /// allocating, moving count; paused, queued, and stopped (a stopped
-    /// torrent has no engine presence and does no work) do NOT; a nil
-    /// state (no refresh has observed one yet) does NOT (no fact, no
-    /// count — the same "unknown is not a guess" discipline as the status
-    /// filter). This is the SAME notion the toolbar's "Active" status
-    /// filter rides on (`TorrentStatusFilter.active`), so the footer's
-    /// number and the filter's meaning cannot drift.
+    /// Rows matching `TorrentState.isActive` — the same predicate the
+    /// toolbar's "Active" filter rides on, so footer and filter cannot
+    /// drift. A nil state (unobserved) does not count.
     var activeCount: Int
 
-    /// The footer's download-speed readout ("↓ 1.5 MB/s") — the house
-    /// `RowPresentation.speedText` formatter behind the down-arrow glyph.
-    /// The glyph lives in the presentation string, not the formatter.
     var downSpeedText: String {
         "↓ " + RowPresentation.speedText(totalDownloadRate)
     }
 
-    /// The footer's upload-speed readout ("↑ 340.0 KB/s").
     var upSpeedText: String {
         "↑ " + RowPresentation.speedText(totalUploadRate)
     }
 
-    /// The footer's active-count readout, pluralized honestly:
-    /// "0 active torrents", "1 active torrent", "3 active torrents".
     var activeText: String {
         activeCount == 1 ? "1 active torrent" : "\(activeCount) active torrents"
     }
 }
 
-/// Pure whole-library aggregation — the footer's math, unit-testable
-/// without a window or an engine.
+/// Pure whole-library aggregation — unit-testable without a window or
+/// engine.
 enum LibraryAggregates {
-    /// Totals over `rows` — the FULL library. Pass `visibleRows` and the
-    /// footer would lie about the global state; the view model's
-    /// `globalTotals` seam is the only production caller and reads `rows`.
-    ///
-    /// Sums are plain `+` over the raw facts: engine rates are never
-    /// negative in practice, and `RowPresentation.speedText` clamps at
-    /// display anyway — the aggregation does not fabricate corrections
-    /// the engine did not report.
+    /// Pass `rows`, never `visibleRows` — otherwise the footer would lie
+    /// about the global state. Sums are plain `+`: the aggregation does
+    /// not fabricate corrections the engine did not report.
     static func totals(for rows: [TorrentRow]) -> LibraryTotals {
         LibraryTotals(
             totalDownloadRate: rows.reduce(0) { $0 + $1.downloadRate },
@@ -80,29 +53,15 @@ enum LibraryAggregates {
 
 // MARK: - Empty-list classification
 
-/// Which empty-state chrome the empty list area shows — the two honest
-/// cases kept DISTINCT (conflating them would tell a user with torrents
-/// that they have none):
-///  - `.libraryEmpty`   — the library itself is EMPTY (nothing added yet):
-///                        the onboarding case; the view offers the add
-///                        action.
-///  - `.noFilterMatch`  — the library has torrents but the FILTERS hide
-///                        every one of them: the search-misses case; the
-///                        view offers to clear the filters. (Standard
-///                        macOS pattern — Mail/Finder distinguish "no
-///                        items" from "no matches".)
-/// The classification is pure count logic so it is unit-testable; the
-/// view model's `emptyListState` seam feeds it the real derived counts.
+/// The two empty cases kept distinct: conflating them would tell a user
+/// with torrents that they have none. `.libraryEmpty` = nothing added
+/// (onboarding); `.noFilterMatch` = torrents exist but filters hide them
+/// (offer to clear filters) — the standard macOS Mail/Finder pattern.
 enum EmptyListState: Equatable {
     case libraryEmpty
     case noFilterMatch
 
-    /// Classify from the two counts: `rowsCount` = the FULL library,
-    /// `visibleCount` = the filtered display list. Returns nil when the
-    /// visible list has content (no empty-state chrome needed).
-    /// `visibleCount > rowsCount` cannot occur (filtering only removes) —
-    /// a library-empty result requires visibleCount == 0 AND
-    /// rowsCount == 0.
+    /// Returns nil when the visible list has content.
     static func classify(rowsCount: Int, visibleCount: Int) -> EmptyListState? {
         guard visibleCount == 0 else { return nil }
         return rowsCount == 0 ? .libraryEmpty : .noFilterMatch

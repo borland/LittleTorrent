@@ -1,126 +1,65 @@
-// LittleTorrent — app layer: the LaunchServices open-item router.
+// LittleTorrent — app layer: the LaunchServices open-item router — the
+// app side of "handles magnet links and .torrent files". UI code here
+// must never name a bridge type.
 //
-// Boundary discipline: this lives in app/Sources/UI/ and must never name a
-// bridge type — only EngineLibtorrent/ touches the bridge. It names only
-// the app-session holder, the view model, the GUI save-folder rule, and
-// platform APIs.
+// Routing: every accepted item lands through the EXISTING add path
+// (`TorrentListViewModel.add`/`addMagnet`), so rows, library persistence,
+// and restart restore apply unchanged. Opening an item from Finder is an
+// interactive GUI event, so the save folder comes from `GuiSaveFolderRule`
+// (a cancelled chooser skips that item silently).
 //
-// WHAT THIS IS: the app side of "the app handles magnet links and
-// .torrent files". The Info.plist declarations (project.yml:
-// CFBundleURLTypes for magnet:, CFBundleDocumentTypes + the exported
-// com.littorrent.torrent type for .torrent) make the app a
-// LaunchServices candidate; when the system hands the app an item —
-// Finder double-click, a browser magnet: click, `open -a LittleTorrent
-// <file|url>`, cold launch or already running — NSApplication routes it
-// to the app delegate's `application(_:open:)` (ScriptingRegistration
-// .swift), which forwards every URL here.
-//
-// ROUTING (one path, the EXISTING app-layer add path — no parallel add):
-// every accepted item lands in the torrent list through
-// `TorrentListViewModel.add`/`addMagnet` — the same methods the toolbar,
-// drag-and-drop, and the AE surface use — so rows, library persistence
-// (library.json mirroring), and quit/restart restore all apply unchanged.
-// The save folder comes from the GUI add rule (`GuiSaveFolderRule`):
-// opening an item from Finder IS an interactive GUI event, so ask-
-// each-time presents the folder chooser exactly like a dropped file
-// does (a cancelled chooser skips that item silently — the user changed
-// their mind). The AE/scripting paths keep their no-panel rule; this is
-// NOT one of them.
-//
-// COLD LAUNCH vs ALREADY RUNNING: `application(_:open:)` fires in both
-// states, and on a cold launch it can arrive before any window exists
-// (nothing has called `startBootstrapIfNeeded` yet). The router therefore
-// AWAITS the process-wide bootstrap itself
-// (`AppSessionHolder.shared.startBootstrapIfNeeded()` — idempotent by
-// construction): the first opener boots the session, and a window
-// opening later joins the same task. No URL is ever dropped because "the
+// Cold launch vs already running: `application(_:open:)` can arrive
+// before any window exists, so the router awaits the process-wide
+// bootstrap itself (idempotent) — no URL is ever dropped because "the
 // app wasn't ready yet".
 //
-// EDGE CASES (documented behavior):
-//  - multiple URLs: processed in order, one after another;
-//  - a non-magnet, non-`.torrent` URL: ignored silently — never a crash,
-//    never an error for something the app was never asked to handle;
-//  - an unreadable `.torrent` file, or an add the engine rejects: the
-//    failure is SURFACED (the error presenter — an NSAlert in
-//    production) and the remaining URLs still process; a failed add
-//    creates no row and persists nothing (the view model's contract);
-//  - bootstrap failure: surfaced once through the error presenter, no
-//    items added, never a crash.
+// Edge cases: multiple URLs process in order; a non-magnet, non-.torrent
+// URL is ignored silently; an unreadable file or rejected add is surfaced
+// via the error presenter and the remaining URLs still process; bootstrap
+// failure is surfaced once, never a crash.
 
 import AppKit
 import Foundation
 
 // MARK: - Classification
 
-/// What an opened URL means to LittleTorrent. Pure value — the
-/// classification half of the router is a total function over URLs
-/// (XCTest-able without any session).
+/// What an opened URL means to LittleTorrent.
 enum OpenedItemKind: Equatable {
-    /// A `magnet:` URL — the absolute-string form is the add input
-    /// (the engine parses the link; the row exists immediately, its name
-    /// arriving with the metadata).
+    /// A `magnet:` URL; the absolute-string form is the add input.
     case magnet(link: String)
-    /// A file URL whose extension is `.torrent` (case-insensitive —
-    /// `UTType(filenameExtension:)` returns an OPTIONAL and its nil path
-    /// is deliberately not owned here; the plain extension compare is
-    /// total and deterministic).
+    /// A file URL with a `.torrent` extension. The plain extension compare
+    /// is used because `UTType(filenameExtension:)` returns an optional
+    /// and its nil path is deliberately not owned here.
     case torrentFile(URL)
-    /// Anything else — ignored silently.
     case ignored
 }
 
 // MARK: - Router
 
-/// Routes LaunchServices-opened URLs into the torrent list.
-///
-/// `@MainActor` throughout (the view model is main-actor; the panel rule
-/// is main-actor). The delegate entry point (`handle(urls:)`) hops onto
-/// the main actor itself; the processing (`process(_:)`) is internal so
-/// the unit tests await it directly.
-///
-/// Testability seams (every external effect is injected; the production
-/// defaults are the only place the real world is touched):
-///  - `viewModelProvider` — the bootstrapped view model, or nil. Default:
-///    await the process-wide bootstrap, then read its published model.
-///  - `saveFolderResolver` — the GUI add rule. Default: `GuiSaveFolderRule.resolve()`.
-///  - `errorPresenter` — how a failure reaches the user. Default: an
-///    application-modal NSAlert. Tests inject a recorder — no test can
-///    ever present a real panel or alert.
+/// Routes LaunchServices-opened URLs into the torrent list. Every
+/// external effect is injected; the production defaults are the only
+/// place the real world is touched. Tests inject recorders — no test can
+/// present a real panel or alert.
 @MainActor
 final class TorrentOpenRouter {
 
-    /// The URL scheme the app declares for magnet links (project.yml's
-    /// CFBundleURLTypes). `nonisolated`: a Sendable constant the
-    /// nonisolated `kind(for:)` (and the synchronous unit tests) read —
-    /// no actor state involved.
     nonisolated static let magnetScheme = "magnet"
 
-    /// The process-wide instance the app delegate forwards to — created on
-    /// first use, retained for the process lifetime. Tests construct their
-    /// OWN instance over the injected seams; the shared one is never
-    /// touched by a test.
+    /// Tests construct their own instance over the injected seams; the
+    /// shared one is never touched by a test.
     static let shared = TorrentOpenRouter()
 
-    /// The bootstrapped view model to add through, or nil when the
-    /// session could not start.
     private let viewModelProvider: @MainActor () async -> TorrentListViewModel?
 
-    /// The GUI add rule's save-folder resolution (nil = cancelled).
+    /// nil = cancelled.
     private let saveFolderResolver: @MainActor () async -> URL?
 
-    /// How a failure is surfaced to the user. Main-actor typed: the
-    /// router only ever calls it from `process` (main-actor), and the
-    /// production presenter is an NSAlert — a main-actor API. (A
-    /// nonisolated recorder closure — the tests' — converts to this
-    /// form freely; its own lock-guarded box keeps it total.)
     private let errorPresenter: @MainActor (String) -> Void
 
     init(
         viewModelProvider: @escaping @MainActor () async -> TorrentListViewModel? = {
-            // The cold-launch case: this is the FIRST bootstrap trigger
-            // when the app was launched to open an item and no window has
-            // run its `.task` yet. Idempotent — a window opening later
-            // joins the same task.
+            // The cold-launch case: this is the first bootstrap trigger
+            // when no window has run its `.task` yet. Idempotent.
             await AppSessionHolder.shared.startBootstrapIfNeeded()
             return AppSessionHolder.shared.viewModel
         },
@@ -128,9 +67,6 @@ final class TorrentOpenRouter {
             await GuiSaveFolderRule.resolve()
         },
         errorPresenter: @escaping @MainActor (String) -> Void = { message in
-            // The production surfacing: an app-modal alert naming the
-            // failed item. The router is main-actor when it calls this,
-            // so runModal is on the main thread by construction.
             let alert = NSAlert()
             alert.messageText = "LittleTorrent"
             alert.informativeText = message
@@ -142,15 +78,9 @@ final class TorrentOpenRouter {
         self.errorPresenter = errorPresenter
     }
 
-    /// Classifies one opened URL. Total and pure (the file header's
-    /// edge-case table): scheme compare is case-insensitive (URL schemes
-    /// are case-insensitive per RFC 3986 — and `URL.scheme` PRESERVES the
-    /// case as written, so the explicit `lowercased()` IS what makes the
-    /// compare case-insensitive — do not remove it); the extension compare
-    /// is case-insensitive too.
-    ///
-    /// `nonisolated`: the classification touches no actor state — the
-    /// unit tests call it from synchronous test bodies.
+    /// `URL.scheme` PRESERVES the case as written, so the explicit
+    /// `lowercased()` is what makes the compare case-insensitive — do not
+    /// remove it (URL schemes are case-insensitive per RFC 3986).
     nonisolated static func kind(for url: URL) -> OpenedItemKind {
         if url.scheme?.lowercased() == magnetScheme {
             return .magnet(link: url.absoluteString)
@@ -162,23 +92,18 @@ final class TorrentOpenRouter {
         return .ignored
     }
 
-    /// The delegate entry point: fire-and-forget — the app delegate must
-    /// return promptly; the processing awaits the bootstrap and can take
-    /// as long as the session start. Main-actor (the caller on the app
-    /// delegate's nonisolated side hops via `Task { @MainActor in ... }`,
-    /// the same pattern the delegate's quit path uses).
+    /// Fire-and-forget: the app delegate must return promptly; the
+    /// processing can take as long as the session start.
     func handle(urls: [URL]) {
         Task {
             await process(urls)
         }
     }
 
-    /// Processes the opened URLs in order (internal seam — unit tests
-    /// await this directly).
+    /// Internal seam — unit tests await this directly.
     func process(_ urls: [URL]) async {
         guard let viewModel = await viewModelProvider() else {
-            // Bootstrap failed (or published nothing): ONE surfaced
-            // failure for the batch, never a crash, no items added.
+            // ONE surfaced failure for the batch; no items added.
             errorPresenter(
                 "LittleTorrent could not start its torrent session — "
                 + "the opened item(s) were not added.")

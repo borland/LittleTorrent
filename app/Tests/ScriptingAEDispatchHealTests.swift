@@ -3,27 +3,17 @@
 //  LittleTorrentTests
 //
 //  Unit tests for the fall-through AppleEvent dispatch heal. The live AE
-//  transport can only be exercised against a running app (live osascript
-//  runs cover that); what IS unit-testable is the wrapper contract:
-//
-//    1. the wrapper calls the ORIGINAL dispatch implementation (captured
-//       before the method exchange) exactly once, passing through the
-//       event/reply/refCon pointers and returning its OSErr verbatim;
-//    2. the heal action runs exactly once AFTER the original dispatch
-//       completes — including on the rejection path (-1708/-1728) that
-//       triggers the poison;
-//    3. the selector the wrapper passes to the original IMP is spelled
-//       exactly as the SDK declares it (a misspelling would silently
-//       misroute in the live app);
-//    4. the install path ran in THIS process at app launch
-//       (testHostProcessHasHealInstalledAtLaunch).
+//  transport is only exercised against a running app (live osascript
+//  runs); unit-tested here: the wrapper calls the ORIGINAL dispatch
+//  implementation exactly once, passing the pointers through and
+//  returning its OSErr verbatim; the heal runs exactly once AFTER
+//  dispatch (including the rejection path that triggers the poison); the
+//  selector spelling matches the SDK; and the install ran in this process
+//  at launch.
 //
 //  The tests never call installDispatchHeal(): the target is HOSTED, so
-//  the real app launched in this process and applicationDidFinishLaunching
-//  already installed the heal before any test runs (a second install
-//  would no-op behind the `installed` guard anyway). The seam tests set
-//  the internal statics directly and invoke the wrapper as a plain
-//  method.
+//  the real app already installed the heal at launch. The seam tests set
+//  the internal statics directly.
 //
 
 import XCTest
@@ -260,15 +250,11 @@ final class ScriptingAEDispatchHealTests: XCTestCase {
     // MARK: - Host-process install (positive control)
 
     func testHostProcessHasHealInstalledAtLaunch() {
-        // capturedOriginalIMP is assigned only inside installDispatchHeal,
-        // right before the method exchange — so non-nil proves the whole
-        // install path ran at launch. This is the ONLY test that
-        // exercises install: a misspelled selector literal would make the
-        // production install a silent no-op while every seam test above
-        // still passes.
-        //
-        // Ordering-safe: the seam tests save and restore this static, so
-        // this sees the launch-time value whenever it runs.
+        // capturedOriginalIMP is assigned only inside installDispatchHeal
+        // — non-nil proves the install path ran at launch. This is the
+        // only test that exercises install: a misspelled selector would
+        // make the production install a silent no-op. Ordering-safe: the
+        // seam tests save and restore this static.
         XCTAssertNotNil(
             ScriptingAEDispatchHeal.capturedOriginalIMP,
             "the hosted test process must have the dispatch heal installed "

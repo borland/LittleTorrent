@@ -63,6 +63,8 @@ Running log of decisions made BY THE USER for this project — add a bullet when
 
 - **decisions.md scope — user decisions only** (user, 2026-12-28). The user directed: this file captures decisions made by THEM — not orchestrator/agent implementation records, evidence summaries, rulings, adjudications, or disclosures. All agent-authored content was removed on 2026-12-28 (recoverable from git history). The standing rule is recorded in the `agent-instructions/improvements.md` orchestrator bootstrap; implementation/verification records live in improvements.md's ✅ DONE entries, durable rationale in code comments.
 
+- **Comment-cleanup verifiers are low-effort and narrow** (user, 2026-12-31). Verbatim: *"For comment cleanups, run deliberate low-effort verifiers whose task is only to check that no non-comment lines were changed. They do not care about the correctness of the comments."* Applies to the verifier step of every comment-cleanup requirement; it does not change the normal implement → code-only-verifier loop for functional requirements.
+
 ## Open questions
 
 - ~~**Should the project pin a real macOS deployment target?**~~ **Resolved 2026-12-24 (user): target macOS 27 or above.** Verbatim: *"decision: Target MacOS 27 or above. This is just for me."*

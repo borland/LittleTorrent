@@ -1,11 +1,7 @@
 // LittleTorrent — app layer: composition root.
-//
-// Boundary discipline: everything in app/Sources/UI/ is UI/app code and
-// must never name a bridge type — only EngineLibtorrent/ touches the
-// bridge. Naming LibTorrentEngine (the sanctioned Swift engine) from here
-// is intended, but the engine is exposed as `any TorrentEngine`:
-// everything downstream (view model, views, selftests) depends on that
-// protocol, never on the concrete type.
+// UI code here must never name a bridge type (only EngineLibtorrent/
+// touches the bridge). The engine is exposed as `any TorrentEngine`;
+// everything downstream depends on that protocol, not the concrete type.
 
 import Foundation
 
@@ -15,24 +11,13 @@ enum AppEnvironmentError: Error {
     case applicationSupportUnavailable
 }
 
-/// Composition root: resolves the directories the app uses, constructs the
-/// engine, and builds session settings.
 struct AppEnvironment {
-    /// The user's Downloads directory, or `nil` if unresolvable.
     let downloadDirectory: URL?
-    /// Directory session state persists into. Exists after init when it is
-    /// the default Application Support location (created if absent); an
-    /// injected directory is used as given.
+    /// Where session state persists. Created if absent when default;
+    /// an injected directory (selftests) is used as given.
     let resumeDirectory: URL
-    /// The engine instance — consumed downstream as `any TorrentEngine`.
     let engine: any TorrentEngine
 
-    /// - Parameters:
-    ///   - resumeDirectory: override for where session state persists
-    ///     (selftests inject temp dirs). `nil` resolves the app's real
-    ///     Application Support location and creates it if absent.
-    ///   - engine: injection point for tests. `nil` — the production
-    ///     path — constructs the sanctioned Swift engine.
     init(resumeDirectory: URL? = nil, engine: (any TorrentEngine)? = nil) throws {
         downloadDirectory = AppEnvironment.resolveDownloadsDirectory()
         if let resumeDirectory {
@@ -43,17 +28,14 @@ struct AppEnvironment {
         self.engine = engine ?? LibTorrentEngine()
     }
 
-    /// The user's Downloads directory, or `nil` if unresolvable (reported,
-    /// never a crash). Resolving the URL does not touch the folder's
-    /// contents, so this is prompt-free.
+    /// The Downloads directory, or nil if unresolvable. Prompt-free:
+    /// resolving the URL does not touch the folder's contents.
     static func resolveDownloadsDirectory() -> URL? {
         FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
     }
 
-    /// `Application Support/LittleTorrent`.
-    /// - Parameter createIfAbsent: creates the directory when `true` (the
-    ///   default — the GUI composition root's job). Selftests pass `false`
-    ///   to assert the resolved path without any filesystem side effect.
+    /// `Application Support/LittleTorrent`. `createIfAbsent: false`
+    /// resolves the path without creating it (no filesystem side effect).
     static func resolveResumeDirectory(createIfAbsent: Bool = true) throws -> URL {
         guard let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -66,15 +48,8 @@ struct AppEnvironment {
         return dir
     }
 
-    /// Session settings for this environment: the given save path, this
-    /// environment's resume directory, and the queue limits.
-    ///
-    /// The queue limits are REQUIRED (no defaulted parameter): the app's
-    /// documented defaults live in exactly ONE place, the
-    /// `AppPreferences.queueLimits` field default, and a defaulted
-    /// parameter here would invite a second, divergent default. The
-    /// engine maps each `nil` limit to libtorrent's unlimited sentinel at
-    /// session construction.
+    /// Queue limits are required (no default) so the app's defaults live
+    /// in exactly one place, `AppPreferences.queueLimits`.
     func makeSettings(savePath: URL, queueLimits: QueueLimits) -> SessionSettings {
         SessionSettings(
             savePath: savePath,
