@@ -121,12 +121,14 @@ final class DockBadgeTests: XCTestCase {
 
     // MARK: The controller over a real view model + fake tile
 
-    /// A REAL view model (FakeEngine) + recording tile — the production
-    /// wiring's shape, minus the process-wide holder.
+    /// A REAL view model (FakeEngine) + real preferences model over the
+    /// ephemeral suite + recording tile — the production wiring's shape,
+    /// minus the process-wide holder.
     @MainActor
     private func makeWiredController() throws
         -> (controller: DockBadgeController,
             viewModel: TorrentListViewModel,
+            preferences: PreferencesModel,
             tile: RecordingBadgeTile,
             engine: FakeEngine) {
         let store = PreferencesStore(defaults: defaults)
@@ -136,9 +138,13 @@ final class DockBadgeTests: XCTestCase {
             savePathProvider: { self.savePath },
             preferences: store.load(),
             preferencesStore: store)
+        let preferences = PreferencesModel(preferences: store.load(),
+                                           store: store)
         let tile = RecordingBadgeTile()
-        let controller = DockBadgeController(viewModel: viewModel, tile: tile)
-        return (controller, viewModel, tile, engine)
+        let controller = DockBadgeController(viewModel: viewModel,
+                                             preferencesModel: preferences,
+                                             tile: tile)
+        return (controller, viewModel, preferences, tile, engine)
     }
 
     /// The sink hop is async, so wiring tests wait for the recorder —
@@ -309,6 +315,73 @@ final class DockBadgeTests: XCTestCase {
         XCTAssertEqual(wired.tile.badgeCalls.count, callsAtLanding,
                        "filters must never touch the badge — the seam "
                        + "reads globalTotals (rows), never visibleRows")
+        wired.controller.detach()
+    }
+
+    @MainActor
+    func testPreferenceOffNeverTouchesTheTile() async throws {
+        // showDockOverlay off from the start: however many evaluations
+        // happen, the tile is never called — the badge is never
+        // installed, and no detach is needed.
+        let wired = try makeWiredController()
+        wired.preferences.update(showDockOverlay: false)
+        wired.controller.start()
+        let id = try await wired.viewModel.add(
+            torrentData: Data("fake-torrent".utf8))
+        let torrent = await wired.engine.torrent(id: id) as? FakeTorrent
+        XCTAssertNotNil(torrent, "the fake engine must have the added torrent")
+        torrent?.setStatus(makeFakeStatus(
+            name: "downloader", state: .downloading,
+            downloadRate: 1_572_864, uploadRate: 348_160))
+        await wired.viewModel.refreshStatuses()
+        wired.controller.refresh()
+        wired.controller.refresh()
+        _ = await waitUntil({ false }, timeout: 0.3)
+        XCTAssertEqual(wired.tile.badgeCalls, [],
+                       "with the preference off the tile must never be "
+                       + "called — no badge is ever installed")
+        XCTAssertEqual(wired.tile.detachCount, 0,
+                       "nothing was shown, so there is nothing to detach")
+        wired.controller.detach()
+    }
+
+    @MainActor
+    func testPreferenceFlipOffDetachesAndFlipOnReinstalls() async throws {
+        // A Settings flip applies IMMEDIATELY via the preferences
+        // subscription — no restart: off detaches the tile (system icon
+        // restored) and further evaluations stay quiet; on shows the
+        // badge again.
+        let wired = try makeWiredController()
+        wired.controller.start()
+        let id = try await wired.viewModel.add(
+            torrentData: Data("fake-torrent".utf8))
+        let torrent = await wired.engine.torrent(id: id) as? FakeTorrent
+        XCTAssertNotNil(torrent, "the fake engine must have the added torrent")
+        torrent?.setStatus(makeFakeStatus(
+            name: "downloader", state: .downloading,
+            downloadRate: 1_572_864, uploadRate: 348_160))
+        await wired.viewModel.refreshStatuses()
+        let landed = await waitUntil({ !wired.tile.badgeCalls.isEmpty })
+        XCTAssertTrue(landed, "precondition: the badge landed")
+
+        wired.preferences.update(showDockOverlay: false)
+        let detached = await waitUntil({ wired.tile.detachCount == 1 })
+        XCTAssertTrue(detached,
+                      "flipping the preference off must detach the tile — "
+                      + "no restart")
+        wired.controller.refresh()
+        wired.controller.refresh()
+        XCTAssertEqual(wired.tile.badgeCalls.count, 1,
+                       "while off, evaluations must not re-show the badge")
+
+        wired.preferences.update(showDockOverlay: true)
+        let reinstalled = await waitUntil({ wired.tile.badgeCalls.count == 2 })
+        XCTAssertTrue(reinstalled,
+                      "flipping the preference on must show the badge again "
+                      + "— no restart")
+        XCTAssertEqual(wired.tile.badgeCalls.last,
+                       "↓ 1.5 MB/s\n↑ 340.0 KB/s",
+                       "the reinstalled badge carries the live rates")
         wired.controller.detach()
     }
 

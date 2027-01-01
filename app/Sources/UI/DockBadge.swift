@@ -235,26 +235,37 @@ final class DockTileBadgeTile: DockBadgeTile {
 /// `rows` publisher merges by equality, so the subscription fires only
 /// when observable state changed and never churns on an idle poll.
 ///
+/// Gated by `showDockOverlay`: while off, the badge is never installed
+/// and a shown badge is detached (system tile restored). The
+/// preferences subscription makes a Settings flip take effect
+/// immediately — no restart.
+///
 /// Reads `viewModel.globalTotals` (sums the FULL library), never
 /// `visibleRows`: a filter that hides every torrent must not hide the
 /// badge — the transfers are still running.
 ///
-/// `detach()` is the quit-path teardown: cancels the subscription and
+/// `detach()` is the quit-path teardown: cancels the subscriptions and
 /// arms a no-resurrection guard so a late in-flight evaluation cannot
 /// touch the dock again. AppSessionHolder retains the controller for the
 /// process lifetime (the badge survives the window closing).
 ///
-/// AppSessionHolder wires this ONLY on the test path
-/// (`PreferencesHolder.isTestPath`): a hosted XCTest run launches the
+/// AppSessionHolder wires this ONLY off the test path
+/// (`!PreferencesHolder.isTestPath`): a hosted XCTest run launches the
 /// real app, so a test-driven torrent must never mutate the real dock
 /// icon. Tests use the recording fake tile instead.
 @MainActor
 final class DockBadgeController {
 
     private let viewModel: TorrentListViewModel
+    private let preferencesModel: PreferencesModel
     private let tile: any DockBadgeTile
 
     private var rowsCancellable: AnyCancellable?
+
+    /// Re-evaluates on every published preference change, so a
+    /// `showDockOverlay` flip applies immediately. Cancelled by
+    /// `detach()`.
+    private var preferencesCancellable: AnyCancellable?
 
     /// Set by `detach()`: an in-flight sink Task scheduled before the
     /// cancel must not resurrect the badge. Reset by `start()`.
@@ -264,8 +275,11 @@ final class DockBadgeController {
     /// by `start()` (a fresh start faces a fresh tile).
     private var appliedText: String?
 
-    init(viewModel: TorrentListViewModel, tile: any DockBadgeTile) {
+    init(viewModel: TorrentListViewModel,
+         preferencesModel: PreferencesModel,
+         tile: any DockBadgeTile) {
         self.viewModel = viewModel
+        self.preferencesModel = preferencesModel
         self.tile = tile
     }
 
@@ -282,6 +296,10 @@ final class DockBadgeController {
                 // model synchronously; the Task hop lands the NEW value.
                 Task { @MainActor in self?.refresh() }
             }
+        preferencesCancellable = preferencesModel.$preferences
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.refresh() }
+            }
         refresh()
     }
 
@@ -289,10 +307,22 @@ final class DockBadgeController {
     /// assert on timer timing. The no-resurrection guard is first.
     func refresh() {
         guard !isDetached else { return }
+        guard preferencesModel.preferences.showDockOverlay else {
+            hideIfShown()
+            return
+        }
         let totals = viewModel.globalTotals
         apply(DockBadgeText.text(
             downloadRate: totals.totalDownloadRate,
             uploadRate: totals.totalUploadRate))
+    }
+
+    /// Pref off while a badge is shown: detach the tile (system icon
+    /// restored). Deduped like `apply` — off-then-off is one detach.
+    private func hideIfShown() {
+        guard appliedText != nil else { return }
+        appliedText = nil
+        tile.detach()
     }
 
     /// The tile is called only when the string changed.
@@ -309,6 +339,8 @@ final class DockBadgeController {
         isDetached = true
         rowsCancellable?.cancel()
         rowsCancellable = nil
+        preferencesCancellable?.cancel()
+        preferencesCancellable = nil
         tile.detach()
     }
 }

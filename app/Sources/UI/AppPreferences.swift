@@ -203,6 +203,10 @@ struct AppPreferences: Codable, Equatable {
     /// Default `.never` — power-management behavior is opt-in.
     var sleepPreventionMode: SleepPreventionMode = .never
 
+    /// Whether to show the transfer-speed overlay over the dock icon.
+    /// Default true — the badge only appears while rates are non-zero.
+    var showDockOverlay: Bool = true
+
     /// THE ONE PLACE the app's queue-limit defaults live: 3 downloads,
     /// unlimited seeds — a deliberate change from libtorrent's own
     /// `active_seeds` default of 5. Persisted as two keys (per-field
@@ -246,6 +250,7 @@ struct PreferencesStore {
     private enum Key {
         static let saveLocation = "saveLocation" // Data: JSON of SaveLocation
         static let sleepPreventionMode = "sleepPreventionMode" // String: rawValue
+        static let showDockOverlay = "showDockOverlay" // Bool
         static let queueMaxActiveDownloads = "queueMaxActiveDownloads" // Int
         static let queueMaxActiveSeeds = "queueMaxActiveSeeds" // Int
         static let nameFilter = "nameFilter" // String
@@ -267,6 +272,9 @@ struct PreferencesStore {
         if let raw = defaults.string(forKey: Key.sleepPreventionMode),
            let mode = SleepPreventionMode(rawValue: raw) {
             preferences.sleepPreventionMode = mode
+        }
+        if let shown = defaults.object(forKey: Key.showDockOverlay) as? Bool {
+            preferences.showDockOverlay = shown
         }
         // An old preferences blob without these keys decodes to exactly
         // the documented defaults — never a degrade.
@@ -311,6 +319,7 @@ struct PreferencesStore {
         }
         defaults.set(preferences.sleepPreventionMode.rawValue,
                      forKey: Key.sleepPreventionMode)
+        defaults.set(preferences.showDockOverlay, forKey: Key.showDockOverlay)
         // nil (unlimited) persists as the -1 sentinel.
         defaults.set(QueueLimitPolicy.persisted(preferences.queueLimits.maxActiveDownloads),
                      forKey: Key.queueMaxActiveDownloads)
@@ -388,6 +397,16 @@ final class PreferencesModel: ObservableObject {
     func update(sleepPreventionMode: SleepPreventionMode) {
         var merged = store.load()
         merged.sleepPreventionMode = sleepPreventionMode
+        self.preferences = merged
+        store.save(merged)
+    }
+
+    /// Same merge-on-write contract as `update(saveLocation:)`. The
+    /// dock-badge controller subscribes to the published `preferences`,
+    /// so a flip takes effect immediately — no restart.
+    func update(showDockOverlay: Bool) {
+        var merged = store.load()
+        merged.showDockOverlay = showDockOverlay
         self.preferences = merged
         store.save(merged)
     }

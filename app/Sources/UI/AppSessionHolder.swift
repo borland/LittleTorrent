@@ -167,9 +167,10 @@ final class AppSessionHolder: ObservableObject {
             // timer. Wired AFTER the restore like the sleep controller;
             // guarded off the test path (a test-driven torrent must never
             // mutate the real dock icon).
-            if !PreferencesHolder.isTestPath {
+            if !PreferencesHolder.isTestPath, let holder {
                 let badgeController = DockBadgeController(
                     viewModel: model,
+                    preferencesModel: holder.model,
                     tile: DockTileBadgeTile())
                 badgeController.start()
                 dockBadgeController = badgeController

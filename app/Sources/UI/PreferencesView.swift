@@ -1,9 +1,10 @@
 // LittleTorrent — app layer: the preferences window. UI code here must
 // never name a bridge type.
 //
-// Sections: Save location / Prevent sleep / Torrent queue / Default
-// handler / Licenses. Changes persist immediately through the shared
-// PreferencesModel's owned-field mutations (merge-on-write). Queue
+// Sections: Save location / Prevent sleep / Dock overlay / Torrent
+// queue / Default handler / Licenses. Changes persist immediately
+// through the shared PreferencesModel's owned-field mutations
+// (merge-on-write). Queue
 // changes apply to the running session immediately (libtorrent re-runs
 // its queue manager on the settings change) — no restart.
 //
@@ -25,6 +26,8 @@ struct PreferencesView: View {
                     SaveLocationSection(model: holder.model)
                     Divider()
                     SleepPreventionSection(model: holder.model)
+                    Divider()
+                    DockOverlaySection(model: holder.model)
                     Divider()
                     QueueLimitsSection(model: holder.model)
                     Divider()
@@ -147,6 +150,29 @@ private struct SleepPreventionSection: View {
             Text("While enabled, the computer stays awake per the selected "
                 + "condition — even with the window closed. The display may "
                 + "still sleep.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Dock-overlay section
+
+/// The badge controller subscribes to the published preference, so a
+/// flip applies immediately — no restart.
+private struct DockOverlaySection: View {
+    @ObservedObject var model: PreferencesModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Dock icon overlay")
+                .font(.headline)
+            Toggle("Show transfer speeds over the dock icon", isOn: Binding(
+                get: { model.preferences.showDockOverlay },
+                set: { model.update(showDockOverlay: $0) }))
+            Text("Shows the global download/upload speeds over the dock "
+                + "icon while any transfer is running — even with the "
+                + "window closed.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }

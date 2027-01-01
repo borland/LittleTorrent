@@ -70,6 +70,8 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertEqual(loaded.rowSort, .none, "default rowSort must be .none")
         XCTAssertEqual(loaded.sleepPreventionMode, .never,
                        "default sleepPreventionMode must be .never (opt-in)")
+        XCTAssertTrue(loaded.showDockOverlay,
+                      "default showDockOverlay must be true (on by default)")
         // The single-defaults-place pin: an old blob without the keys must
         // decode to the documented defaults (3 downloads / unlimited
         // seeds), never degrade.
@@ -113,12 +115,17 @@ final class AppPreferencesTests: XCTestCase {
         // BOTH queue-limit shapes — numeric downloads AND unlimited seeds —
         // so a write that dropped the sentinel fails here.
         original.queueLimits = QueueLimits(maxActiveDownloads: 7, maxActiveSeeds: nil)
+        // The non-default side of showDockOverlay — the default-true pin
+        // lives in testDefaultsWhenKeysAbsent.
+        original.showDockOverlay = false
         store.save(original)
 
         let loaded = store.load()
         XCTAssertEqual(loaded.saveLocation, original.saveLocation, "saveLocation")
         XCTAssertEqual(loaded.sleepPreventionMode, original.sleepPreventionMode,
                        "sleepPreventionMode")
+        XCTAssertEqual(loaded.showDockOverlay, original.showDockOverlay,
+                       "showDockOverlay")
         XCTAssertEqual(loaded.nameFilter, original.nameFilter, "nameFilter")
         XCTAssertEqual(loaded.statusFilter, original.statusFilter, "statusFilter")
         XCTAssertEqual(loaded.rowSort, original.rowSort, "rowSort")
@@ -137,6 +144,7 @@ final class AppPreferencesTests: XCTestCase {
         defaults.set("not-a-valid-raw-value", forKey: "statusFilter")
         defaults.set(Data("garbage-not-json".utf8), forKey: "saveLocation")
         defaults.set("sleep-when-you-feel-like-it", forKey: "sleepPreventionMode")
+        defaults.set("not-a-bool", forKey: "showDockOverlay")
         // A VALID downloads key beside a CORRUPT seeds key — 0 is below
         // the sentinel and unreachable from the UI, so it degrades.
         defaults.set(9, forKey: "queueMaxActiveDownloads")
@@ -149,6 +157,8 @@ final class AppPreferencesTests: XCTestCase {
                        "a corrupt saveLocation must degrade to the default")
         XCTAssertEqual(loaded.sleepPreventionMode, .never,
                        "a corrupt sleepPreventionMode must degrade to the default")
+        XCTAssertTrue(loaded.showDockOverlay,
+                      "a corrupt showDockOverlay must degrade to the default (true)")
         XCTAssertEqual(loaded.nameFilter, "keep-me",
                        "a corrupt key must not affect the other fields")
         XCTAssertEqual(loaded.rowSort, .name,

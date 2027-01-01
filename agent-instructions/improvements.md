@@ -198,4 +198,5 @@ Requirements below were added by the user; work through them one at a time per t
   - Solve this by creating alternate selected colors for these things so they remain legible when selected."
     - Fix: brightened selected-state colors in `Theme` (#4FD9BF teal, #4FE07F green) with a `PillTint.selectedColor` mapping; `TorrentRowView` takes `isSelected` from the same selection set that drives the drawn background (multi-select aware), switching the pill and progress-bar tints; everything else in the row was already adaptive and untouched. User-eyeball: rendered selected rows in light and dark appearance.
 
-- Add a preference (on by default) for showing the transfer speed dock icon overlays. Someone might want to switch them off
+- ✅ **DONE 2027-01-02** — "Add a preference (on by default) for showing the transfer speed dock icon overlays. Someone might want to switch them off"
+    - New `showDockOverlay` preference (default true, corrupt-value degrades to default) with a "Dock icon overlay" toggle in Settings; the badge controller subscribes to preferences so flipping it takes effect immediately — off detaches the tile entirely (system icon restored), on reinstalls via the existing path. Off-at-start never touches the tile. User-eyeball: live toggle flip mid-transfer.
