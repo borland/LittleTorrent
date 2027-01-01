@@ -205,3 +205,5 @@ Requirements below were added by the user; work through them one at a time per t
 - ✅ **DONE 2027-01-02** — "Bug: stopping a torrent doesn't stop it. Instead an error dialog with this appears
   - The operation couldn’t be completed. (LittleTorrent.LibTorrentEngineError error 20.)"
     - Root cause: error 20 is `resumeDataAlreadyPending` — NSError codes for this rawless Swift enum are NOT declaration ordinals (probe-verified). A second Stop issued while the first was still suspended in save-resume-blob → remove slipped past the row-state idempotency guard (which flips only after the awaits), and the engine's registry correctly refused the duplicate resume-data save; the refused duplicate surfaced as the dialog. Fix: an in-flight dedup set in the view model's stop path — a duplicate stop is an idempotent no-op; Engine surface untouched. Residual: a GENUINE stop failure still shows the raw `localizedDescription` (legitimate dialog, unchanged).
+
+- There's a bug where when you pause a torrent and start it doesn't restart unless you fully stop/start it. Remove the pause feature, it doesn't do anything useful, just have stop/start.
