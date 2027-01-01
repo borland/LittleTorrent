@@ -146,23 +146,27 @@ final class ThemeTests: XCTestCase {
         throws
     {
         let selected = try srgbComponents(of: Theme.selectedAccent)
-        XCTAssertEqual(Int((selected.red * 255).rounded()), 0x4F)
-        XCTAssertEqual(Int((selected.green * 255).rounded()), 0xD9)
-        XCTAssertEqual(Int((selected.blue * 255).rounded()), 0xBF)
+        XCTAssertEqual(Int((selected.red * 255).rounded()), 0x8A)
+        XCTAssertEqual(Int((selected.green * 255).rounded()), 0xEF)
+        XCTAssertEqual(Int((selected.blue * 255).rounded()), 0xE0)
 
         // The catalog appearances pinned by testAccentCatalogPinsExactHex.
         let lightAccent = (red: 0x0E / 255.0, green: 0x8F / 255.0,
                            blue: 0x7B / 255.0)
         let darkAccent = (red: 0x25 / 255.0, green: 0xC7 / 255.0,
                           blue: 0xA8 / 255.0)
-        XCTAssertGreaterThan(luminance(selected), luminance(lightAccent),
-                             "selected accent must be brighter than the "
-                             + "light appearance on the dark selection "
-                             + "background")
-        XCTAssertGreaterThan(luminance(selected), luminance(darkAccent),
-                             "selected accent must be brighter than the "
-                             + "dark appearance on the dark selection "
-                             + "background")
+        // "Clearly legible" means a margin, not a hair's breadth: 0.1
+        // rec-709 luminance over BOTH appearances.
+        XCTAssertGreaterThan(luminance(selected),
+                             luminance(lightAccent) + 0.1,
+                             "selected accent must carry a clear margin "
+                             + "over the light appearance on the dark "
+                             + "selection background")
+        XCTAssertGreaterThan(luminance(selected),
+                             luminance(darkAccent) + 0.1,
+                             "selected accent must carry a clear margin "
+                             + "over the dark appearance on the dark "
+                             + "selection background")
     }
 
     func testSelectedGreenPinsHexAndOutluminancesSystemGreen() throws {
@@ -176,6 +180,23 @@ final class ThemeTests: XCTestCase {
                              "selected green must be brighter than the "
                              + "system green on the dark selection "
                              + "background")
+    }
+
+    func testSelectedSecondaryPinsHexAndIsNearWhite() throws {
+        let selected = try srgbComponents(of: Theme.selectedSecondary)
+        XCTAssertEqual(Int((selected.red * 255).rounded()), 0xE6)
+        XCTAssertEqual(Int((selected.green * 255).rounded()), 0xEB)
+        XCTAssertEqual(Int((selected.blue * 255).rounded()), 0xF2)
+
+        // `.secondary` is an adaptive semantic color — its resolved
+        // luminance depends on the test process's effective appearance, so
+        // it is not an honest comparison baseline. The dark selection fill
+        // is darker than any appearance's secondary text, so pinning
+        // near-white luminance (>= 0.8) is the stable, honest bar.
+        XCTAssertGreaterThanOrEqual(luminance(selected), 0.8,
+                                    "selected secondary must be near-white "
+                                    + "to stay legible on the dark "
+                                    + "selection background")
     }
 
     func testPillTintSelectedColorResolvesToTheSelectedVariants()
@@ -195,6 +216,15 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(green.green, selectedGreen.green,
                        accuracy: 1.0 / 255.0)
         XCTAssertEqual(green.blue, selectedGreen.blue,
+                       accuracy: 1.0 / 255.0)
+
+        let secondary = try srgbComponents(of: PillTint.secondary.selectedColor)
+        let selectedSecondary = try srgbComponents(of: Theme.selectedSecondary)
+        XCTAssertEqual(secondary.red, selectedSecondary.red,
+                       accuracy: 1.0 / 255.0)
+        XCTAssertEqual(secondary.green, selectedSecondary.green,
+                       accuracy: 1.0 / 255.0)
+        XCTAssertEqual(secondary.blue, selectedSecondary.blue,
                        accuracy: 1.0 / 255.0)
     }
 }

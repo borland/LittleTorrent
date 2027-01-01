@@ -26,12 +26,17 @@ enum Theme {
     // accent's light and dark appearances, keeping row content legible
     // on that background.
 
-    /// Selected-row accent: #4FD9BF.
+    /// Selected-row accent: #8AEFE0. Luminance 0.85 — a clear margin over
+    /// the dark appearance's 0.64 on the dark blue selection fill.
     static let selectedAccent = Color(
-        red: 0x4F / 255.0, green: 0xD9 / 255.0, blue: 0xBF / 255.0)
+        red: 0x8A / 255.0, green: 0xEF / 255.0, blue: 0xE0 / 255.0)
     /// Selected-row green: #4FE07F.
     static let selectedGreen = Color(
         red: 0x4F / 255.0, green: 0xE0 / 255.0, blue: 0x7F / 255.0)
+    /// Selected-row secondary: #E6EBF2. `.secondary` is adaptive text and
+    /// goes too dim on the selection fill, so paused pills get a near-white.
+    static let selectedSecondary = Color(
+        red: 0xE6 / 255.0, green: 0xEB / 255.0, blue: 0xF2 / 255.0)
 }
 
 extension PillTint {
@@ -45,13 +50,13 @@ extension PillTint {
 
     /// The selected-row variant of `color`: brighter where the tint is
     /// explicit, so the pill stays legible on the dark blue selection
-    /// background. `.secondary` is adaptive text — it flips in a selected
-    /// row on its own, no variant needed.
+    /// background. `.secondary` gets a near-white — as adaptive text it
+    /// stays too dim against that fill.
     var selectedColor: Color {
         switch self {
         case .accent: return Theme.selectedAccent
         case .green: return Theme.selectedGreen
-        case .secondary: return .secondary
+        case .secondary: return Theme.selectedSecondary
         }
     }
 }
