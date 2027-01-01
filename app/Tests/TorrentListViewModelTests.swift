@@ -438,42 +438,6 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertTrue(rowsAfterForget.isEmpty)
     }
 
-    // MARK: Pause
-
-    func testPauseAppliesSetAutoManageFalseThenPause() async throws {
-        // Clearing auto-manage first is load-bearing: a bare pause leaves
-        // the torrent auto-managed, reading .queued, and the auto-manager
-        // can un-pause it.
-        let engine = FakeEngine()
-        let vm = await makeViewModel(engine: engine)
-        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
-        guard let torrent = engine.fakeTorrent(id) else {
-            XCTFail("the session has no torrent \(id)"); return
-        }
-        try await vm.pause(id: id)
-        XCTAssertEqual(torrent.recordedCalls, ["setAutoManage(false)", "pause"])
-        XCTAssertTrue(engine.removals.isEmpty,
-                      "pause keeps engine membership — no removal")
-    }
-
-    func testPauseUnknownIDThrows() async {
-        let engine = FakeEngine()
-        let vm = await makeViewModel(engine: engine)
-        let bogusID: TorrentID = "0123456789abcdef0123456789abcdef01234567"
-        do {
-            try await vm.pause(id: bogusID)
-            XCTFail("pause(bogus) did not throw")
-        } catch let error as TorrentListError {
-            guard case .unknownTorrent(let threwID) = error else {
-                XCTFail("wrong TorrentListError case: \(error)")
-                return
-            }
-            XCTAssertEqual(threwID, bogusID)
-        } catch {
-            XCTFail("wrong error type: \(error)")
-        }
-    }
-
     // MARK: Force start
 
     func testForceStartAppliesSetAutoManageFalseThenResume() async throws {
@@ -575,10 +539,7 @@ final class TorrentListViewModelTests: XCTestCase {
 
     // MARK: Held-row enablement + mutations
 
-    func testQueuedRowIsPauseableAndPauseSequenceSticks() async throws {
-        // Pause takes a queued torrent out of the queue manager's hands, so
-        // the hold sticks. (The real libtorrent half is the `library`
-        // scenario's pause-canary.)
+    func testQueuedRowStaysStartable() async throws {
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
         let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
@@ -589,15 +550,36 @@ final class TorrentListViewModelTests: XCTestCase {
         let rows = await vm.rows
         XCTAssertEqual(rows.first?.state, .queued,
                        "the freshly added torrent reads .queued")
-        XCTAssertTrue(rows.first?.startEnabled == true)
-        XCTAssertTrue(rows.first?.pauseEnabled == true,
-                      "a queued torrent IS pauseable now — Pause removes "
-                      + "it from the queue manager's hands (the old rule "
-                      + "disabled Pause here)")
+        XCTAssertTrue(rows.first?.startEnabled == true,
+                      "a queued torrent is not active — Start is available")
         XCTAssertTrue(rows.first?.stopEnabled == true)
-        try await vm.pause(id: id)
-        XCTAssertEqual(torrent.recordedCalls, ["setAutoManage(false)", "pause"])
-        XCTAssertTrue(engine.removals.isEmpty, "pause keeps engine membership")
+        XCTAssertTrue(engine.removals.isEmpty)
+    }
+
+    func testPausedRowIsStartableAndStartResumes() async throws {
+        // LEGACY coverage: the Pause feature is removed, but a `.paused`
+        // row restored from an older library must still START — via the
+        // in-engine path (resume()).
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        // The shape libtorrent produces for a held torrent: paused && NOT
+        // auto-managed (paused + autoManaged would read .queued).
+        torrent.setStatus(makeFakeStatus(name: "test1", progress: 0.5,
+                                         state: .paused, autoManaged: false))
+        await vm.refreshStatuses()
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first?.state, .paused)
+        XCTAssertTrue(rows.first?.startEnabled == true,
+                      "a legacy paused row MUST stay startable")
+        try await vm.start(id: id)
+        XCTAssertEqual(torrent.recordedCalls, ["resume"],
+                       "start on a paused row is the in-engine resume path")
+        XCTAssertTrue(engine.removals.isEmpty,
+                      "start keeps engine membership — no removal")
     }
 
     func testPausedRowIsStoppableAndStopMakesItStopped() async throws {
@@ -615,11 +597,9 @@ final class TorrentListViewModelTests: XCTestCase {
         let rows = await vm.rows
         XCTAssertEqual(rows.first?.state, .paused)
         XCTAssertTrue(rows.first?.stopEnabled == true,
-                      "a paused torrent IS stoppable now — Stop is the "
+                      "a paused torrent IS stoppable — Stop is the "
                       + "app-level removal, meaningful on anything the "
                       + "engine still holds")
-        XCTAssertFalse(rows.first?.pauseEnabled == true,
-                       "an already-paused torrent has nothing to pause")
         XCTAssertTrue(rows.first?.startEnabled == true)
         try await vm.stop(id: id)
         XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"])
@@ -671,22 +651,6 @@ final class TorrentListViewModelTests: XCTestCase {
                        "bulk stop never deletes files")
     }
 
-    func testBulkPauseAppliesSetAutoManageFalseThenPausePerID() async throws {
-        let engine = FakeEngine()
-        let vm = await makeViewModel(engine: engine)
-        var ids: [TorrentID] = []
-        for _ in 0..<2 {
-            ids.append(try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123"))
-        }
-        try await vm.pause(ids: ids)
-        for id in ids {
-            XCTAssertEqual(engine.fakeTorrent(id)?.recordedCalls,
-                           ["setAutoManage(false)", "pause"],
-                           "bulk pause must apply the setAutoManage(false)-"
-                           + "then-pause sequence to torrent \(id)")
-        }
-    }
-
     func testBulkRemoveDropsAllRowsAndRecordsAllRemovals() async throws {
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)
@@ -722,7 +686,6 @@ final class TorrentListViewModelTests: XCTestCase {
         let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
         try await vm.start(ids: [])
         try await vm.stop(ids: [])
-        try await vm.pause(ids: [])
         try await vm.remove(ids: [], deleteFiles: true)
         XCTAssertTrue(engine.removals.isEmpty, "no removal may be recorded")
         XCTAssertEqual(engine.fakeTorrent(id)?.recordedCalls, [],

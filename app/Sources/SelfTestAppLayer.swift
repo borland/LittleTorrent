@@ -5,10 +5,10 @@ import Foundation
 
 extension SelfTest {
     /// `library`: the persisted torrent library survives a full engine
-    /// teardown/rebuild across three sessions (pause, persist, restore,
-    /// stop, restore-stays-stopped), against the real engine over temp
-    /// dirs. Bounded-poll ceilings are failure evidence only, never a
-    /// pass risk.
+    /// teardown/rebuild across three sessions (add, persist, a SIMULATED
+    /// legacy paused library, restore-paused, start-from-paused, stop,
+    /// restore-stays-stopped), against the real engine over temp dirs.
+    /// Bounded-poll ceilings are failure evidence only, never a pass risk.
     static func libraryScenario(_ scenario: String) -> Bool {
         guard let fixtureDir = ProcessInfo.processInfo.environment["LT_FIXTURE_DIR"] else {
             report(scenario, "fixture-dir", passed: false,
@@ -35,7 +35,7 @@ extension SelfTest {
                 try FileManager.default.createDirectory(at: resumeDir, withIntermediateDirectories: true)
                 let fixtureData = try Data(contentsOf: fileFixtureURL)
 
-                // ---- Session 1: add, PAUSE (canary), persist ----------------------
+                // ---- Session 1: add, persist, simulate a LEGACY paused library ---
                 let engine1 = LibTorrentEngine()
                 try await engine1.start(settings: SessionSettings(
                     savePath: saveDir, resumeDirectory: resumeDir))
@@ -46,8 +46,9 @@ extension SelfTest {
 
                 let id = try await vm.add(torrentData: fixtureData)
 
-                // The state before Pause must NOT already be .paused, or
-                // the canary proves nothing.
+                // The first observation: the quit-path snapshot must see a
+                // NAMED record ("test1"), and an unobserved row is not
+                // ready to persist.
                 var baselineOK = false
                 var baselineState = "nil"
                 var waited = 0.0
@@ -56,43 +57,22 @@ extension SelfTest {
                     let rows = await vm.rows
                     if let state = rows.first(where: { $0.id == id })?.state {
                         baselineState = stateName(state)
-                        if state != .paused {
-                            baselineOK = true
-                            break
-                        }
+                        baselineOK = true
+                        break
                     }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                     waited += 0.1
                 }
-                try await vm.pause(id: id)
-
-                // After Pause the row must read .paused, never .queued:
-                // Pause clears auto-manage first (setAutoManage(false)),
-                // so libtorrent's state mapping can never read .queued here.
-                var pauseOK = false
-                var pausedState = "nil"
-                waited = 0
-                while waited < 2.0 {
-                    await vm.refreshStatuses()
-                    let rows = await vm.rows
-                    if let state = rows.first(where: { $0.id == id })?.state {
-                        pausedState = stateName(state)
-                        if state == .paused { pauseOK = true; break }
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    waited += 0.1
-                }
-                let canaryOK = baselineOK && pauseOK
-                report(scenario, "pause-canary", passed: canaryOK,
-                       detail: "id=\(id) baselineState=[\(baselineState)] want [not paused] "
-                             + "afterPauseState=[\(pausedState)] want paused waitedS=\(seconds(waited))")
-                ok = ok && canaryOK
+                report(scenario, "baseline-observed", passed: baselineOK,
+                       detail: "id=\(id) observedState=[\(baselineState)] want [any non-nil] "
+                             + "waitedS=\(seconds(waited))")
+                ok = ok && baselineOK
 
                 // The 2 s cap only bounds a non-responsive engine's alert —
                 // the blob is already on disk from the engine's auto-persist.
                 let persisted = await vm.persistTorrentStates(resumeSaveBudget: 2)
 
-                // ---- Check 2: persist-paused (CROSS-INSTANCE read) ---------------
+                // ---- Check 2: persist (CROSS-INSTANCE read) ----------------------
                 // A second store instance: what instance 1 wrote is what
                 // instance 2 must read.
                 let store2 = TorrentLibraryStore(directory: resumeDir)
@@ -102,19 +82,15 @@ extension SelfTest {
                 let blobSize = (try? blobURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
                 let persistOK = loaded.count == 1 && persisted.count == 1
                     && record?.id == id
-                    && record?.paused == true
-                    && record?.autoManaged == false
                     && record?.stopped == false
                     && record?.name == "test1"
                     && record?.source == .torrentFile(fixtureData)
                     && record.map({ normalizedSavePath($0.savePath) })
                         == normalizedSavePath(saveDir)
                     && blobSize > 0
-                report(scenario, "persist-paused", passed: persistOK,
+                report(scenario, "persist", passed: persistOK,
                        detail: "id=\(id) recordsLoaded=\(loaded.count) want 1 "
-                             + "idMatch=\(record?.id == id) paused=\(boolText(record?.paused)) want true "
-                             + "autoManaged=\(boolText(record?.autoManaged)) want false "
-                             + "stopped=\(boolText(record?.stopped)) want false "
+                             + "idMatch=\(record?.id == id) stopped=\(boolText(record?.stopped)) want false "
                              + "name=[\(record?.name ?? "<none>")] want test1 "
                              + "sourceIsFixtureBytes=\(record?.source == .torrentFile(fixtureData)) "
                              + "savePath=[\(record.map { normalizedSavePath($0.savePath) } ?? "<none>")] "
@@ -122,9 +98,33 @@ extension SelfTest {
                              + "waitedS=\(seconds(waited))")
                 ok = ok && persistOK
 
+                // ---- Check 3: legacy-paused library simulation -------------------
+                // The Pause FEATURE is removed: a `.paused` record can now
+                // only arrive from a library an OLDER build wrote. Write
+                // exactly that legacy shape (paused && !autoManaged, not
+                // stopped) and prove a THIRD store instance reads it back.
+                var legacyOK = false
+                if var legacyRecord = record {
+                    legacyRecord.paused = true
+                    legacyRecord.autoManaged = false
+                    legacyRecord.forceStarted = false
+                    store2.save([legacyRecord])
+                    let reread = TorrentLibraryStore(directory: resumeDir)
+                        .load().first
+                    legacyOK = reread?.id == id
+                        && reread?.paused == true
+                        && reread?.autoManaged == false
+                        && reread?.stopped == false
+                }
+                report(scenario, "legacy-paused-written", passed: legacyOK,
+                       detail: "id=\(id) cross-instance reread of the simulated "
+                             + "legacy record: want paused=true autoManaged=false "
+                             + "stopped=false, got passed=\(boolText(legacyOK))")
+                ok = ok && legacyOK
+
                 await engine1.stop()
 
-                // ---- Session 2: FRESH engine, restore-paused, then STOP ------------
+                // ---- Session 2: FRESH engine, restore-paused, START, then STOP ----
                 let engine2 = LibTorrentEngine()
                 try await engine2.start(settings: SessionSettings(
                     savePath: saveDir, resumeDirectory: resumeDir))
@@ -168,6 +168,37 @@ extension SelfTest {
                              + "autoManaged=\(boolText(restoreAutoManaged)) want false "
                              + "waitedS=\(seconds(waited))")
                 ok = ok && restoreOK
+
+                // ---- Check: start-from-legacy-paused -----------------------------
+                // The removed Pause feature's own bug was a paused torrent
+                // that would not restart. Start on a restored legacy-paused
+                // row takes the IN-ENGINE path: resume(). The row must LEAVE
+                // .paused and the record must read running.
+                try await vm2.start(id: id)
+                var startOK = false
+                var startedState = "nil"
+                waited = 0
+                while waited < 2.0 {
+                    await vm2.refreshStatuses()
+                    let rows = await vm2.rows
+                    if let state = rows.first(where: { $0.id == id })?.state {
+                        startedState = stateName(state)
+                        if state != .paused { startOK = true; break }
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited += 0.1
+                }
+                let storeStarted = TorrentLibraryStore(directory: resumeDir)
+                let startedRecord = storeStarted.load().first
+                let startCheckOK = startOK
+                    && startedRecord?.paused == false
+                    && startedRecord?.stopped == false
+                report(scenario, "start-from-legacy-paused", passed: startCheckOK,
+                       detail: "id=\(id) stateAfterStart=[\(startedState)] want [any non-paused] "
+                             + "recordPaused=\(boolText(startedRecord?.paused)) want false "
+                             + "recordStopped=\(boolText(startedRecord?.stopped)) want false "
+                             + "waitedS=\(seconds(waited))")
+                ok = ok && startCheckOK
 
                 // Stop reads .stopped ACROSS a refresh pass (the stopped-row
                 // guards: the torrent is gone from the engine, so a generic

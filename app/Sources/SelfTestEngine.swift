@@ -5,10 +5,10 @@ import Foundation
 // SelfTest.swift's registry.
 //
 // Deliberate gaps: the per-torrent speed-limit/queue-position bridge
-// surface has no app caller, so it is not selftested. Bare pause()
-// leaving auto_managed set is not re-pinned either: the app's Pause
-// clears auto-manage first, and `library`'s pause-canary proves the
-// outcome on the real engine.
+// surface has no app caller, so it is not selftested — nor does the
+// bare pause() bridge member (the Pause FEATURE was removed; only
+// legacy-library restores still read a `.paused` state, which the
+// `library` scenario's restore-paused check covers).
 
 extension SelfTest {
     /// `session`: the bridge chain end to end — libtorrent's version is

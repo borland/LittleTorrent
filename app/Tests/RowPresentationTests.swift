@@ -110,7 +110,6 @@ final class RowPresentationTests: XCTestCase {
         let row = TorrentRow(id: "abc", name: "", progress: 0.0, state: nil)
         XCTAssertFalse(row.startEnabled)
         XCTAssertFalse(row.stopEnabled)
-        XCTAssertFalse(row.pauseEnabled)
         XCTAssertFalse(row.forceStartEnabled)
         XCTAssertFalse(row.moveToTopEnabled)
         XCTAssertNil(row.stateLabel)
@@ -119,16 +118,10 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowQueuedEnablement() {
-        // .queued is not active -> Start available. Pause is available
-        // too: a queued torrent is queue-eligible and Pause takes it out
-        // of the queue manager's hands — the old rule (pauseEnabled ==
-        // isActive) disabled it, so this is the regression pin.
+        // .queued is not active -> Start available.
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.0, state: .queued)
         XCTAssertTrue(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
-        XCTAssertTrue(row.pauseEnabled,
-                      "a queued torrent IS pauseable now — Pause makes the "
-                      + "hold observably final (2026-12-27 pause/stop fix)")
         XCTAssertTrue(row.forceStartEnabled,
                       ".queued is THE force-start state — the torrent is "
                       + "waiting for an active slot at/over the queue "
@@ -144,39 +137,37 @@ final class RowPresentationTests: XCTestCase {
     }
 
     func testRowPausedEnablement() {
-        // .paused is the held-in-engine state (paused && !autoManaged).
-        // Start is available (resume); Pause is not (a no-op sequence);
-        // Stop IS — Stop means "leave the engine", a regression pin
-        // against the old rule that disabled it.
+        // .paused is the held-in-engine state (paused && !autoManaged) —
+        // LEGACY only now (the Pause feature is removed; only older
+        // libraries carry it). Start is available (resume); Stop IS —
+        // Stop means "leave the engine".
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .paused)
-        XCTAssertTrue(row.startEnabled)
+        XCTAssertTrue(row.startEnabled,
+                      "a legacy paused row MUST stay startable — Start "
+                      + "resumes it in-engine")
         XCTAssertTrue(row.stopEnabled,
-                      "a paused torrent IS stoppable now — Stop is the "
-                      + "app-level removal (2026-12-27 pause/stop fix)")
-        XCTAssertFalse(row.pauseEnabled)
+                      "a paused torrent IS stoppable — Stop is the "
+                      + "app-level removal")
         XCTAssertFalse(row.forceStartEnabled,
-                       ".paused is a USER hold (Pause's own sequence) — "
-                       + "Start is the tool that resumes it; the queue "
-                       + "limit is not what's holding it")
+                       ".paused is a deliberate hold — Start is the tool "
+                       + "that resumes it; the queue limit is not what's "
+                       + "holding it")
         XCTAssertFalse(row.moveToTopEnabled,
-                       ".paused is a USER hold taken OUT of the queue "
-                       + "manager's hands (Pause clears auto-manage first) "
-                       + "— a hard-paused torrent has no wait-queue "
-                       + "position to reorder; the move would be a no-op")
+                       ".paused is a hold taken OUT of the queue "
+                       + "manager's hands — a hard-paused torrent has no "
+                       + "wait-queue position to reorder; the move would "
+                       + "be a no-op")
         XCTAssertEqual(row.stateLabel, "Paused")
     }
 
     func testRowStoppedEnablement() {
         // .stopped: the torrent is out of the engine's view. Start is
-        // available (the re-add path); Stop is not (idempotent no-op);
-        // Pause is not (no engine membership).
+        // available (the re-add path); Stop is not (idempotent no-op).
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.5, state: .stopped)
         XCTAssertTrue(row.startEnabled,
                       "Start on a stopped row is the re-add path")
         XCTAssertFalse(row.stopEnabled,
                        "Stop on a stopped row is a no-op — disabled")
-        XCTAssertFalse(row.pauseEnabled,
-                       "a stopped torrent has no engine membership to pause")
         XCTAssertFalse(row.forceStartEnabled,
                        "a stopped torrent has no engine membership to "
                        + "force start — Start's re-add path is the way "
@@ -192,7 +183,6 @@ final class RowPresentationTests: XCTestCase {
         let row = TorrentRow(id: "abc", name: "test1", progress: 0.4242, state: .downloading)
         XCTAssertFalse(row.startEnabled)
         XCTAssertTrue(row.stopEnabled)
-        XCTAssertTrue(row.pauseEnabled)
         XCTAssertFalse(row.forceStartEnabled,
                        "an active torrent is already running — nothing "
                        + "to force")

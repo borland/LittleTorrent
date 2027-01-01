@@ -18,8 +18,9 @@ import Foundation
 /// A `.stopped` row has no engine handle — its state comes from the app's
 /// own records (TorrentListViewModel owns that derivation).
 enum TorrentState: Sendable, Hashable {
-    /// User-paused; no network activity. The app's Pause action lands here
-    /// and stays here until the user acts.
+    /// User-paused; no network activity. LEGACY only at the app layer
+    /// (the Pause action was removed): a record an older build wrote with
+    /// `paused == true` restores here and stays here until the user acts.
     case paused
     /// Removed from the engine's view while the app keeps the library record
     /// (Stop). No engine presence — files stay on disk, progress survives in

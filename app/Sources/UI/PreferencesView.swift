@@ -203,7 +203,7 @@ private struct QueueLimitsSection: View {
                 limits: model.preferences.queueLimits,
                 isDownloads: false)
             Text("Limits apply to torrents the app queues automatically. "
-                + "A torrent you pause or stop never counts against a "
+                + "A torrent you stop never counts against a "
                 + "limit; queued torrents wait for a free slot and start "
                 + "on their own. Changes apply immediately — no restart.")
                 .font(.callout)

@@ -29,7 +29,7 @@ enum ScriptingCommand: Equatable {
     case addMagnet(link: String)
     case start(id: TorrentID)
     /// `stop <id>` — the view model's app-level Stop (save resume data,
-    /// then remove). Pause has no AE command of its own.
+    /// then remove).
     case stop(id: TorrentID)
     case remove(id: TorrentID)
     /// Deletion semantics live in the engine; this only passes the flag.

@@ -115,16 +115,6 @@ extension TorrentRow {
         return state != .stopped
     }
 
-    /// Pause means "hold AND take out of the queue manager's hands"
-    /// (`setAutoManage(false)` then `pause()`), which is what a `.queued`
-    /// torrent needs — libtorrent may otherwise promote it with no user
-    /// action. NOT the same derivation as `stopEnabled`: keep them
-    /// separate so a change to one does not silently move the other.
-    var pauseEnabled: Bool {
-        guard let state else { return false }
-        return state != .paused && state != .stopped
-    }
-
     /// `.queued` is the queue manager's graceful pause (paused +
     /// auto-managed); force start takes the torrent out of the manager's
     /// hands and runs it even at or over the queue limit. `.paused` is a

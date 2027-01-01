@@ -290,8 +290,8 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
 
     // MARK: Mutation hooks
     //
-    // Pinned per action, not as one stop->start->pause walk: FakeEngine's
-    // re-add mints a NEW id, so a post-re-add pause would address an id
+    // Pinned per action, not as one multi-action walk: FakeEngine's
+    // re-add mints a NEW id, so a post-re-add action would address an id
     // the fake session no longer knows.
 
     func testStopMirrorsTheStoppedFlag() async throws {
@@ -312,23 +312,6 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
                        "Stop does NOT touch autoManaged — the value at Stop "
                        + "time is kept as-is rather than invented (meaningless "
                        + "without engine presence)")
-    }
-
-    func testPauseMirrorsThePausedFlags() async throws {
-        let engine = FakeEngine()
-        let vm = await viewModel(engine: engine)
-        let id = try await vm.add(torrentData: Data("x".utf8))
-
-        try await vm.pause(id: id)
-        let record = try XCTUnwrap(
-            TorrentLibraryStore(directory: dir).load().first)
-        XCTAssertEqual(record.paused, true, "Pause pauses")
-        XCTAssertEqual(record.autoManaged, false,
-                       "Pause takes the torrent out of the queue manager's "
-                       + "hands (setAutoManage(false) — the OLD stop sequence, "
-                       + "now Pause's)")
-        XCTAssertEqual(record.stopped, false,
-                       "Pause is an in-engine hold — not the app-level Stopped")
     }
 
     func testForceStartMirrorsTheFlags() async throws {
@@ -420,15 +403,22 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
     }
 
     func testStartOnUserPausedStoppedDoesNotReQueue() async throws {
-        // REGRESSION: a torrent the user PAUSED then STOPPED then STARTED
-        // must not come back auto-managed — Pause clears auto-manage and
-        // the forceStarted marker, so start re-adds with resume() only.
+        // REGRESSION: a LEGACY record (written by the removed Pause
+        // feature: paused, auto-manage cleared, no forceStarted marker)
+        // that is then STOPPED then STARTED must not come back
+        // auto-managed — start re-adds with resume() only.
         let engine = FakeEngine()
         let vm = await viewModel(engine: engine)
         let blob = Data("fastresume".utf8)
         let id = try await vm.add(torrentData: Data("x".utf8))
         try blob.write(to: store.resumeBlobURL(id: id))
-        try await vm.pause(id: id)
+        // Write the legacy paused shape directly — the Pause action is
+        // gone, but older libraries still carry it.
+        var legacy = try XCTUnwrap(store.load().first)
+        legacy.paused = true
+        legacy.autoManaged = false
+        legacy.forceStarted = false
+        XCTAssertTrue(store.save([legacy]))
         try await vm.stop(id: id)
 
         try await vm.start(id: id)
@@ -442,8 +432,8 @@ final class TorrentListViewModelLibraryTests: XCTestCase {
                        "a deliberately-paused torrent is NOT re-queued by "
                        + "Start — the record keeps autoManaged false")
         XCTAssertEqual(record.forceStarted, false,
-                       "Pause cleared the marker — the deliberate hold "
-                       + "supersedes any earlier force start")
+                       "the legacy record carries no marker — the "
+                       + "deliberate hold supersedes any force start")
         XCTAssertEqual(record.paused, false, "Start resumes")
         XCTAssertEqual(record.stopped, false, "Start leaves the stopped state")
     }

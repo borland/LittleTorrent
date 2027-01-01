@@ -22,18 +22,12 @@
 //    by them (AE list/count read `rows` unfiltered). A nil row state
 //    matches only `.all` — a just-added row vanishing from non-All filters
 //    until the first refresh is documented behavior, not a bug.
-//  - Bulk `start/stop/pause/forceStart/moveToTop/remove(ids:)` are
+//  - Bulk `start/stop/forceStart/moveToTop/remove(ids:)` are
 //    fail-fast loops over the single-id methods (an empty list is a
 //    successful no-op; on failure the ids before it are already applied
 //    and the ones after it are NOT processed).
 //
-// PAUSE/STOP SEMANTICS — both have a load-bearing internal order; do not
-// "simplify":
-//  - `pause(id:)` = `setAutoManage(false)` THEN `pause()`. A bare
-//    `pause()` leaves `auto_managed` set, so the state still reads
-//    `.queued` and libtorrent's queue manager is entitled to un-pause it;
-//    only auto-managed torrents ever enter the manager's lists, so
-//    clearing auto-manage first makes the pause stick.
+// STOP SEMANTICS — a load-bearing internal order; do not "simplify":
 //  - `stop(id:)` = app-level Stopped (libtorrent has no stopped state):
 //    `saveResumeData()` — the engine persists the blob BEFORE the call
 //    returns — THEN `removeTorrent(id:, deleteFiles: false)`. FILES ARE
@@ -47,12 +41,13 @@
 //    clears it.
 //  - `forceStart(id:)` = `setAutoManage(false)` THEN `resume()`: libtorrent
 //    2.x has no `force_start` handle method, so force start is a
-//    composition of the protocol's own queueing members. The
-//    auto-manage-first order mirrors pause's — resuming before clearing
-//    auto-manage would let the next recalculation silently undo the force.
+//    composition of the protocol's own queueing members. The order is
+//    load-bearing: resuming before clearing auto-manage would let the
+//    next recalculation silently undo the force.
 //    Force start PERSISTS across restarts; Stop preserves the marker, and
 //    an explicit Start on the stopped row CONSUMES it and restores normal
-//    queue management. A user-paused torrent never carries the marker.
+//    queue management. A deliberately-held record (legacy `.paused`) never
+//    carries the marker.
 //  - `remove(id:)` on a Stopped row skips the engine call (no engine
 //    membership to remove) and drops the record + blob; the deleteFiles
 //    case is a documented limitation (see the method).
@@ -261,10 +256,6 @@ final class TorrentListViewModel: ObservableObject {
         for id in ids { try await stop(id: id) }
     }
 
-    func pause(ids: [TorrentID]) async throws {
-        for id in ids { try await pause(id: id) }
-    }
-
     func forceStart(ids: [TorrentID]) async throws {
         for id in ids { try await forceStart(id: id) }
     }
@@ -343,10 +334,11 @@ final class TorrentListViewModel: ObservableObject {
             rowsCount: rows.count, visibleCount: visibleRows.count)
     }
 
-    // MARK: Start / stop / pause
+    // MARK: Start / stop
 
     /// Starts a torrent. Two paths:
-    ///  - in the engine: `resume()`;
+    ///  - in the engine (including a LEGACY `.paused` row restored from
+    ///    the library): `resume()`;
     ///  - STOPPED (no engine membership): RE-ADD from the library record
     ///    (source + saved resume blob, `paused: false`), then `resume()` —
     ///    the bridge ORs a blob's paused flag on re-add and never clears
@@ -357,9 +349,10 @@ final class TorrentListViewModel: ObservableObject {
     ///    The durable `forceStarted` marker decides auto-manage here: if
     ///    set, the re-add restores the normal queue-managed state
     ///    (`setAutoManage(true)` + `resume()`, marker CONSUMED). If not,
-    ///    the re-add is `resume()` ONLY: a user-paused torrent carries the
-    ///    same `autoManaged == false` but no marker, and re-issuing
-    ///    auto-manage would silently re-queue the deliberate hold.
+    ///    the re-add is `resume()` ONLY: a deliberately-held record
+    ///    (legacy `.paused`) carries the same `autoManaged == false` but
+    ///    no marker, and re-issuing auto-manage would silently re-queue
+    ///    the deliberate hold.
     ///
     /// - Throws: `TorrentListError.unknownTorrent` if the id addresses
     ///   nothing — neither an engine torrent nor a stopped ROW with a
@@ -391,10 +384,10 @@ final class TorrentListViewModel: ObservableObject {
         // paused-flagged blob is ORed in. Auto-manage is re-issued ONLY
         // when the durable forceStarted marker is set — that is bullet
         // 2's restore-to-normal: queue-managed again, running if under
-        // the limit, re-queued by download order if over. A user-paused
-        // torrent carries the SAME `autoManaged == false` but NOT the
-        // marker, so its resume()-only path never silently re-queues the
-        // deliberate hold.
+        // the limit, re-queued by download order if over. A deliberately-
+        // held record (legacy `.paused`) carries the SAME `autoManaged ==
+        // false` but NOT the marker, so its resume()-only path never
+        // silently re-queues the deliberate hold.
         if let torrent = await engine.torrent(id: reAddedID) {
             if record.forceStarted {
                 try? await torrent.setAutoManage(true)
@@ -500,31 +493,6 @@ final class TorrentListViewModel: ObservableObject {
         }
     }
 
-    /// Pauses a torrent: `setAutoManage(false)` THEN `pause()` — in that
-    /// order. A bare `pause()` leaves `auto_managed` set, so the queue
-    /// manager is entitled to un-pause the torrent and the state still
-    /// reads `.queued`. Clearing auto-manage first takes it out of the
-    /// queue manager's lists, so the pause sticks. Do NOT "simplify" this.
-    ///
-    /// - Throws: `TorrentListError.unknownTorrent` if the session does not
-    ///   know the id (a STOPPED row has no engine membership — the UI
-    ///   disables pausing there), or whatever the engine throws.
-    func pause(id: TorrentID) async throws {
-        guard let torrent = await engine.torrent(id: id) else {
-            throw TorrentListError.unknownTorrent(id)
-        }
-        try await torrent.setAutoManage(false)
-        try await torrent.pause()
-        // A deliberate PAUSE supersedes any earlier force start — the
-        // marker clears so a later Stop->Start does NOT restore queue
-        // management over the user's hold.
-        updateLibraryRecord(id: id) {
-            $0.paused = true
-            $0.autoManaged = false
-            $0.forceStarted = false
-        }
-    }
-
     /// Force-starts a torrent: runs it NOW even at or over the session's
     /// queue limit — `setAutoManage(false)` THEN `resume()`, in that order.
     ///
@@ -549,8 +517,8 @@ final class TorrentListViewModel: ObservableObject {
     /// re-applies at launch, so a plain RESTART keeps the torrent
     /// force-started — the marker is NOT consumed by the restart path. An
     /// explicit Start on the stopped row CONSUMES the marker and restores
-    /// the normal queue-managed state. A user-paused torrent never
-    /// carries the marker (Pause clears it).
+    /// the normal queue-managed state. A deliberately-held record (legacy
+    /// `.paused`) never carries the marker.
     ///
     /// - Throws: `TorrentListError.unknownTorrent` if the session does not
     ///   know the id (a STOPPED row has no engine membership — the UI
@@ -803,7 +771,7 @@ final class TorrentListViewModel: ObservableObject {
     ///    refresh sooner.
     ///  - remove: the gate re-evaluates; an all-held remainder switches
     ///    the poll OFF.
-    ///  - start/stop/pause: each routes through a mutation that re-arms
+    ///  - start/stop: each routes through a mutation that re-arms
     ///    the engine's alert loop, whose alerts wake a refresh that lands
     ///    the new state and re-evaluates the gate.
     ///  - Engine-internal transitions (completion, queue promotion with

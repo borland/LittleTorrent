@@ -41,7 +41,7 @@ Alternatively you can drag/drop torrent files or links onto the main window, or 
 
 The main window is a list with **Name**, **Status**, and **Progress** columns — column widths are drag-resizable and remembered. The toolbar has a name filter, a status filter (All, Active, Downloading, Seeding, Paused, Queued, Stopped, Checking, Fetching metadata), and a sort menu (Added Order, Name, Progress, State).
 
-Right-click a torrent for: **Start**, **Pause**, **Stop**, **Properties**, **Reveal in Finder**, **Remove**, and **Remove & Delete Files**. The toolbar's **Properties** and **Reveal in Finder** buttons apply to your selection the same way Finder's do.
+Right-click a torrent for: **Start**, **Stop**, **Properties**, **Reveal in Finder**, **Remove**, and **Remove & Delete Files**. The toolbar's **Properties** and **Reveal in Finder** buttons apply to your selection the same way Finder's do.
 
 ### Settings
 
@@ -60,7 +60,7 @@ I wanted the AI to be able to interactively test the app, but Claude Code's "com
 
 🤖 **AI wrote this section:**
 
-LittleTorrent has a small scripting dictionary ("LittleTorrent Suite"): `list torrents`, `count torrents`, `add torrent file`, `add magnet`, `start`, `stop`, `remove`, and `remove and delete files`. The standard `quit` works too. Every command replies with a record envelope: `rslt` is `"ok"` or `"error"`, `rval` carries the value (a list of torrent records, a count, or a new torrent's id), and `rerr` carries the error message on failure. There's no scripting command for Pause, and `stop` means "save resume data, then remove".
+LittleTorrent has a small scripting dictionary ("LittleTorrent Suite"): `list torrents`, `count torrents`, `add torrent file`, `add magnet`, `start`, `stop`, `remove`, and `remove and delete files`. The standard `quit` works too. Every command replies with a record envelope: `rslt` is `"ok"` or `"error"`, `rval` carries the value (a list of torrent records, a count, or a new torrent's id), and `rerr` carries the error message on failure. `stop` means "save resume data, then remove".
 
 ```applescript
 tell application "LittleTorrent"

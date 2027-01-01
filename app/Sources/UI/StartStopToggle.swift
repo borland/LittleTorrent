@@ -5,11 +5,12 @@
 // The start step binds the same predicate the context menu's Start binds
 // (`TorrentRow.startEnabled`) so the toolbar cannot drift from the menu.
 // The stop step binds `TorrentState.isActive`, a STRICTER read than the
-// menu's `stopEnabled` by design: `.paused` rows are stopEnabled too,
-// but a selection the user has paused reads "not started" — the play
-// affordance is what the toggle should offer, and Stop remains in the
-// context menu. The icon flips to stop exactly when something is
-// RUNNING; bulk stop addresses the whole selection idempotently.
+// menu's `stopEnabled` by design: `.paused` rows (legacy libraries only —
+// the Pause feature is removed) are stopEnabled too, but such a
+// selection reads "not started" — the play affordance is what the
+// toggle should offer, and Stop remains in the context menu. The icon
+// flips to stop exactly when something is RUNNING; bulk stop addresses
+// the whole selection idempotently.
 //
 // Symbols are outline-weight to match the toolbar's other icons. The
 // functions are total over `Action?`: the disabled button renders

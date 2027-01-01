@@ -41,19 +41,19 @@ final class MoveToTopTests: XCTestCase {
     func testMoveToTopSitsInTheQueueManagementGroup() throws {
         // Move to Top is the queue-reordering sibling of Force Start (it
         // wins the next free slot rather than escaping the limit), so it
-        // belongs between Force Start and Pause.
+        // belongs between Force Start and Stop.
         let source = try listViewSource()
         guard let forceRange = source.range(of: "Button(\"Force Start\")"),
               let topRange = source.range(of: "Button(\"Move to Top\")"),
-              let pauseRange = source.range(of: "Button(\"Pause\")")
+              let stopRange = source.range(of: "Button(\"Stop\")")
         else {
-            XCTFail("the Force Start / Move to Top / Pause buttons must "
+            XCTFail("the Force Start / Move to Top / Stop buttons must "
                     + "all exist")
             return
         }
         XCTAssertLessThan(forceRange.lowerBound, topRange.lowerBound,
                           "Move to Top must sit after Force Start")
-        XCTAssertLessThan(topRange.lowerBound, pauseRange.lowerBound,
-                          "Move to Top must sit before Pause")
+        XCTAssertLessThan(topRange.lowerBound, stopRange.lowerBound,
+                          "Move to Top must sit before Stop")
     }
 }

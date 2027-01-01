@@ -228,10 +228,6 @@ struct TorrentListView: View {
                         }
                     }
                     .disabled(!targets.contains { $0.moveToTopEnabled })
-                    Button("Pause") {
-                        perform { try await viewModel.pause(ids: targets.map(\.id)) }
-                    }
-                    .disabled(!targets.contains { $0.pauseEnabled })
                     Button("Stop") {
                         perform { try await viewModel.stop(ids: targets.map(\.id)) }
                     }
@@ -337,9 +333,9 @@ struct TorrentListView: View {
             }
             // Start/Stop toggle: ONE button whose icon and action flip
             // with the VISIBLE selection (`StartStopToggle` — see its
-            // header for why a paused selection reads play). ICON-ONLY by
-            // design. A nil action renders the disabled "Start"
-            // affordance.
+            // header for why a legacy-paused selection reads play).
+            // ICON-ONLY by design. A nil action renders the disabled
+            // "Start" affordance.
             ToolbarItem {
                 let action = StartStopToggle.action(for: toolbarVisibleSelection)
                 Button {

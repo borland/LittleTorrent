@@ -38,20 +38,21 @@ final class ForceStartTests: XCTestCase {
             + "over the targets (any-target)")
     }
 
-    func testForceStartSitsBetweenStartAndPause() throws {
+    func testForceStartSitsBetweenStartAndMoveToTop() throws {
         // Force Start is the queue-defying start, so it belongs between
-        // Start and Pause.
+        // Start and Move to Top (the queue-reordering sibling).
         let source = try listViewSource()
         guard let startRange = source.range(of: "Button(\"Start\")"),
               let forceRange = source.range(of: "Button(\"Force Start\")"),
-              let pauseRange = source.range(of: "Button(\"Pause\")")
+              let topRange = source.range(of: "Button(\"Move to Top\")")
         else {
-            XCTFail("the Start / Force Start / Pause buttons must all exist")
+            XCTFail("the Start / Force Start / Move to Top buttons must "
+                    + "all exist")
             return
         }
         XCTAssertLessThan(startRange.lowerBound, forceRange.lowerBound,
                           "Force Start must sit after Start")
-        XCTAssertLessThan(forceRange.lowerBound, pauseRange.lowerBound,
-                          "Force Start must sit before Pause")
+        XCTAssertLessThan(forceRange.lowerBound, topRange.lowerBound,
+                          "Force Start must sit before Move to Top")
     }
 }
