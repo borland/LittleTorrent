@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import LittleTorrent
 
@@ -117,5 +118,83 @@ final class ThemeTests: XCTestCase {
             "the compiled asset catalog does not resolve "
             + "'\(Theme.accentColorName)' — check the colorset name and "
             + "that Assets.xcassets is in the app target's resources")
+    }
+
+    // MARK: selected-row variants
+
+    /// Resolves a SwiftUI color to its sRGB components through NSColor —
+    /// the same round-trip the catalog pins use, for rendered colors.
+    private func srgbComponents(of color: Color) throws
+        -> (red: Double, green: Double, blue: Double)
+    {
+        let nsColor = try XCTUnwrap(
+            NSColor(color).usingColorSpace(.sRGB),
+            "color does not resolve to sRGB")
+        return (nsColor.redComponent, nsColor.greenComponent,
+                nsColor.blueComponent)
+    }
+
+    /// Rec. 709 relative luminance — the ordering the selected variants
+    /// must satisfy against the dark selection background.
+    private func luminance(
+        _ c: (red: Double, green: Double, blue: Double)
+    ) -> Double {
+        0.2126 * c.red + 0.7152 * c.green + 0.0722 * c.blue
+    }
+
+    func testSelectedAccentPinsHexAndOutluminancesBothAppearances()
+        throws
+    {
+        let selected = try srgbComponents(of: Theme.selectedAccent)
+        XCTAssertEqual(Int((selected.red * 255).rounded()), 0x4F)
+        XCTAssertEqual(Int((selected.green * 255).rounded()), 0xD9)
+        XCTAssertEqual(Int((selected.blue * 255).rounded()), 0xBF)
+
+        // The catalog appearances pinned by testAccentCatalogPinsExactHex.
+        let lightAccent = (red: 0x0E / 255.0, green: 0x8F / 255.0,
+                           blue: 0x7B / 255.0)
+        let darkAccent = (red: 0x25 / 255.0, green: 0xC7 / 255.0,
+                          blue: 0xA8 / 255.0)
+        XCTAssertGreaterThan(luminance(selected), luminance(lightAccent),
+                             "selected accent must be brighter than the "
+                             + "light appearance on the dark selection "
+                             + "background")
+        XCTAssertGreaterThan(luminance(selected), luminance(darkAccent),
+                             "selected accent must be brighter than the "
+                             + "dark appearance on the dark selection "
+                             + "background")
+    }
+
+    func testSelectedGreenPinsHexAndOutluminancesSystemGreen() throws {
+        let selected = try srgbComponents(of: Theme.selectedGreen)
+        XCTAssertEqual(Int((selected.red * 255).rounded()), 0x4F)
+        XCTAssertEqual(Int((selected.green * 255).rounded()), 0xE0)
+        XCTAssertEqual(Int((selected.blue * 255).rounded()), 0x7F)
+
+        let systemGreen = try srgbComponents(of: Color.green)
+        XCTAssertGreaterThan(luminance(selected), luminance(systemGreen),
+                             "selected green must be brighter than the "
+                             + "system green on the dark selection "
+                             + "background")
+    }
+
+    func testPillTintSelectedColorResolvesToTheSelectedVariants()
+        throws
+    {
+        let accent = try srgbComponents(of: PillTint.accent.selectedColor)
+        let selectedAccent = try srgbComponents(of: Theme.selectedAccent)
+        XCTAssertEqual(accent.red, selectedAccent.red, accuracy: 1.0 / 255.0)
+        XCTAssertEqual(accent.green, selectedAccent.green,
+                       accuracy: 1.0 / 255.0)
+        XCTAssertEqual(accent.blue, selectedAccent.blue,
+                       accuracy: 1.0 / 255.0)
+
+        let green = try srgbComponents(of: PillTint.green.selectedColor)
+        let selectedGreen = try srgbComponents(of: Theme.selectedGreen)
+        XCTAssertEqual(green.red, selectedGreen.red, accuracy: 1.0 / 255.0)
+        XCTAssertEqual(green.green, selectedGreen.green,
+                       accuracy: 1.0 / 255.0)
+        XCTAssertEqual(green.blue, selectedGreen.blue,
+                       accuracy: 1.0 / 255.0)
     }
 }

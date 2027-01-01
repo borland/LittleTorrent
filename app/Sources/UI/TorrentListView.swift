@@ -195,7 +195,10 @@ struct TorrentListView: View {
 
     private var torrentList: some View {
         List(viewModel.visibleRows, selection: selectionBinding) { row in
-            TorrentRowView(row: row, columnWidths: columnWidths)
+            TorrentRowView(
+                row: row,
+                columnWidths: columnWidths,
+                isSelected: viewModel.selection.contains(row.id))
                 .contextMenu {
                     let targets = targetRows(for: row)
                     let propertiesTarget = PropertiesEnablement.targetID(targets)
@@ -899,12 +902,20 @@ private struct ColumnResizeDivider: View {
 /// RESIZABLE widths: the Status/Progress cells take their widths from the
 /// SAME `TorrentColumnWidths` value the header renders — the row never
 /// reads a width literal of its own.
+///
+/// `isSelected` switches the EXPLICIT colors (status pill tint, progress
+/// bar tint) to their brighter selected-row variants: the selection
+/// background stays dark blue in both appearances, where adaptive text
+/// flips but explicit colors do not (Theme.swift).
 struct TorrentRowView: View {
     let row: TorrentRow
     /// Required, not defaulted: a row that fell back to fresh defaults
     /// would silently disagree with the header the moment the user
     /// resized.
     let columnWidths: TorrentColumnWidths
+    /// Whether the row is in the List's selection — the same set that
+    /// drives the drawn selection background.
+    let isSelected: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -924,7 +935,9 @@ struct TorrentRowView: View {
                         .frame(
                             width: columnWidths.statusWidth,
                             alignment: .leading)
-                        .foregroundStyle(pill.tint.color)
+                        .foregroundStyle(
+                            isSelected ? pill.tint.selectedColor
+                                       : pill.tint.color)
                 } else {
                     Text(row.statusText)
                         .lineLimit(1)
@@ -937,7 +950,11 @@ struct TorrentRowView: View {
                 HStack(spacing: TorrentColumnWidths.progressInnerSpacing) {
                     // The bar's width is FIXED: a resize gives the extra
                     // space to the % text.
+                    // Tinted explicitly in BOTH states — the selected
+                    // variant must not depend on scene-level inheritance.
                     ProgressView(value: row.progress)
+                        .tint(isSelected ? Theme.selectedAccent
+                                         : Theme.accent)
                         .frame(width: TorrentColumnWidths.progressBarWidth)
                     Text(row.progressText)
                         .monospacedDigit()
