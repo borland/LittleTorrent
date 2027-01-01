@@ -183,6 +183,68 @@ final class TorrentListViewModelTests: XCTestCase {
         XCTAssertEqual(rows.first?.state, .stopped)
     }
 
+    func testConcurrentStopIsAnIdempotentNoOp() async throws {
+        // A second Stop fired while the first is still suspended inside
+        // its blob save (double-click, toggle + menu) must no-op: the
+        // real engine's resume-request registry REFUSES a duplicate
+        // in-flight save (resumeDataAlreadyPending — user-visible error
+        // dialog, stop unapplied), so the view model must never issue
+        // one. Pre-dedup this test sees two saveResumeData calls and two
+        // removals.
+        let engine = FakeEngine()
+        let vm = await makeViewModel(engine: engine)
+        let id = try await vm.addMagnet(link: "magnet:?xt=urn:btih:abc123")
+        guard let torrent = engine.fakeTorrent(id) else {
+            XCTFail("the session has no torrent \(id)"); return
+        }
+        torrent.setStatus(makeFakeStatus(name: "test1", state: .downloading))
+        await vm.refreshStatuses()
+        let gate = SuspensionGate()
+        torrent.setResumeSaveGate(gate)
+
+        // The in-flight stop suspends inside saveResumeData.
+        let inFlight = Task { try await vm.stop(id: id) }
+        // Bounded poll until the first stop has entered the save.
+        var waited = 0
+        while !gate.hasEntered && waited < 100 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            waited += 1
+        }
+        guard gate.hasEntered else {
+            XCTFail("the in-flight stop never reached saveResumeData"); return
+        }
+
+        // The duplicate must return WITHOUT touching the engine — bounded:
+        // pre-dedup it hangs inside the same save gate instead of
+        // returning, which is the failure this test must REPORT, not
+        // reproduce as a hang.
+        let duplicateDone = CompletionFlag()
+        let duplicate = Task {
+            try? await vm.stop(id: id)
+            duplicateDone.value = true
+        }
+        var duplicateWaited = 0
+        while !duplicateDone.value && duplicateWaited < 100 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            duplicateWaited += 1
+        }
+        gate.release()
+        try await inFlight.value
+        guard duplicateDone.value else {
+            duplicate.cancel()
+            XCTFail("the duplicate stop never returned — it reached the "
+                    + "engine's save instead of no-opping")
+            return
+        }
+
+        XCTAssertEqual(torrent.recordedCalls, ["saveResumeData"],
+                       "the duplicate stop must not issue a second save")
+        XCTAssertEqual(engine.removals.count, 1,
+                       "exactly one removal — the in-flight stop's own")
+        let rows = await vm.rows
+        XCTAssertEqual(rows.first?.state, .stopped)
+    }
+
     func testStartCallsResume() async throws {
         let engine = FakeEngine()
         let vm = await makeViewModel(engine: engine)

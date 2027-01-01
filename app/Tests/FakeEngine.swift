@@ -28,7 +28,8 @@ enum FakeEngineError: Error {
 
 // MARK: - Suspension gate (refresh-race repro seam)
 
-/// One-shot suspension seam for the refresh-race reproduction tests:
+/// One-shot suspension seam for the refresh-race / in-flight-stop
+/// reproduction tests:
 /// `wait()` suspends until `release()`; calls after release return
 /// immediately. `hasEntered` is the bounded-poll signal that the seam
 /// was reached.
@@ -199,8 +200,24 @@ final class FakeTorrent: Torrent, @unchecked Sendable {
         lock.lock(); storedResumeBlobError = error; lock.unlock()
     }
 
+    // In-flight-stop repro seam: armed, saveResumeData() suspends until
+    // the gate is released, so a test can interleave a SECOND stop while
+    // the first is still inside its save. nil (default) = no seam.
+    private var storedResumeSaveGate: SuspensionGate?
+
+    /// Arms (or disarms, nil) the saveResumeData() suspension gate.
+    func setResumeSaveGate(_ gate: SuspensionGate?) {
+        lock.lock(); storedResumeSaveGate = gate; lock.unlock()
+    }
+
+    private func takeResumeSaveGate() -> SuspensionGate? {
+        lock.lock(); defer { lock.unlock() }
+        return storedResumeSaveGate
+    }
+
     func saveResumeData() async throws -> Data {
         record("saveResumeData")
+        if let gate = takeResumeSaveGate() { await gate.wait() }
         lock.lock()
         let error = storedResumeBlobError
         let blob = storedResumeBlob

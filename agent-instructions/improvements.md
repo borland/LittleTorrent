@@ -202,5 +202,6 @@ Requirements below were added by the user; work through them one at a time per t
 - ✅ **DONE 2027-01-02** — "Add a preference (on by default) for showing the transfer speed dock icon overlays. Someone might want to switch them off"
     - New `showDockOverlay` preference (default true, corrupt-value degrades to default) with a "Dock icon overlay" toggle in Settings; the badge controller subscribes to preferences so flipping it takes effect immediately — off detaches the tile entirely (system icon restored), on reinstalls via the existing path. Off-at-start never touches the tile. User-eyeball: live toggle flip mid-transfer.
 
-- Bug: stopping a torrent doesn't stop it. Instead an error dialog with this appears
-  - The operation couldn’t be completed. (LittleTorrent.LibTorrentEngineError error 20.)
+- ✅ **DONE 2027-01-02** — "Bug: stopping a torrent doesn't stop it. Instead an error dialog with this appears
+  - The operation couldn’t be completed. (LittleTorrent.LibTorrentEngineError error 20.)"
+    - Root cause: error 20 is `resumeDataAlreadyPending` — NSError codes for this rawless Swift enum are NOT declaration ordinals (probe-verified). A second Stop issued while the first was still suspended in save-resume-blob → remove slipped past the row-state idempotency guard (which flips only after the awaits), and the engine's registry correctly refused the duplicate resume-data save; the refused duplicate surfaced as the dialog. Fix: an in-flight dedup set in the view model's stop path — a duplicate stop is an idempotent no-op; Engine surface untouched. Residual: a GENUINE stop failure still shows the raw `localizedDescription` (legitimate dialog, unchanged).

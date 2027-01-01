@@ -40,7 +40,8 @@
 //    NEVER DELETED by Stop. A failed blob save throws and NOTHING is
 //    removed; a failed removal after a successful save also throws, with
 //    the blob on disk and the torrent still in the engine — retry-safe.
-//    Stop on an already-stopped row is an idempotent no-op.
+//    Stop on an already-stopped row is an idempotent no-op, and so is a
+//    stop that arrives while another stop for the same id is in flight.
 //  - `start(id:)` on a Stopped row re-adds from the record, then enforces
 //    `resume()` — the bridge ORs a blob's paused flag on re-add and never
 //    clears it.
@@ -138,6 +139,11 @@ final class TorrentListViewModel: ObservableObject {
     /// Optional — nil disables library persistence; every hook is a no-op
     /// on nil.
     private let libraryStore: TorrentLibraryStore?
+
+    /// Ids whose `stop(id:)` is IN FLIGHT (suspended inside the save/
+    /// removal awaits). Main-actor only — a plain set needs no lock. See
+    /// the dedup guard in `stop(id:)`.
+    private var stopsInFlight: Set<TorrentID> = []
 
     init(
         engine: any TorrentEngine,
@@ -430,7 +436,10 @@ final class TorrentListViewModel: ObservableObject {
     ///     mirrored `stopped=true, paused=true` (`autoManaged` is
     ///     meaningless without engine presence — kept as-is).
     ///
-    /// Stop on an already-stopped row is an idempotent NO-OP.
+    /// Stop on an already-stopped row is an idempotent NO-OP, and so is a
+    /// Stop that arrives WHILE another stop for the same id is in flight
+    /// (see `stopsInFlight`) — a concurrent duplicate save is refused by
+    /// the engine's request registry, so the view model never issues one.
     ///
     /// - Throws: `TorrentListError.unknownTorrent` if the session does not
     ///   know the id (and the row is not stopped), or whatever the engine
@@ -440,6 +449,17 @@ final class TorrentListViewModel: ObservableObject {
         if let row = rows.first(where: { $0.id == id }), row.state == .stopped {
             return
         }
+        // In-flight dedup: a second Stop fired while the first is still
+        // suspended (double-click, toolbar toggle + context menu) must be
+        // a no-op, NOT a concurrent second save — the engine's
+        // resume-request registry rejects a duplicate in-flight request
+        // (resumeDataAlreadyPending), which surfaced to the user as an
+        // error dialog and left THE REFUSED stop unapplied. The in-flight
+        // stop completes the job; the duplicate returns. Main-actor only:
+        // the set and the awaits' resumption are serialized by the actor.
+        guard !stopsInFlight.contains(id) else { return }
+        stopsInFlight.insert(id)
+        defer { stopsInFlight.remove(id) }
         guard let torrent = await engine.torrent(id: id) else {
             throw TorrentListError.unknownTorrent(id)
         }
